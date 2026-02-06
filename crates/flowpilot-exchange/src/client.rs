@@ -306,7 +306,9 @@ impl Exchange for CexClient {
             .get("result")
             .and_then(|r| r.get("accounts"))
             .and_then(|a| a.as_array())
-            .ok_or_else(|| FlowpilotError::Exchange("missing accounts in balance response".into()))?;
+            .ok_or_else(|| {
+                FlowpilotError::Exchange("missing accounts in balance response".into())
+            })?;
 
         for acct in accounts {
             if acct.get("currency").and_then(|c| c.as_str()) == Some(asset) {

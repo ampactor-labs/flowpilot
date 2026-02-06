@@ -178,8 +178,8 @@ fn compute_sell_price(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flowpilot_core::types::TradePair;
     use chrono::Utc;
+    use flowpilot_core::types::TradePair;
     use rust_decimal_macros::dec;
 
     fn make_config() -> GridConfig {

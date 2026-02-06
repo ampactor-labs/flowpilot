@@ -268,10 +268,7 @@ mod tests {
         })
         .await;
         assert_eq!(result.unwrap(), 42);
-        assert_eq!(
-            counter.load(std::sync::atomic::Ordering::SeqCst),
-            2
-        );
+        assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

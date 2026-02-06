@@ -158,8 +158,8 @@ impl Default for PnlTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flowpilot_core::types::TradePair;
     use chrono::Utc;
+    use flowpilot_core::types::TradePair;
     use rust_decimal_macros::dec;
 
     fn make_trade(side: OrderSide, price: Decimal, quantity: Decimal, fee: Decimal) -> Trade {

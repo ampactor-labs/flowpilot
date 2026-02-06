@@ -320,7 +320,10 @@ mod tests {
         let deserialized: Transaction = bincode::deserialize(&bytes).unwrap();
 
         assert_eq!(tx.signatures, deserialized.signatures);
-        assert_eq!(tx.message.instructions.len(), deserialized.message.instructions.len());
+        assert_eq!(
+            tx.message.instructions.len(),
+            deserialized.message.instructions.len()
+        );
     }
 
     #[test]

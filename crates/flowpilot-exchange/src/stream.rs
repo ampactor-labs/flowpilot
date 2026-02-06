@@ -311,7 +311,10 @@ fn parse_user_data_message(text: &str) -> Vec<UserDataEvent> {
     };
 
     let items: Vec<&serde_json::Value> = if data.is_array() {
-        data.as_array().expect("is_array() checked above").iter().collect()
+        data.as_array()
+            .expect("is_array() checked above")
+            .iter()
+            .collect()
     } else {
         vec![data]
     };

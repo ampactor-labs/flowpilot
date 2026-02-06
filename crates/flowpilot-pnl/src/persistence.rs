@@ -59,8 +59,33 @@ impl TradeStore {
                 drawdown_pct TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS trade_lots (
+                id TEXT PRIMARY KEY,
+                asset TEXT NOT NULL,
+                quantity TEXT NOT NULL,
+                remaining TEXT NOT NULL,
+                cost_basis TEXT NOT NULL,
+                total_cost TEXT NOT NULL,
+                acquired_at TEXT NOT NULL,
+                source TEXT NOT NULL,
+                trade_id TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS equity_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                equity TEXT NOT NULL,
+                cash TEXT NOT NULL,
+                positions_value TEXT NOT NULL,
+                unrealized_pnl TEXT NOT NULL,
+                realized_pnl TEXT NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_trades_timestamp ON trades(timestamp);
             CREATE INDEX IF NOT EXISTS idx_trades_strategy ON trades(strategy);
+            CREATE INDEX IF NOT EXISTS idx_trade_lots_asset ON trade_lots(asset);
+            CREATE INDEX IF NOT EXISTS idx_trade_lots_acquired ON trade_lots(acquired_at);
+            CREATE INDEX IF NOT EXISTS idx_equity_snapshots_timestamp ON equity_snapshots(timestamp);
             ",
             )
             .map_err(|e| FlowpilotError::Database(e.to_string()))?;

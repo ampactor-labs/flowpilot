@@ -30,8 +30,8 @@ pub fn generate_daily_report(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flowpilot_core::types::{OrderSide, StrategyState, Trade, TradePair};
     use chrono::Utc;
+    use flowpilot_core::types::{OrderSide, StrategyState, Trade, TradePair};
     use rust_decimal_macros::dec;
 
     #[test]
