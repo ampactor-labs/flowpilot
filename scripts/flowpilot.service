@@ -1,15 +1,15 @@
 [Unit]
-Description=arbgrid trading bot
+Description=flowpilot trading bot
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=arbgrid
-Group=arbgrid
-WorkingDirectory=/opt/arbgrid
-ExecStart=/opt/arbgrid/target/release/arbgrid-bot run --config /opt/arbgrid/config/default.toml
-EnvironmentFile=/opt/arbgrid/.env
+User=flowpilot
+Group=flowpilot
+WorkingDirectory=/opt/flowpilot
+ExecStart=/opt/flowpilot/target/release/flowpilot run --config /opt/flowpilot/config/default.toml
+EnvironmentFile=/opt/flowpilot/.env
 Restart=on-failure
 RestartSec=10
 
@@ -21,13 +21,13 @@ TimeoutStopSec=30
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/opt/arbgrid/data
+ReadWritePaths=/opt/flowpilot/data
 PrivateTmp=true
 
 # Logging
 StandardOutput=journal
 StandardError=journal
-SyslogIdentifier=arbgrid-bot
+SyslogIdentifier=flowpilot
 
 [Install]
 WantedBy=multi-user.target
