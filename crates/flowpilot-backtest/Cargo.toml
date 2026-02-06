@@ -1,0 +1,29 @@
+[package]
+name = "flowpilot-backtest"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified backtesting framework for flowpilot strategies (grid, arb, LP)"
+
+[dependencies]
+flowpilot-core = { path = "../flowpilot-core" }
+flowpilot-grid = { path = "../flowpilot-grid" }
+flowpilot-lp = { path = "../flowpilot-lp" }
+flowpilot-arb = { path = "../flowpilot-arb" }
+
+rust_decimal = { workspace = true }
+rust_decimal_macros = { workspace = true }
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true }
+uuid = { workspace = true }
+csv = { workspace = true }
+rand = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+mockall = { workspace = true }
