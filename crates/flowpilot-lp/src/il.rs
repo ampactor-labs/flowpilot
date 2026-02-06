@@ -191,12 +191,8 @@ pub fn calculate_position_value(
     price_lower: Decimal,
     price_upper: Decimal,
 ) -> Result<Decimal> {
-    let (token0, token1) = calculate_amounts_from_liquidity(
-        liquidity,
-        current_price,
-        price_lower,
-        price_upper,
-    )?;
+    let (token0, token1) =
+        calculate_amounts_from_liquidity(liquidity, current_price, price_lower, price_upper)?;
 
     Ok(token0 * current_price + token1)
 }
@@ -408,9 +404,9 @@ mod tests {
         // Price below range: should be all token0
         let (token0, token1) = calculate_amounts_from_liquidity(
             dec!(1000),
-            dec!(50),   // current price below range
-            dec!(100),  // lower
-            dec!(200),  // upper
+            dec!(50),  // current price below range
+            dec!(100), // lower
+            dec!(200), // upper
         )
         .unwrap();
 
@@ -423,9 +419,9 @@ mod tests {
         // Price above range: should be all token1
         let (token0, token1) = calculate_amounts_from_liquidity(
             dec!(1000),
-            dec!(300),  // current price above range
-            dec!(100),  // lower
-            dec!(200),  // upper
+            dec!(300), // current price above range
+            dec!(100), // lower
+            dec!(200), // upper
         )
         .unwrap();
 
@@ -438,9 +434,9 @@ mod tests {
         // Price in range: should have both tokens
         let (token0, token1) = calculate_amounts_from_liquidity(
             dec!(1000),
-            dec!(150),  // current price in range
-            dec!(100),  // lower
-            dec!(200),  // upper
+            dec!(150), // current price in range
+            dec!(100), // lower
+            dec!(200), // upper
         )
         .unwrap();
 
@@ -475,13 +471,9 @@ mod tests {
         let liquidity = dec!(1000);
 
         // Get the correct amounts for this liquidity at this price
-        let (token0, token1) = calculate_amounts_from_liquidity(
-            liquidity,
-            current_price,
-            price_lower,
-            price_upper,
-        )
-        .unwrap();
+        let (token0, token1) =
+            calculate_amounts_from_liquidity(liquidity, current_price, price_lower, price_upper)
+                .unwrap();
 
         // Create position with these balanced amounts
         let position = ConcentratedPosition {
@@ -497,19 +489,17 @@ mod tests {
 
         // At same price with balanced deposits, IL should be essentially zero
         assert!(result.in_range);
-        assert!(result.il_ratio.abs() < dec!(0.001), "IL ratio too large: {}", result.il_ratio);
+        assert!(
+            result.il_ratio.abs() < dec!(0.001),
+            "IL ratio too large: {}",
+            result.il_ratio
+        );
     }
 
     #[test]
     fn test_il_price_increase_in_range() {
-        let position = create_position(
-            dec!(10),
-            dec!(1500),
-            dec!(150),
-            dec!(100),
-            dec!(200),
-        )
-        .unwrap();
+        let position =
+            create_position(dec!(10), dec!(1500), dec!(150), dec!(100), dec!(200)).unwrap();
 
         // Price increases but stays in range
         let result = calculate_impermanent_loss(&position, dec!(180)).unwrap();
@@ -523,14 +513,8 @@ mod tests {
 
     #[test]
     fn test_il_price_out_of_range_above() {
-        let position = create_position(
-            dec!(10),
-            dec!(1500),
-            dec!(150),
-            dec!(100),
-            dec!(200),
-        )
-        .unwrap();
+        let position =
+            create_position(dec!(10), dec!(1500), dec!(150), dec!(100), dec!(200)).unwrap();
 
         // Price goes above range
         let result = calculate_impermanent_loss(&position, dec!(300)).unwrap();
@@ -543,14 +527,8 @@ mod tests {
 
     #[test]
     fn test_il_price_out_of_range_below() {
-        let position = create_position(
-            dec!(10),
-            dec!(1500),
-            dec!(150),
-            dec!(100),
-            dec!(200),
-        )
-        .unwrap();
+        let position =
+            create_position(dec!(10), dec!(1500), dec!(150), dec!(100), dec!(200)).unwrap();
 
         // Price goes below range
         let result = calculate_impermanent_loss(&position, dec!(50)).unwrap();
@@ -594,21 +572,13 @@ mod tests {
 
     #[test]
     fn test_invalid_liquidity() {
-        assert!(calculate_amounts_from_liquidity(
-            dec!(0),
-            dec!(150),
-            dec!(100),
-            dec!(200),
-        )
-        .is_err());
+        assert!(
+            calculate_amounts_from_liquidity(dec!(0), dec!(150), dec!(100), dec!(200),).is_err()
+        );
 
-        assert!(calculate_amounts_from_liquidity(
-            dec!(-100),
-            dec!(150),
-            dec!(100),
-            dec!(200),
-        )
-        .is_err());
+        assert!(
+            calculate_amounts_from_liquidity(dec!(-100), dec!(150), dec!(100), dec!(200),).is_err()
+        );
     }
 
     #[test]
@@ -622,27 +592,22 @@ mod tests {
 
         // Start with a liquidity value and calculate amounts
         let liquidity = dec!(1000);
-        let (token0, token1) = calculate_amounts_from_liquidity(
-            liquidity,
-            current_price,
-            price_lower,
-            price_upper,
-        )
-        .unwrap();
+        let (token0, token1) =
+            calculate_amounts_from_liquidity(liquidity, current_price, price_lower, price_upper)
+                .unwrap();
 
         // Now calculate liquidity back from those amounts
-        let calculated_liquidity = calculate_liquidity(
-            token0,
-            token1,
-            current_price,
-            price_lower,
-            price_upper,
-        )
-        .unwrap();
+        let calculated_liquidity =
+            calculate_liquidity(token0, token1, current_price, price_lower, price_upper).unwrap();
 
         // The liquidity should match closely
         let diff = (calculated_liquidity - liquidity).abs();
         let relative_diff = diff / liquidity;
-        assert!(relative_diff < dec!(0.01), "Liquidity mismatch: {} vs {}", liquidity, calculated_liquidity);
+        assert!(
+            relative_diff < dec!(0.01),
+            "Liquidity mismatch: {} vs {}",
+            liquidity,
+            calculated_liquidity
+        );
     }
 }

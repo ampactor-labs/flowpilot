@@ -2,17 +2,29 @@
 //!
 //! This module provides a background task that periodically checks position status
 //! and emits events when positions go out of range or meet alert thresholds.
+//!
+//! # Auto-Exit Support
+//!
+//! The monitor can optionally integrate with `ILAutoExitMonitor` to automatically
+//! close positions when IL thresholds are breached. This requires:
+//! - Enabling auto-exit in the configuration
+//! - Providing a protocol client for executing transactions
+//! - A wallet for signing transactions
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use rust_decimal::Decimal;
 use tokio::sync::mpsc;
 use tokio::time::interval;
 use tracing::{debug, error, info, warn};
 
-use crate::alerts::{ILAlert, ILAlertConfig, ILAlertMonitor};
+use crate::alerts::{
+    AutoExitConfig, AutoExitDecision, AutoExitReason, AutoExitResult, ILAlert, ILAlertConfig,
+    ILAlertMonitor, ILAutoExitMonitor, PendingAutoExit,
+};
 use crate::orca::PositionReader;
-use crate::types::{ILMetrics, PositionStatus};
+use crate::types::{ILMetrics, PositionStatus, Protocol};
 
 /// Events emitted by the position monitor.
 #[derive(Debug, Clone)]
@@ -39,15 +51,31 @@ pub enum MonitorEvent {
         new_status: PositionStatus,
     },
     /// Monitor encountered an error for a position.
-    PositionError {
-        position_id: String,
-        error: String,
-    },
+    PositionError { position_id: String, error: String },
     /// Monitor tick completed.
     TickComplete {
         positions_checked: usize,
         out_of_range_count: usize,
         duration_ms: u64,
+    },
+    /// Auto-exit is pending user confirmation.
+    AutoExitPending {
+        position_id: String,
+        pool_name: String,
+        protocol: Protocol,
+        il_ratio: Decimal,
+        net_pnl_pct: Decimal,
+        reason: AutoExitReason,
+        expires_at: chrono::DateTime<chrono::Utc>,
+    },
+    /// Auto-exit was executed successfully.
+    AutoExitExecuted(AutoExitResult),
+    /// Auto-exit failed.
+    AutoExitFailed { position_id: String, error: String },
+    /// Auto-exit confirmation expired.
+    AutoExitExpired {
+        position_id: String,
+        pool_name: String,
     },
 }
 
@@ -58,6 +86,8 @@ pub struct MonitorConfig {
     pub check_interval_secs: u64,
     /// IL alert configuration.
     pub alert_config: ILAlertConfig,
+    /// Auto-exit configuration (disabled by default).
+    pub auto_exit_config: AutoExitConfig,
     /// Maximum number of positions to check per tick.
     pub max_positions_per_tick: usize,
     /// Whether to continue on individual position errors.
@@ -72,6 +102,7 @@ impl MonitorConfig {
         Self {
             check_interval_secs: 60,
             alert_config: ILAlertConfig::default(),
+            auto_exit_config: AutoExitConfig::disabled(),
             max_positions_per_tick: 100,
             continue_on_error: true,
             owner: owner.into(),
@@ -87,6 +118,12 @@ impl MonitorConfig {
     /// Set custom alert configuration.
     pub fn with_alert_config(mut self, alert_config: ILAlertConfig) -> Self {
         self.alert_config = alert_config;
+        self
+    }
+
+    /// Set auto-exit configuration.
+    pub fn with_auto_exit_config(mut self, auto_exit_config: AutoExitConfig) -> Self {
+        self.auto_exit_config = auto_exit_config;
         self
     }
 }
@@ -126,8 +163,7 @@ impl MonitorState {
         new_status: PositionStatus,
     ) -> Option<(PositionStatus, PositionStatus)> {
         let last = self.last_status.get(position_id).copied();
-        self.last_status
-            .insert(position_id.to_string(), new_status);
+        self.last_status.insert(position_id.to_string(), new_status);
 
         match last {
             Some(old_status) if old_status != new_status => Some((old_status, new_status)),
@@ -148,10 +184,14 @@ impl MonitorState {
 /// Fetches positions directly from the chain via the PositionReader trait,
 /// checks their status, and emits events when positions go out of range
 /// or meet alert thresholds.
+///
+/// When auto-exit is enabled, the monitor will also evaluate positions for
+/// automatic exit when IL thresholds are breached.
 pub struct PositionMonitor<R: PositionReader> {
     config: MonitorConfig,
     reader: Arc<R>,
     alert_monitor: ILAlertMonitor,
+    auto_exit_monitor: Option<ILAutoExitMonitor>,
     state: MonitorState,
 }
 
@@ -159,10 +199,31 @@ impl<R: PositionReader + 'static> PositionMonitor<R> {
     /// Create a new position monitor.
     pub fn new(config: MonitorConfig, reader: Arc<R>) -> Self {
         let alert_monitor = ILAlertMonitor::new(config.alert_config.clone());
+
+        // Create auto-exit monitor if enabled
+        let auto_exit_monitor = if config.auto_exit_config.enabled {
+            match ILAutoExitMonitor::new(
+                config.alert_config.clone(),
+                config.auto_exit_config.clone(),
+            ) {
+                Ok(monitor) => {
+                    info!("auto-exit monitor enabled");
+                    Some(monitor)
+                }
+                Err(e) => {
+                    error!(error = %e, "failed to create auto-exit monitor, auto-exit disabled");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         Self {
             config,
             reader,
             alert_monitor,
+            auto_exit_monitor,
             state: MonitorState::new(),
         }
     }
@@ -189,12 +250,7 @@ impl<R: PositionReader + 'static> PositionMonitor<R> {
 
             match result {
                 Ok((checked, out_of_range)) => {
-                    debug!(
-                        checked,
-                        out_of_range,
-                        duration_ms,
-                        "monitor tick complete"
-                    );
+                    debug!(checked, out_of_range, duration_ms, "monitor tick complete");
 
                     let _ = event_tx
                         .send(MonitorEvent::TickComplete {
@@ -235,7 +291,10 @@ impl<R: PositionReader + 'static> PositionMonitor<R> {
         let mut checked = 0;
         let mut out_of_range = 0;
 
-        for position in positions.into_iter().take(self.config.max_positions_per_tick) {
+        for position in positions
+            .into_iter()
+            .take(self.config.max_positions_per_tick)
+        {
             match self.check_position(&position.id, event_tx).await {
                 Ok(in_range) => {
                     checked += 1;
@@ -262,9 +321,7 @@ impl<R: PositionReader + 'static> PositionMonitor<R> {
 
         debug!(
             total,
-            checked,
-            out_of_range,
-            "position check iteration complete"
+            checked, out_of_range, "position check iteration complete"
         );
 
         Ok((checked, out_of_range))
@@ -359,19 +416,203 @@ impl<R: PositionReader + 'static> PositionMonitor<R> {
             let _ = event_tx.send(MonitorEvent::ILAlert(alert)).await;
         }
 
+        // Check for auto-exit if enabled
+        self.check_auto_exit(&position, &pool, &metrics, event_tx)
+            .await;
+
         Ok(in_range)
+    }
+
+    /// Check if a position should trigger auto-exit and emit appropriate events.
+    async fn check_auto_exit(
+        &mut self,
+        position: &crate::types::LPPosition,
+        pool: &crate::types::PoolInfo,
+        metrics: &ILMetrics,
+        event_tx: &mpsc::Sender<MonitorEvent>,
+    ) {
+        let Some(auto_exit_monitor) = &mut self.auto_exit_monitor else {
+            return;
+        };
+
+        // First, clean up any expired pending confirmations
+        let expired = auto_exit_monitor
+            .get_all_pending_confirmations()
+            .iter()
+            .filter(|p| chrono::Utc::now() > p.expires_at)
+            .map(|p| (p.position_id.clone(), p.pool_name.clone()))
+            .collect::<Vec<_>>();
+
+        for (pos_id, pool_name) in expired {
+            auto_exit_monitor.cleanup_expired_confirmations();
+            let _ = event_tx
+                .send(MonitorEvent::AutoExitExpired {
+                    position_id: pos_id,
+                    pool_name,
+                })
+                .await;
+        }
+
+        // Evaluate the position for auto-exit
+        let decision = auto_exit_monitor.evaluate_auto_exit(position, pool, metrics);
+
+        match decision {
+            AutoExitDecision::NoAction => {
+                // Nothing to do
+            }
+            AutoExitDecision::PendingConfirmation {
+                position_id,
+                pool_name,
+                il_ratio,
+                net_pnl_pct,
+                reason,
+            } => {
+                // Get the pending confirmation details
+                if let Some(pending) = auto_exit_monitor.get_pending_confirmation(&position_id) {
+                    info!(
+                        position_id = %position_id,
+                        pool_name = %pool_name,
+                        reason = ?reason,
+                        expires_at = %pending.expires_at,
+                        "auto-exit pending confirmation"
+                    );
+
+                    let _ = event_tx
+                        .send(MonitorEvent::AutoExitPending {
+                            position_id,
+                            pool_name,
+                            protocol: pool.protocol,
+                            il_ratio,
+                            net_pnl_pct,
+                            reason,
+                            expires_at: pending.expires_at,
+                        })
+                        .await;
+                }
+            }
+            AutoExitDecision::ExecuteExit {
+                position_id,
+                pool_name,
+                il_ratio,
+                net_pnl_pct,
+                reason,
+            } => {
+                // Auto-exit should execute immediately (no confirmation required)
+                // Note: Actual execution requires a protocol client and wallet,
+                // which should be handled by the caller who receives the event.
+                warn!(
+                    position_id = %position_id,
+                    pool_name = %pool_name,
+                    il_ratio = %il_ratio,
+                    net_pnl_pct = %net_pnl_pct,
+                    reason = ?reason,
+                    "AUTO-EXIT TRIGGERED - immediate execution requested"
+                );
+
+                // Record that we've initiated the exit (for cooldown tracking)
+                auto_exit_monitor.record_exit_executed(&position_id);
+
+                // Emit event - the actual transaction execution is handled by the
+                // system that receives this event, as we need signing capability.
+                let result = AutoExitResult {
+                    position_id: position_id.clone(),
+                    pool_name,
+                    protocol: pool.protocol,
+                    final_il_ratio: il_ratio,
+                    final_net_pnl_pct: net_pnl_pct,
+                    token_a_withdrawn: position.token_a_amount,
+                    token_b_withdrawn: position.token_b_amount,
+                    fees_a_collected: position.fees_a_unclaimed,
+                    fees_b_collected: position.fees_b_unclaimed,
+                    transaction_signature: None, // Will be filled in by executor
+                    exited_at: chrono::Utc::now(),
+                    reason,
+                };
+
+                let _ = event_tx.send(MonitorEvent::AutoExitExecuted(result)).await;
+            }
+            AutoExitDecision::Blocked {
+                position_id,
+                reason,
+            } => {
+                debug!(
+                    position_id = %position_id,
+                    reason = %reason,
+                    "auto-exit blocked"
+                );
+            }
+        }
+    }
+
+    /// Confirm a pending auto-exit and return the confirmation details.
+    ///
+    /// This should be called when the user confirms an auto-exit via Telegram.
+    /// Returns the pending exit info if confirmation was valid.
+    pub fn confirm_auto_exit(&mut self, position_id: &str) -> Result<PendingAutoExit, String> {
+        let auto_exit_monitor = self
+            .auto_exit_monitor
+            .as_mut()
+            .ok_or_else(|| "auto-exit not enabled".to_string())?;
+
+        auto_exit_monitor
+            .confirm_auto_exit(position_id)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Reject a pending auto-exit.
+    ///
+    /// This should be called when the user rejects an auto-exit via Telegram.
+    pub fn reject_auto_exit(&mut self, position_id: &str) -> Result<(), String> {
+        let auto_exit_monitor = self
+            .auto_exit_monitor
+            .as_mut()
+            .ok_or_else(|| "auto-exit not enabled".to_string())?;
+
+        auto_exit_monitor
+            .reject_auto_exit(position_id)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Get a pending auto-exit confirmation by position ID.
+    pub fn get_pending_auto_exit(&self, position_id: &str) -> Option<&PendingAutoExit> {
+        self.auto_exit_monitor
+            .as_ref()
+            .and_then(|m| m.get_pending_confirmation(position_id))
+    }
+
+    /// Get all pending auto-exit confirmations.
+    pub fn get_all_pending_auto_exits(&self) -> Vec<&PendingAutoExit> {
+        self.auto_exit_monitor
+            .as_ref()
+            .map(|m| m.get_all_pending_confirmations())
+            .unwrap_or_default()
+    }
+
+    /// Check if auto-exit is enabled.
+    pub fn is_auto_exit_enabled(&self) -> bool {
+        self.auto_exit_monitor
+            .as_ref()
+            .is_some_and(|m| m.is_auto_exit_enabled())
     }
 
     /// Notify the monitor that a position was closed.
     pub fn position_closed(&mut self, position_id: &str) {
         self.state.clear_position(position_id);
         self.alert_monitor.position_closed(position_id);
+        if let Some(auto_exit_monitor) = &mut self.auto_exit_monitor {
+            auto_exit_monitor.position_closed(position_id);
+        }
         debug!(position_id = %position_id, "cleared monitor state for closed position");
     }
 
     /// Get the current configuration.
     pub fn config(&self) -> &MonitorConfig {
         &self.config
+    }
+
+    /// Get a mutable reference to the auto-exit monitor (if enabled).
+    pub fn auto_exit_monitor_mut(&mut self) -> Option<&mut ILAutoExitMonitor> {
+        self.auto_exit_monitor.as_mut()
     }
 }
 
@@ -499,7 +740,9 @@ mod tests {
                     return Ok(pool.clone());
                 }
             }
-            Err(crate::orca::OrcaError::PoolNotFound(pool_address.to_string()))
+            Err(crate::orca::OrcaError::PoolNotFound(
+                pool_address.to_string(),
+            ))
         }
     }
 
@@ -540,14 +783,18 @@ mod tests {
         let mut state = MonitorState::new();
 
         // First time - no change
-        assert!(state
-            .check_status_change("pos1", PositionStatus::Active)
-            .is_none());
+        assert!(
+            state
+                .check_status_change("pos1", PositionStatus::Active)
+                .is_none()
+        );
 
         // Same status - no change
-        assert!(state
-            .check_status_change("pos1", PositionStatus::Active)
-            .is_none());
+        assert!(
+            state
+                .check_status_change("pos1", PositionStatus::Active)
+                .is_none()
+        );
 
         // Status changed
         let change = state.check_status_change("pos1", PositionStatus::OutOfRange);
@@ -568,9 +815,11 @@ mod tests {
 
         // After clearing, first check should return None again
         assert!(state.check_range_change("pos1", true).is_none());
-        assert!(state
-            .check_status_change("pos1", PositionStatus::Active)
-            .is_none());
+        assert!(
+            state
+                .check_status_change("pos1", PositionStatus::Active)
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -647,7 +896,11 @@ mod tests {
         // Check for OutOfRange event
         let event = rx.try_recv().unwrap();
         match event {
-            MonitorEvent::OutOfRange { position_id, current_tick, .. } => {
+            MonitorEvent::OutOfRange {
+                position_id,
+                current_tick,
+                ..
+            } => {
                 assert_eq!(position_id, "pos1");
                 assert_eq!(current_tick, 2000);
             }
@@ -736,12 +989,128 @@ mod tests {
 
         // Set up some state
         monitor.state.check_range_change("pos1", true);
-        monitor.state.check_status_change("pos1", PositionStatus::Active);
+        monitor
+            .state
+            .check_status_change("pos1", PositionStatus::Active);
 
         // Close position
         monitor.position_closed("pos1");
 
         // State should be cleared
         assert!(monitor.state.check_range_change("pos1", true).is_none());
+    }
+
+    // =========================================================================
+    // Auto-exit integration tests
+    // =========================================================================
+
+    #[test]
+    fn test_monitor_config_with_auto_exit() {
+        let auto_exit_config = AutoExitConfig::conservative();
+        let config = MonitorConfig::new("owner123").with_auto_exit_config(auto_exit_config.clone());
+
+        assert!(config.auto_exit_config.enabled);
+        assert_eq!(
+            config.auto_exit_config.il_exit_threshold,
+            auto_exit_config.il_exit_threshold
+        );
+    }
+
+    #[test]
+    fn test_monitor_auto_exit_disabled_by_default() {
+        let reader = Arc::new(MockPositionReader::new());
+        let config = MonitorConfig::new("owner123");
+        let monitor = PositionMonitor::new(config, reader);
+
+        assert!(!monitor.is_auto_exit_enabled());
+        assert!(monitor.get_all_pending_auto_exits().is_empty());
+    }
+
+    #[test]
+    fn test_monitor_auto_exit_enabled() {
+        let reader = Arc::new(MockPositionReader::new());
+        let auto_exit_config = AutoExitConfig::conservative();
+        let config = MonitorConfig::new("owner123").with_auto_exit_config(auto_exit_config);
+        let monitor = PositionMonitor::new(config, reader);
+
+        assert!(monitor.is_auto_exit_enabled());
+    }
+
+    #[test]
+    fn test_monitor_confirm_auto_exit_not_enabled() {
+        let reader = Arc::new(MockPositionReader::new());
+        let config = MonitorConfig::new("owner123");
+        let mut monitor = PositionMonitor::new(config, reader);
+
+        let result = monitor.confirm_auto_exit("pos1");
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("not enabled"));
+    }
+
+    #[test]
+    fn test_monitor_reject_auto_exit_not_enabled() {
+        let reader = Arc::new(MockPositionReader::new());
+        let config = MonitorConfig::new("owner123");
+        let mut monitor = PositionMonitor::new(config, reader);
+
+        let result = monitor.reject_auto_exit("pos1");
+        assert!(result.is_err());
+        assert!(result.unwrap_err().contains("not enabled"));
+    }
+
+    #[test]
+    fn test_monitor_event_auto_exit_pending() {
+        let event = MonitorEvent::AutoExitPending {
+            position_id: "pos1".to_string(),
+            pool_name: "SOL/USDC".to_string(),
+            protocol: Protocol::Orca,
+            il_ratio: dec!(-0.25),
+            net_pnl_pct: dec!(-20),
+            reason: AutoExitReason::ILThresholdBreached,
+            expires_at: Utc::now() + chrono::Duration::seconds(300),
+        };
+
+        assert!(format!("{:?}", event).contains("AutoExitPending"));
+    }
+
+    #[test]
+    fn test_monitor_event_auto_exit_executed() {
+        let result = AutoExitResult {
+            position_id: "pos1".to_string(),
+            pool_name: "SOL/USDC".to_string(),
+            protocol: Protocol::Orca,
+            final_il_ratio: dec!(-0.25),
+            final_net_pnl_pct: dec!(-20),
+            token_a_withdrawn: dec!(10),
+            token_b_withdrawn: dec!(1500),
+            fees_a_collected: dec!(0.5),
+            fees_b_collected: dec!(75),
+            transaction_signature: None,
+            exited_at: Utc::now(),
+            reason: AutoExitReason::ILThresholdBreached,
+        };
+
+        let event = MonitorEvent::AutoExitExecuted(result);
+        assert!(format!("{:?}", event).contains("AutoExitExecuted"));
+    }
+
+    #[test]
+    fn test_monitor_event_auto_exit_failed() {
+        let event = MonitorEvent::AutoExitFailed {
+            position_id: "pos1".to_string(),
+            error: "transaction failed".to_string(),
+        };
+
+        assert!(format!("{:?}", event).contains("AutoExitFailed"));
+    }
+
+    #[test]
+    fn test_monitor_event_auto_exit_expired() {
+        let event = MonitorEvent::AutoExitExpired {
+            position_id: "pos1".to_string(),
+            pool_name: "SOL/USDC".to_string(),
+        };
+
+        assert!(format!("{:?}", event).contains("AutoExitExpired"));
     }
 }

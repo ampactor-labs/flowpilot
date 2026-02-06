@@ -106,7 +106,7 @@ impl CenteredStrategy {
     /// Create with default parameters (10% range, rebalance at 80% to boundary).
     pub fn default_params() -> Self {
         Self {
-            range_width_pct: Decimal::new(10, 0),     // 10%
+            range_width_pct: Decimal::new(10, 0),      // 10%
             rebalance_trigger_pct: Decimal::new(2, 0), // 2% from edge
         }
     }
@@ -164,7 +164,11 @@ pub struct AsymmetricStrategy {
 }
 
 impl AsymmetricStrategy {
-    pub fn new(lower_offset_pct: Decimal, upper_offset_pct: Decimal, exit_threshold_pct: Decimal) -> Self {
+    pub fn new(
+        lower_offset_pct: Decimal,
+        upper_offset_pct: Decimal,
+        exit_threshold_pct: Decimal,
+    ) -> Self {
         Self {
             lower_offset_pct,
             upper_offset_pct,
@@ -193,8 +197,8 @@ impl AsymmetricStrategy {
     /// Create neutral configuration: equal offsets.
     pub fn neutral() -> Self {
         Self {
-            lower_offset_pct: Decimal::new(5, 0),  // -5%
-            upper_offset_pct: Decimal::new(5, 0),  // +5%
+            lower_offset_pct: Decimal::new(5, 0), // -5%
+            upper_offset_pct: Decimal::new(5, 0), // +5%
             exit_threshold_pct: Decimal::new(3, 0),
         }
     }
@@ -240,7 +244,9 @@ impl RebalanceStrategy for AsymmetricStrategy {
 }
 
 /// Factory function to create a strategy from configuration.
-pub fn create_strategy(config: &flowpilot_core::config::RebalanceStrategyConfig) -> Box<dyn RebalanceStrategy> {
+pub fn create_strategy(
+    config: &flowpilot_core::config::RebalanceStrategyConfig,
+) -> Box<dyn RebalanceStrategy> {
     use flowpilot_core::config::RebalanceStrategyConfig;
 
     match config {

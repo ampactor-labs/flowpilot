@@ -99,12 +99,12 @@ pub struct AutoExitConfig {
 impl Default for AutoExitConfig {
     fn default() -> Self {
         Self {
-            enabled: false, // DISABLED BY DEFAULT FOR SAFETY
+            enabled: false,                                // DISABLED BY DEFAULT FOR SAFETY
             il_exit_threshold: Decimal::new(-20, 2),       // -20% IL
             net_loss_exit_threshold: Decimal::new(-25, 2), // -25% net loss
-            require_confirmation: true,                     // REQUIRE CONFIRMATION BY DEFAULT
-            confirmation_timeout_secs: 300,                 // 5 minutes
-            cooldown_secs: 600,                             // 10 minutes
+            require_confirmation: true,                    // REQUIRE CONFIRMATION BY DEFAULT
+            confirmation_timeout_secs: 300,                // 5 minutes
+            cooldown_secs: 600,                            // 10 minutes
             excluded_positions: Vec::new(),
             daily_exit_limit: 3,
         }

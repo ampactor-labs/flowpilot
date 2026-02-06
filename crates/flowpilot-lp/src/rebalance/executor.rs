@@ -6,10 +6,10 @@
 
 use crate::protocol::{ClosePositionParams, CollectFeesParams, LPProtocol, OpenPositionParams};
 use crate::types::{LPPosition, PoolInfo};
+use chrono::{DateTime, Utc};
 use flowpilot_core::traits::Notifier;
 use flowpilot_core::types::Alert;
 use flowpilot_solana::{JitoClient, Wallet};
-use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use solana_sdk::hash::Hash;
@@ -153,7 +153,7 @@ pub struct RebalanceExecutorConfig {
 impl Default for RebalanceExecutorConfig {
     fn default() -> Self {
         Self {
-            jito_tip_lamports: 10_000, // 0.00001 SOL
+            jito_tip_lamports: 10_000,        // 0.00001 SOL
             max_slippage: Decimal::new(1, 2), // 1%
             notify_on_rebalance: true,
             min_rebalance_interval_secs: 300, // 5 minutes
@@ -318,8 +318,10 @@ impl RebalanceExecutor {
             .build_close_position_tx(
                 &ClosePositionParams {
                     position_address: position_id.to_string(),
-                    min_token_a: position.token_a_amount * (Decimal::ONE - self.config.max_slippage),
-                    min_token_b: position.token_b_amount * (Decimal::ONE - self.config.max_slippage),
+                    min_token_a: position.token_a_amount
+                        * (Decimal::ONE - self.config.max_slippage),
+                    min_token_b: position.token_b_amount
+                        * (Decimal::ONE - self.config.max_slippage),
                 },
                 &owner,
             )
@@ -363,7 +365,10 @@ impl RebalanceExecutor {
         let bundle = JitoClient::build_bundle(&transactions)
             .map_err(|e| RebalanceError::JitoBundleFailed(e.to_string()))?;
 
-        debug!(tx_count = bundle.len(), "submitting rebalance bundle to jito");
+        debug!(
+            tx_count = bundle.len(),
+            "submitting rebalance bundle to jito"
+        );
 
         let bundle_id = self
             .jito
@@ -445,18 +450,30 @@ impl RebalanceExecutor {
             RebalanceAction::Rebalance {
                 new_lower_tick,
                 new_upper_tick,
-            } => (new_lower_tick, new_upper_tick, "Position out of optimal range".to_string()),
+            } => (
+                new_lower_tick,
+                new_upper_tick,
+                "Position out of optimal range".to_string(),
+            ),
             RebalanceAction::Close => {
                 let (lower, upper) = self
                     .strategy
                     .calculate_new_range(pool.current_price, pool.tick_spacing);
-                (lower, upper, "Strategy recommends closing position".to_string())
+                (
+                    lower,
+                    upper,
+                    "Strategy recommends closing position".to_string(),
+                )
             }
             RebalanceAction::Hold => {
                 let (lower, upper) = self
                     .strategy
                     .calculate_new_range(pool.current_price, pool.tick_spacing);
-                (lower, upper, "No rebalance needed (hold recommended)".to_string())
+                (
+                    lower,
+                    upper,
+                    "No rebalance needed (hold recommended)".to_string(),
+                )
             }
         };
 
@@ -493,10 +510,7 @@ impl RebalanceExecutor {
 
 /// Format a price range for display.
 fn format_range(range: &PriceRange) -> String {
-    format!(
-        "[{:.4} - {:.4}]",
-        range.price_lower, range.price_upper
-    )
+    format!("[{:.4} - {:.4}]", range.price_lower, range.price_upper)
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info};
@@ -92,7 +92,9 @@ impl Protocol {
         match s {
             "orca" => Ok(Protocol::Orca),
             "raydium" => Ok(Protocol::Raydium),
-            other => Err(FlowpilotError::Database(format!("unknown protocol: {other}"))),
+            other => Err(FlowpilotError::Database(format!(
+                "unknown protocol: {other}"
+            ))),
         }
     }
 }

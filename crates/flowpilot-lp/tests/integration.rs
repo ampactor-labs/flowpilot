@@ -8,17 +8,29 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 
 use flowpilot_lp::{
-    // Types
-    ILMetrics, LPPosition, PoolInfo, PositionStatus, Protocol,
-    // Database
-    DbPositionStatus, PositionDb,
     // Rebalance
-    AsymmetricStrategy, CenteredStrategy, HoldStrategy, RebalanceAction, RebalanceContext,
+    AsymmetricStrategy,
+    CenteredStrategy,
+    // Database
+    DbPositionStatus,
+    HoldStrategy,
+    // Alerts
+    ILAlertConfig,
+    ILAlertMonitor,
+    ILAlertType,
+    // Types
+    ILMetrics,
+    LPPosition,
+    PoolInfo,
+    PositionDb,
+    PositionStatus,
+    Protocol,
+    RebalanceAction,
+    RebalanceContext,
     RebalanceStrategy,
     // Tick math
-    price_to_tick, tick_to_price,
-    // Alerts
-    ILAlertConfig, ILAlertMonitor, ILAlertType,
+    price_to_tick,
+    tick_to_price,
 };
 
 // ============================================================================
@@ -315,7 +327,8 @@ mod database_persistence {
             .with_owner("owner_abc")
             .build();
 
-        db.record_position_opened(&position).expect("failed to record");
+        db.record_position_opened(&position)
+            .expect("failed to record");
 
         // Close the position with fees
         db.record_position_closed("db_pos_002", (dec!(0.5), dec!(50)))
@@ -351,7 +364,9 @@ mod database_persistence {
             .expect("failed to close");
 
         // Should only return active positions
-        let active = db.get_active_positions(owner).expect("failed to get active");
+        let active = db
+            .get_active_positions(owner)
+            .expect("failed to get active");
         assert_eq!(active.len(), 2);
         assert!(active.iter().any(|p| p.id == "multi_pos_1"));
         assert!(active.iter().any(|p| p.id == "multi_pos_3"));
@@ -416,7 +431,9 @@ mod database_persistence {
         assert_eq!(raydium.protocol, Protocol::Raydium);
 
         // Both should be in active positions
-        let active = db.get_active_positions(owner).expect("failed to get active");
+        let active = db
+            .get_active_positions(owner)
+            .expect("failed to get active");
         assert_eq!(active.len(), 2);
     }
 }
@@ -516,7 +533,7 @@ mod rebalance_strategies {
         // Use price 1.0 which is the base price (tick 0)
         // Range [-1000, 1000] covers prices around 0.905 to 1.105
         let ctx = RebalanceContext {
-            current_price: dec!(1),  // Price at tick 0
+            current_price: dec!(1), // Price at tick 0
             position_lower_tick: -1000,
             position_upper_tick: 1000,
             tick_spacing: 64,
@@ -606,7 +623,11 @@ mod alert_system {
         let alerts = monitor.evaluate_position(&position, &pool, &metrics);
 
         // Should have IL warning alert
-        assert!(alerts.iter().any(|a| a.alert_type == ILAlertType::ILWarning));
+        assert!(
+            alerts
+                .iter()
+                .any(|a| a.alert_type == ILAlertType::ILWarning)
+        );
     }
 
     #[test]
@@ -628,9 +649,11 @@ mod alert_system {
         let metrics = make_test_metrics("pos_alert_2", dec!(-0.12), true);
         let alerts = monitor.evaluate_position(&position, &pool, &metrics);
 
-        assert!(alerts
-            .iter()
-            .any(|a| a.alert_type == ILAlertType::ILCritical));
+        assert!(
+            alerts
+                .iter()
+                .any(|a| a.alert_type == ILAlertType::ILCritical)
+        );
     }
 
     #[test]
@@ -656,9 +679,11 @@ mod alert_system {
         let metrics_out = make_test_metrics("pos_range", dec!(0), false);
         let alerts = monitor.evaluate_position(&position, &pool, &metrics_out);
 
-        assert!(alerts
-            .iter()
-            .any(|a| a.alert_type == ILAlertType::OutOfRange));
+        assert!(
+            alerts
+                .iter()
+                .any(|a| a.alert_type == ILAlertType::OutOfRange)
+        );
     }
 
     #[test]
@@ -814,9 +839,7 @@ mod multi_protocol {
         db.record_position_opened(&raydium_pos)
             .expect("record raydium");
 
-        let all_positions = db
-            .get_active_positions("multi_user")
-            .expect("get active");
+        let all_positions = db.get_active_positions("multi_user").expect("get active");
         assert_eq!(all_positions.len(), 2);
 
         // Verify different protocols
@@ -870,9 +893,7 @@ mod error_handling {
     fn test_get_positions_empty_owner() {
         let db = PositionDb::in_memory().expect("failed to create db");
 
-        let positions = db
-            .get_active_positions("nonexistent_owner")
-            .expect("get");
+        let positions = db.get_active_positions("nonexistent_owner").expect("get");
         assert!(positions.is_empty());
     }
 }
@@ -908,7 +929,8 @@ mod full_workflow {
             .with_entry_price(dec!(100))
             .build();
 
-        db.record_position_opened(&position).expect("record position");
+        db.record_position_opened(&position)
+            .expect("record position");
 
         // Verify position is active
         let active = db.get_active_positions(owner).expect("get active");
@@ -1011,8 +1033,7 @@ mod full_workflow {
 mod rebalance_executor {
     use super::*;
     use flowpilot_lp::{
-        PriceRange, RebalanceExecutorConfig, RebalanceError,
-        RebalancePlan, RebalanceOutcome,
+        PriceRange, RebalanceError, RebalanceExecutorConfig, RebalanceOutcome, RebalancePlan,
     };
 
     #[test]
@@ -1202,15 +1223,22 @@ mod complete_workflow {
             .with_entry_price(dec!(100))
             .build();
 
-        db.record_position_opened(&position).expect("record position");
+        db.record_position_opened(&position)
+            .expect("record position");
         let active = db.get_active_positions(owner).expect("get active");
         assert_eq!(active.len(), 1);
 
         // === Phase 3: Monitor - Position in range ===
         let metrics_t1 = ILMetrics::calculate(&position, dec!(100), true);
         let alerts_t1 = alert_monitor.evaluate_position(&position, &initial_pool, &metrics_t1);
-        let il_alerts: Vec<_> = alerts_t1.iter()
-            .filter(|a| matches!(a.alert_type, ILAlertType::ILWarning | ILAlertType::ILCritical))
+        let il_alerts: Vec<_> = alerts_t1
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a.alert_type,
+                    ILAlertType::ILWarning | ILAlertType::ILCritical
+                )
+            })
             .collect();
         assert!(il_alerts.is_empty());
 
@@ -1236,7 +1264,10 @@ mod complete_workflow {
 
         let action_out_of_range = strategy.evaluate(&ctx_out_of_range);
         match &action_out_of_range {
-            RebalanceAction::Rebalance { new_lower_tick, new_upper_tick } => {
+            RebalanceAction::Rebalance {
+                new_lower_tick,
+                new_upper_tick,
+            } => {
                 let new_lower_price = tick_to_price(*new_lower_tick);
                 let new_upper_price = tick_to_price(*new_upper_tick);
                 assert!(new_lower_price < dec!(85));
@@ -1252,7 +1283,8 @@ mod complete_workflow {
             .build();
         let metrics_oor = ILMetrics::calculate(&position, dec!(85), false);
         let alerts_oor = alert_monitor.evaluate_position(&position, &pool_oor, &metrics_oor);
-        let oor_alerts: Vec<_> = alerts_oor.iter()
+        let oor_alerts: Vec<_> = alerts_oor
+            .iter()
             .filter(|a| a.alert_type == ILAlertType::OutOfRange)
             .collect();
         assert!(!oor_alerts.is_empty());
@@ -1266,15 +1298,18 @@ mod complete_workflow {
             .with_entry_price(dec!(85))
             .build();
 
-        db.record_position_closed(&position.id, (dec!(0.2), dec!(20))).expect("close");
-        db.record_position_opened(&rebalanced_position).expect("record new");
+        db.record_position_closed(&position.id, (dec!(0.2), dec!(20)))
+            .expect("close");
+        db.record_position_opened(&rebalanced_position)
+            .expect("record new");
 
         let active_after = db.get_active_positions(owner).expect("get active");
         assert_eq!(active_after.len(), 1);
         assert_eq!(active_after[0].id, "workflow_pos_002");
 
         // === Phase 7: Final close ===
-        db.record_position_closed(&rebalanced_position.id, (dec!(0.3), dec!(30))).expect("close");
+        db.record_position_closed(&rebalanced_position.id, (dec!(0.3), dec!(30)))
+            .expect("close");
         let final_active = db.get_active_positions(owner).expect("get active");
         assert!(final_active.is_empty());
     }
@@ -1303,8 +1338,10 @@ mod complete_workflow {
             .with_entry_price(dec!(150))
             .build();
 
-        db.record_position_opened(&orca_position).expect("record orca");
-        db.record_position_opened(&raydium_position).expect("record raydium");
+        db.record_position_opened(&orca_position)
+            .expect("record orca");
+        db.record_position_opened(&raydium_position)
+            .expect("record raydium");
 
         let active = db.get_active_positions(owner).expect("get active");
         assert_eq!(active.len(), 2);
@@ -1322,8 +1359,10 @@ mod complete_workflow {
         let orca_action = conservative.evaluate(&orca_ctx);
         assert_eq!(orca_action, RebalanceAction::Hold);
 
-        db.record_position_closed(&orca_position.id, (dec!(0.1), dec!(10))).expect("close");
-        db.record_position_closed(&raydium_position.id, (dec!(0.05), dec!(5))).expect("close");
+        db.record_position_closed(&orca_position.id, (dec!(0.1), dec!(10)))
+            .expect("close");
+        db.record_position_closed(&raydium_position.id, (dec!(0.05), dec!(5)))
+            .expect("close");
 
         let final_active = db.get_active_positions(owner).expect("get active");
         assert!(final_active.is_empty());
@@ -1346,10 +1385,12 @@ mod complete_workflow {
 
         assert_eq!(db.count_active_positions(owner).expect("count"), 5);
 
-        db.record_position_closed("cons_pos_2", (dec!(0.1), dec!(10))).expect("close");
+        db.record_position_closed("cons_pos_2", (dec!(0.1), dec!(10)))
+            .expect("close");
         assert_eq!(db.count_active_positions(owner).expect("count"), 4);
 
-        db.record_position_closed("cons_pos_4", (dec!(0.2), dec!(20))).expect("close");
+        db.record_position_closed("cons_pos_4", (dec!(0.2), dec!(20)))
+            .expect("close");
         assert_eq!(db.count_active_positions(owner).expect("count"), 3);
 
         let pos2 = db.get_position("cons_pos_2").expect("get").unwrap();

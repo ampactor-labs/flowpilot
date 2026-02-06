@@ -49,8 +49,7 @@ impl AutoExitState {
     /// Record an exit attempt.
     pub fn record_exit(&mut self, position_id: &str) {
         let now = Utc::now();
-        self.last_exit_times
-            .insert(position_id.to_string(), now);
+        self.last_exit_times.insert(position_id.to_string(), now);
 
         // Ensure we're tracking the current day
         let today = now.date_naive();
@@ -100,10 +99,10 @@ impl AutoExitState {
 
 #[cfg(test)]
 mod tests {
+    use super::super::types::AutoExitReason;
     use super::*;
     use crate::types::Protocol;
     use rust_decimal_macros::dec;
-    use super::super::types::AutoExitReason;
 
     #[test]
     fn test_auto_exit_state_cooldown() {

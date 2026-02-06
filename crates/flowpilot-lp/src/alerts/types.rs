@@ -196,10 +196,7 @@ pub enum AutoExitDecision {
     },
 
     /// Exit was blocked by a safeguard.
-    Blocked {
-        position_id: String,
-        reason: String,
-    },
+    Blocked { position_id: String, reason: String },
 }
 
 /// Result of an executed auto-exit.
@@ -335,15 +332,21 @@ mod tests {
 
     #[test]
     fn test_auto_exit_reason_description() {
-        assert!(AutoExitReason::ILThresholdBreached
-            .description()
-            .contains("Impermanent loss"));
-        assert!(AutoExitReason::NetLossThresholdBreached
-            .description()
-            .contains("Net loss"));
-        assert!(AutoExitReason::BothThresholdsBreached
-            .description()
-            .contains("Both"));
+        assert!(
+            AutoExitReason::ILThresholdBreached
+                .description()
+                .contains("Impermanent loss")
+        );
+        assert!(
+            AutoExitReason::NetLossThresholdBreached
+                .description()
+                .contains("Net loss")
+        );
+        assert!(
+            AutoExitReason::BothThresholdsBreached
+                .description()
+                .contains("Both")
+        );
     }
 
     #[test]
@@ -366,7 +369,11 @@ mod tests {
         let alert = result.to_alert();
         assert!(alert.title.contains("AUTO-EXIT EXECUTED"));
         assert!(alert.title.contains("SOL/USDC"));
-        assert!(alert.message.contains("Impermanent loss exceeded threshold"));
+        assert!(
+            alert
+                .message
+                .contains("Impermanent loss exceeded threshold")
+        );
         assert!(alert.message.contains("sig123"));
         assert!(matches!(
             alert.severity,

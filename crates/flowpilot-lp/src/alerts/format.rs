@@ -69,11 +69,12 @@ pub fn format_rebalance_notification(notif: &RebalanceNotification) -> String {
         RebalanceStatus::AutoExecuted => "AUTO-EXECUTED",
     };
 
-    let approval_line = if notif.requires_approval && notif.status == RebalanceStatus::PendingApproval {
-        "\nReply /lp approve or /lp reject to respond."
-    } else {
-        ""
-    };
+    let approval_line =
+        if notif.requires_approval && notif.status == RebalanceStatus::PendingApproval {
+            "\nReply /lp approve or /lp reject to respond."
+        } else {
+            ""
+        };
 
     let message_line = notif
         .message

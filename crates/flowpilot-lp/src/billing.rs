@@ -1,5 +1,5 @@
 use chrono::{DateTime, Utc};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
@@ -129,9 +129,9 @@ impl SubscriptionTier {
     pub fn price_cents(&self) -> u32 {
         match self {
             SubscriptionTier::Free => 0,
-            SubscriptionTier::Starter => 2900,      // $29/month
-            SubscriptionTier::Pro => 9900,          // $99/month
-            SubscriptionTier::Enterprise => 49900,  // $499/month
+            SubscriptionTier::Starter => 2900,     // $29/month
+            SubscriptionTier::Pro => 9900,         // $99/month
+            SubscriptionTier::Enterprise => 49900, // $499/month
         }
     }
 }
@@ -580,7 +580,12 @@ impl SubscriptionManager {
                 "UPDATE subscriptions
                  SET tier = ?1, stripe_subscription_id = ?2, updated_at = ?3
                  WHERE user_id = ?4",
-                params![tier.as_str(), stripe_subscription_id, now.to_rfc3339(), user_id],
+                params![
+                    tier.as_str(),
+                    stripe_subscription_id,
+                    now.to_rfc3339(),
+                    user_id
+                ],
             )
             .map_err(|e| FlowpilotError::Database(e.to_string()))?;
 
@@ -897,18 +902,26 @@ mod tests {
         manager.create_free_subscription("user1").unwrap();
 
         // Free tier allows 10 rebalances
-        assert!(manager
-            .check_limit("user1", UsageType::Rebalance, 5)
-            .unwrap());
-        assert!(manager
-            .check_limit("user1", UsageType::Rebalance, 9)
-            .unwrap());
-        assert!(!manager
-            .check_limit("user1", UsageType::Rebalance, 10)
-            .unwrap());
-        assert!(!manager
-            .check_limit("user1", UsageType::Rebalance, 15)
-            .unwrap());
+        assert!(
+            manager
+                .check_limit("user1", UsageType::Rebalance, 5)
+                .unwrap()
+        );
+        assert!(
+            manager
+                .check_limit("user1", UsageType::Rebalance, 9)
+                .unwrap()
+        );
+        assert!(
+            !manager
+                .check_limit("user1", UsageType::Rebalance, 10)
+                .unwrap()
+        );
+        assert!(
+            !manager
+                .check_limit("user1", UsageType::Rebalance, 15)
+                .unwrap()
+        );
     }
 
     #[test]
@@ -916,12 +929,16 @@ mod tests {
         let manager = SubscriptionManager::in_memory().unwrap();
 
         // No subscription defaults to free tier limits
-        assert!(manager
-            .check_limit("unknown_user", UsageType::Rebalance, 5)
-            .unwrap());
-        assert!(!manager
-            .check_limit("unknown_user", UsageType::Rebalance, 10)
-            .unwrap());
+        assert!(
+            manager
+                .check_limit("unknown_user", UsageType::Rebalance, 5)
+                .unwrap()
+        );
+        assert!(
+            !manager
+                .check_limit("unknown_user", UsageType::Rebalance, 10)
+                .unwrap()
+        );
     }
 
     #[test]
@@ -939,7 +956,11 @@ mod tests {
 
         let active = manager.get_active_subscriptions().unwrap();
         assert_eq!(active.len(), 2);
-        assert!(active.iter().all(|s| s.status == SubscriptionStatus::Active));
+        assert!(
+            active
+                .iter()
+                .all(|s| s.status == SubscriptionStatus::Active)
+        );
     }
 
     #[test]

@@ -9,6 +9,7 @@
 //! - `/lp collect <position_id>` - Collect fees only
 //! - `/lp rebalance <position_id>` - Manual rebalance
 //! - `/lp auto on|off` - Toggle auto-rebalancing
+//! - `/lp exit confirm|reject <position_id>` - Handle auto-exit confirmations
 
 use rust_decimal::Decimal;
 use std::str::FromStr;
@@ -219,6 +220,12 @@ pub fn parse_lp_command(input: &str) -> (LpCommand, Option<String>) {
         ["rebalance"] => (LpCommand::Rebalance, None),
         ["auto", state] => (LpCommand::Auto, Some(state.to_string())),
         ["auto"] => (LpCommand::Auto, None),
+        ["exit", "confirm", id] => (LpCommand::ExitConfirm, Some(id.to_string())),
+        ["exit", "reject", id] => (LpCommand::ExitReject, Some(id.to_string())),
+        ["exit", "confirm"] => (LpCommand::ExitConfirm, None),
+        ["exit", "reject"] => (LpCommand::ExitReject, None),
+        ["exit", "pending"] => (LpCommand::ExitPending, None),
+        ["exit"] => (LpCommand::ExitPending, None),
         _ => (LpCommand::Unknown, None),
     }
 }
@@ -244,6 +251,12 @@ pub enum LpCommand {
     Rebalance,
     /// Toggle auto-rebalancing.
     Auto,
+    /// Confirm a pending auto-exit.
+    ExitConfirm,
+    /// Reject a pending auto-exit.
+    ExitReject,
+    /// Show pending auto-exit confirmations.
+    ExitPending,
     /// Unknown command.
     Unknown,
 }
@@ -319,14 +332,14 @@ pub fn parse_open_args(args: &str) -> Result<OpenPositionArgs, String> {
 
     let pool = parts[0].to_string();
 
-    let lower_price = Decimal::from_str(parts[1])
-        .map_err(|_| format!("Invalid lower price: {}", parts[1]))?;
+    let lower_price =
+        Decimal::from_str(parts[1]).map_err(|_| format!("Invalid lower price: {}", parts[1]))?;
 
-    let upper_price = Decimal::from_str(parts[2])
-        .map_err(|_| format!("Invalid upper price: {}", parts[2]))?;
+    let upper_price =
+        Decimal::from_str(parts[2]).map_err(|_| format!("Invalid upper price: {}", parts[2]))?;
 
-    let amount = Decimal::from_str(parts[3])
-        .map_err(|_| format!("Invalid amount: {}", parts[3]))?;
+    let amount =
+        Decimal::from_str(parts[3]).map_err(|_| format!("Invalid amount: {}", parts[3]))?;
 
     // Validate price range
     if lower_price >= upper_price {
@@ -374,6 +387,11 @@ pub fn format_lp_help() -> String {
      /lp collect <id>  - Collect fees only (or 'all')\n\
      /lp rebalance <id> - Manual rebalance trigger\n\
      /lp auto on|off   - Toggle auto-rebalancing\n\
+     \n\
+     Auto-Exit Commands:\n\
+     /lp exit          - Show pending auto-exit confirmations\n\
+     /lp exit confirm <id> - Confirm and execute auto-exit\n\
+     /lp exit reject <id>  - Reject pending auto-exit\n\
      \n\
      /lp help          - Show this help message\n\
      \n\
@@ -596,7 +614,8 @@ pub fn format_auto_toggle(state: AutoState, affected_positions: usize) -> String
          \n\
          {}",
         match state {
-            AutoState::On => "Positions will be automatically rebalanced when they go out of range.",
+            AutoState::On =>
+                "Positions will be automatically rebalanced when they go out of range.",
             AutoState::Off => "Positions will NOT be automatically rebalanced.",
         },
         state = state_str,
@@ -606,11 +625,7 @@ pub fn format_auto_toggle(state: AutoState, affected_positions: usize) -> String
 
 /// Format error message for action commands.
 pub fn format_action_error(command: &str, error: &str) -> String {
-    format!(
-        "Error: {cmd} failed\n\n{err}",
-        cmd = command,
-        err = error,
-    )
+    format!("Error: {cmd} failed\n\n{err}", cmd = command, err = error,)
 }
 
 /// Format message for missing position ID.
@@ -630,6 +645,217 @@ pub fn format_missing_auto_state() -> String {
      'on' enables automatic rebalancing.\n\
      'off' disables automatic rebalancing."
         .to_string()
+}
+
+// ============================================================================
+// Auto-exit command formatters
+// ============================================================================
+
+use crate::alerts::{AutoExitReason, PendingAutoExit};
+
+/// Format the list of pending auto-exit confirmations.
+pub fn format_pending_auto_exits(pending: &[&PendingAutoExit]) -> String {
+    if pending.is_empty() {
+        return "No pending auto-exit confirmations.\n\n\
+                Auto-exit triggers when IL thresholds are breached.\n\
+                Configure thresholds in your config file."
+            .to_string();
+    }
+
+    let mut lines = vec!["Pending Auto-Exit Confirmations".to_string(), String::new()];
+
+    for p in pending {
+        let il_pct = p.il_ratio * Decimal::ONE_HUNDRED;
+        let short_id = truncate_address(&p.position_id);
+        let expires_in = (p.expires_at - chrono::Utc::now()).num_seconds();
+        let expires_str = if expires_in > 0 {
+            format!("{}s", expires_in)
+        } else {
+            "EXPIRED".to_string()
+        };
+
+        lines.push(format!(
+            "{pool} ({protocol})\n\
+             Position: {pos_id}\n\
+             IL: {il:.2}% | Net P&L: {net:.2}%\n\
+             Reason: {reason}\n\
+             Expires: {expires}\n\
+             \n\
+             /lp exit confirm {short}\n\
+             /lp exit reject {short}\n",
+            pool = p.pool_name,
+            protocol = p.protocol,
+            pos_id = short_id,
+            il = il_pct,
+            net = p.net_pnl_pct,
+            reason = format_auto_exit_reason(p.reason),
+            expires = expires_str,
+            short = &p.position_id[..8.min(p.position_id.len())],
+        ));
+    }
+
+    lines.join("\n")
+}
+
+/// Format the auto-exit reason for display.
+pub fn format_auto_exit_reason(reason: AutoExitReason) -> &'static str {
+    match reason {
+        AutoExitReason::ILThresholdBreached => "IL threshold breached",
+        AutoExitReason::NetLossThresholdBreached => "Net loss threshold breached",
+        AutoExitReason::BothThresholdsBreached => "Both IL and net loss thresholds breached",
+    }
+}
+
+/// Format success message for confirmed auto-exit.
+pub fn format_exit_confirm_success(
+    pool_name: &str,
+    position_id: &str,
+    il_ratio: Decimal,
+    net_pnl_pct: Decimal,
+    tx_signature: Option<&str>,
+) -> String {
+    let il_pct = il_ratio * Decimal::ONE_HUNDRED;
+    let tx_str = tx_signature
+        .map(|s| format!("\nTransaction: {}", truncate_address(s)))
+        .unwrap_or_default();
+
+    format!(
+        "Auto-Exit Confirmed\n\
+         \n\
+         Pool: {pool}\n\
+         Position: {pos_id}\n\
+         \n\
+         Final IL: {il:.2}%\n\
+         Final Net P&L: {net:.2}%\n\
+         \n\
+         Position closing in progress...{tx}",
+        pool = pool_name,
+        pos_id = truncate_address(position_id),
+        il = il_pct,
+        net = net_pnl_pct,
+        tx = tx_str,
+    )
+}
+
+/// Format success message for rejected auto-exit.
+pub fn format_exit_reject_success(pool_name: &str, position_id: &str) -> String {
+    format!(
+        "Auto-Exit Rejected\n\
+         \n\
+         Pool: {pool}\n\
+         Position: {pos_id}\n\
+         \n\
+         The position will NOT be closed.\n\
+         You may receive another auto-exit request if thresholds remain breached.",
+        pool = pool_name,
+        pos_id = truncate_address(position_id),
+    )
+}
+
+/// Format error message for auto-exit not found.
+pub fn format_exit_not_found(position_id: &str) -> String {
+    format!(
+        "No pending auto-exit for position: {}\n\n\
+         Use /lp exit to see all pending confirmations.",
+        truncate_address(position_id)
+    )
+}
+
+/// Format message for missing position ID in exit command.
+pub fn format_missing_exit_position_id(action: &str) -> String {
+    format!(
+        "Missing position ID.\n\n\
+         Usage: /lp exit {action} <position_id>\n\n\
+         Use /lp exit to see pending confirmations.",
+        action = action,
+    )
+}
+
+/// Format the auto-exit pending notification (for Telegram alerts).
+pub fn format_auto_exit_pending_notification(
+    pool_name: &str,
+    position_id: &str,
+    protocol: &str,
+    il_ratio: Decimal,
+    net_pnl_pct: Decimal,
+    reason: AutoExitReason,
+    expires_at: chrono::DateTime<chrono::Utc>,
+) -> String {
+    let il_pct = il_ratio * Decimal::ONE_HUNDRED;
+    let short_id = &position_id[..8.min(position_id.len())];
+
+    format!(
+        "AUTO-EXIT CONFIRMATION NEEDED\n\
+         \n\
+         Pool: {pool} ({protocol})\n\
+         Position: {pos_id}\n\
+         \n\
+         Current IL: {il:.2}%\n\
+         Current Net P&L: {net:.2}%\n\
+         Reason: {reason}\n\
+         \n\
+         Expires: {expires}\n\
+         \n\
+         Reply:\n\
+         /lp exit confirm {short} - Execute exit\n\
+         /lp exit reject {short} - Cancel\n\
+         \n\
+         WARNING: Confirming will permanently close this position.",
+        pool = pool_name,
+        protocol = protocol,
+        pos_id = truncate_address(position_id),
+        il = il_pct,
+        net = net_pnl_pct,
+        reason = format_auto_exit_reason(reason),
+        expires = expires_at.format("%H:%M:%S UTC"),
+        short = short_id,
+    )
+}
+
+/// Format the auto-exit executed notification (for Telegram alerts).
+#[allow(clippy::too_many_arguments)]
+pub fn format_auto_exit_executed_notification(
+    pool_name: &str,
+    position_id: &str,
+    protocol: &str,
+    il_ratio: Decimal,
+    net_pnl_pct: Decimal,
+    token_a_withdrawn: Decimal,
+    token_b_withdrawn: Decimal,
+    token_a_symbol: &str,
+    token_b_symbol: &str,
+    tx_signature: Option<&str>,
+) -> String {
+    let il_pct = il_ratio * Decimal::ONE_HUNDRED;
+    let tx_str = tx_signature
+        .map(|s| format!("Transaction: {}", truncate_address(s)))
+        .unwrap_or_else(|| "Transaction: pending".to_string());
+
+    format!(
+        "AUTO-EXIT EXECUTED\n\
+         \n\
+         Pool: {pool} ({protocol})\n\
+         Position: {pos_id}\n\
+         \n\
+         Final IL: {il:.2}%\n\
+         Final Net P&L: {net:.2}%\n\
+         \n\
+         Withdrawn:\n\
+           {amt_a:.6} {sym_a}\n\
+           {amt_b:.6} {sym_b}\n\
+         \n\
+         {tx}",
+        pool = pool_name,
+        protocol = protocol,
+        pos_id = truncate_address(position_id),
+        il = il_pct,
+        net = net_pnl_pct,
+        amt_a = token_a_withdrawn,
+        sym_a = token_a_symbol,
+        amt_b = token_b_withdrawn,
+        sym_b = token_b_symbol,
+        tx = tx_str,
+    )
 }
 
 #[cfg(test)]
@@ -951,7 +1177,11 @@ mod tests {
     fn test_parse_open_args_lower_gte_upper() {
         let result = parse_open_args("SOL/USDC 200 100 10");
         assert!(result.is_err());
-        assert!(result.unwrap_err().contains("Lower price must be less than upper price"));
+        assert!(
+            result
+                .unwrap_err()
+                .contains("Lower price must be less than upper price")
+        );
     }
 
     #[test]
@@ -1078,13 +1308,7 @@ mod tests {
 
     #[test]
     fn test_format_collect_all_success() {
-        let result = format_collect_all_success(
-            3,
-            dec!(0.15),
-            dec!(22.5),
-            "SOL",
-            "USDC",
-        );
+        let result = format_collect_all_success(3, dec!(0.15), dec!(22.5), "SOL", "USDC");
         assert!(result.contains("Fees Collected from All Positions"));
         assert!(result.contains("Positions: 3"));
         assert!(result.contains("0.150000 SOL"));
@@ -1158,5 +1382,194 @@ mod tests {
         assert!(help.contains("/lp auto"));
         assert!(help.contains("Action Commands:"));
         assert!(help.contains("Read Operations:"));
+    }
+
+    // ========================================================================
+    // Auto-exit command parser tests
+    // ========================================================================
+
+    #[test]
+    fn test_parse_lp_command_exit_confirm() {
+        let (cmd, arg) = parse_lp_command("exit confirm abc123");
+        assert_eq!(cmd, LpCommand::ExitConfirm);
+        assert_eq!(arg, Some("abc123".to_string()));
+    }
+
+    #[test]
+    fn test_parse_lp_command_exit_confirm_no_id() {
+        let (cmd, arg) = parse_lp_command("exit confirm");
+        assert_eq!(cmd, LpCommand::ExitConfirm);
+        assert_eq!(arg, None);
+    }
+
+    #[test]
+    fn test_parse_lp_command_exit_reject() {
+        let (cmd, arg) = parse_lp_command("exit reject abc123");
+        assert_eq!(cmd, LpCommand::ExitReject);
+        assert_eq!(arg, Some("abc123".to_string()));
+    }
+
+    #[test]
+    fn test_parse_lp_command_exit_reject_no_id() {
+        let (cmd, arg) = parse_lp_command("exit reject");
+        assert_eq!(cmd, LpCommand::ExitReject);
+        assert_eq!(arg, None);
+    }
+
+    #[test]
+    fn test_parse_lp_command_exit_pending() {
+        let (cmd, arg) = parse_lp_command("exit pending");
+        assert_eq!(cmd, LpCommand::ExitPending);
+        assert_eq!(arg, None);
+    }
+
+    #[test]
+    fn test_parse_lp_command_exit_default() {
+        let (cmd, arg) = parse_lp_command("exit");
+        assert_eq!(cmd, LpCommand::ExitPending);
+        assert_eq!(arg, None);
+    }
+
+    // ========================================================================
+    // Auto-exit formatter tests
+    // ========================================================================
+
+    #[test]
+    fn test_format_pending_auto_exits_empty() {
+        let result = format_pending_auto_exits(&[]);
+        assert!(result.contains("No pending auto-exit confirmations"));
+    }
+
+    #[test]
+    fn test_format_pending_auto_exits_with_items() {
+        use crate::types::Protocol;
+
+        let pending = PendingAutoExit {
+            position_id: "pos123456789abcdef".to_string(),
+            pool_name: "SOL/USDC".to_string(),
+            protocol: Protocol::Orca,
+            il_ratio: dec!(-0.25),
+            net_pnl_pct: dec!(-20),
+            reason: AutoExitReason::ILThresholdBreached,
+            requested_at: Utc::now(),
+            expires_at: Utc::now() + chrono::Duration::seconds(300),
+        };
+
+        let result = format_pending_auto_exits(&[&pending]);
+        assert!(result.contains("Pending Auto-Exit Confirmations"));
+        assert!(result.contains("SOL/USDC"));
+        assert!(result.contains("Orca"));
+        assert!(result.contains("/lp exit confirm"));
+        assert!(result.contains("/lp exit reject"));
+    }
+
+    #[test]
+    fn test_format_auto_exit_reason() {
+        assert!(format_auto_exit_reason(AutoExitReason::ILThresholdBreached).contains("IL"));
+        assert!(
+            format_auto_exit_reason(AutoExitReason::NetLossThresholdBreached).contains("Net loss")
+        );
+        assert!(format_auto_exit_reason(AutoExitReason::BothThresholdsBreached).contains("Both"));
+    }
+
+    #[test]
+    fn test_format_exit_confirm_success() {
+        let result = format_exit_confirm_success(
+            "SOL/USDC",
+            "pos123456789abcdef",
+            dec!(-0.25),
+            dec!(-20),
+            Some("sig123456789abcdef"),
+        );
+        assert!(result.contains("Auto-Exit Confirmed"));
+        assert!(result.contains("SOL/USDC"));
+        assert!(result.contains("-25.00%")); // IL percentage
+        assert!(result.contains("-20.00%")); // Net P&L
+        assert!(result.contains("Transaction:"));
+    }
+
+    #[test]
+    fn test_format_exit_confirm_success_no_tx() {
+        let result = format_exit_confirm_success(
+            "SOL/USDC",
+            "pos123456789abcdef",
+            dec!(-0.25),
+            dec!(-20),
+            None,
+        );
+        assert!(result.contains("Auto-Exit Confirmed"));
+        assert!(!result.contains("Transaction:"));
+    }
+
+    #[test]
+    fn test_format_exit_reject_success() {
+        let result = format_exit_reject_success("SOL/USDC", "pos123456789abcdef");
+        assert!(result.contains("Auto-Exit Rejected"));
+        assert!(result.contains("SOL/USDC"));
+        assert!(result.contains("will NOT be closed"));
+    }
+
+    #[test]
+    fn test_format_exit_not_found() {
+        let result = format_exit_not_found("pos123456789abcdef");
+        assert!(result.contains("No pending auto-exit"));
+        assert!(result.contains("/lp exit"));
+    }
+
+    #[test]
+    fn test_format_missing_exit_position_id() {
+        let result = format_missing_exit_position_id("confirm");
+        assert!(result.contains("Missing position ID"));
+        assert!(result.contains("/lp exit confirm <position_id>"));
+    }
+
+    #[test]
+    fn test_format_auto_exit_pending_notification() {
+        let result = format_auto_exit_pending_notification(
+            "SOL/USDC",
+            "pos123456789abcdef",
+            "Orca",
+            dec!(-0.25),
+            dec!(-20),
+            AutoExitReason::ILThresholdBreached,
+            Utc::now() + chrono::Duration::seconds(300),
+        );
+        assert!(result.contains("AUTO-EXIT CONFIRMATION NEEDED"));
+        assert!(result.contains("SOL/USDC"));
+        assert!(result.contains("Orca"));
+        assert!(result.contains("/lp exit confirm"));
+        assert!(result.contains("/lp exit reject"));
+        assert!(result.contains("WARNING"));
+    }
+
+    #[test]
+    fn test_format_auto_exit_executed_notification() {
+        let result = format_auto_exit_executed_notification(
+            "SOL/USDC",
+            "pos123456789abcdef",
+            "Orca",
+            dec!(-0.25),
+            dec!(-20),
+            dec!(10),
+            dec!(1500),
+            "SOL",
+            "USDC",
+            Some("sig123456789abcdef"),
+        );
+        assert!(result.contains("AUTO-EXIT EXECUTED"));
+        assert!(result.contains("SOL/USDC"));
+        assert!(result.contains("Withdrawn:"));
+        assert!(result.contains("10.000000 SOL"));
+        assert!(result.contains("1500.000000 USDC"));
+        assert!(result.contains("Transaction:"));
+    }
+
+    #[test]
+    fn test_format_lp_help_includes_exit_commands() {
+        let help = format_lp_help();
+        assert!(help.contains("/lp exit"));
+        assert!(help.contains("exit confirm"));
+        assert!(help.contains("exit reject"));
+        assert!(help.contains("Auto-Exit Commands:"));
     }
 }

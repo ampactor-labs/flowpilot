@@ -262,21 +262,31 @@ mod tests {
 
     #[test]
     fn test_rebalance_reason_descriptions() {
-        assert!(RebalanceReason::OutOfRange
-            .description()
-            .contains("out of range"));
-        assert!(RebalanceReason::NearBoundary
-            .description()
-            .contains("boundary"));
-        assert!(RebalanceReason::ManualRequest
-            .description()
-            .contains("Manual"));
-        assert!(RebalanceReason::Scheduled
-            .description()
-            .contains("Scheduled"));
-        assert!(RebalanceReason::StrategyDriven
-            .description()
-            .contains("Strategy"));
+        assert!(
+            RebalanceReason::OutOfRange
+                .description()
+                .contains("out of range")
+        );
+        assert!(
+            RebalanceReason::NearBoundary
+                .description()
+                .contains("boundary")
+        );
+        assert!(
+            RebalanceReason::ManualRequest
+                .description()
+                .contains("Manual")
+        );
+        assert!(
+            RebalanceReason::Scheduled
+                .description()
+                .contains("Scheduled")
+        );
+        assert!(
+            RebalanceReason::StrategyDriven
+                .description()
+                .contains("Strategy")
+        );
     }
 
     #[test]

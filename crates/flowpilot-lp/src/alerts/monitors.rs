@@ -447,7 +447,10 @@ impl ILAutoExitMonitor {
     /// Returns the pending exit info if confirmation was valid, or an error if:
     /// - No pending confirmation exists
     /// - The confirmation has expired
-    pub fn confirm_auto_exit(&mut self, position_id: &str) -> Result<PendingAutoExit, AutoExitError> {
+    pub fn confirm_auto_exit(
+        &mut self,
+        position_id: &str,
+    ) -> Result<PendingAutoExit, AutoExitError> {
         // Check if there's a pending confirmation
         let pending = self
             .auto_exit_state
@@ -698,9 +701,11 @@ mod tests {
         let metrics2 = make_metrics(dec!(-0.02), false);
         let alerts = monitor.evaluate_position(&position, &pool, &metrics2);
 
-        assert!(alerts
-            .iter()
-            .any(|a| a.alert_type == ILAlertType::OutOfRange));
+        assert!(
+            alerts
+                .iter()
+                .any(|a| a.alert_type == ILAlertType::OutOfRange)
+        );
     }
 
     #[test]
@@ -719,9 +724,11 @@ mod tests {
         let metrics3 = make_metrics(dec!(-0.02), true);
         let alerts = monitor.evaluate_position(&position, &pool, &metrics3);
 
-        assert!(alerts
-            .iter()
-            .any(|a| a.alert_type == ILAlertType::BackInRange));
+        assert!(
+            alerts
+                .iter()
+                .any(|a| a.alert_type == ILAlertType::BackInRange)
+        );
     }
 
     #[test]
@@ -923,7 +930,10 @@ mod tests {
         let decision = monitor.evaluate_auto_exit(&position, &pool, &metrics);
         assert!(matches!(
             decision,
-            AutoExitDecision::PendingConfirmation { reason: AutoExitReason::ILThresholdBreached, .. }
+            AutoExitDecision::PendingConfirmation {
+                reason: AutoExitReason::ILThresholdBreached,
+                ..
+            }
         ));
     }
 
@@ -957,7 +967,10 @@ mod tests {
         let decision = monitor.evaluate_auto_exit(&position, &pool, &metrics);
         assert!(matches!(
             decision,
-            AutoExitDecision::ExecuteExit { reason: AutoExitReason::ILThresholdBreached, .. }
+            AutoExitDecision::ExecuteExit {
+                reason: AutoExitReason::ILThresholdBreached,
+                ..
+            }
         ));
     }
 
@@ -971,7 +984,7 @@ mod tests {
         let metrics = ILMetrics {
             position_id: position.id.clone(),
             current_price: dec!(150),
-            il_ratio: dec!(-0.30),  // Breaches -25%
+            il_ratio: dec!(-0.30), // Breaches -25%
             il_absolute: dec!(-900),
             lp_value: dec!(2100),
             hodl_value: dec!(3000),
