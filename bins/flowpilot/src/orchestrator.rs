@@ -131,6 +131,34 @@ impl Orchestrator {
             }
         }
 
+        // DCA strategy
+        if matches!(
+            self.strategy_choice,
+            StrategyChoice::Dca | StrategyChoice::All
+        ) && let Some(ref dca_config) = self.config.dca
+            && dca_config.enabled
+        {
+            // Convert from flowpilot_core::config::DcaConfig to flowpilot_dca::DcaConfig
+            let dca_strategy_config = flowpilot_dca::DcaConfig {
+                enabled: dca_config.enabled,
+                pair: dca_config.pair.clone(),
+                purchase_amount: dca_config.purchase_amount,
+                interval_secs: dca_config.interval_secs,
+                total_budget: dca_config.total_budget,
+                max_price: dca_config.max_price,
+                min_price: dca_config.min_price,
+                use_jito: dca_config.use_jito,
+                jito_tip_lamports: dca_config.jito_tip_lamports,
+            };
+            let dca_strategy = flowpilot_dca::DcaStrategy::new(
+                dca_strategy_config,
+                exchange.clone(),
+                risk_gate.clone(),
+            );
+            strategies.push(Box::new(dca_strategy));
+            info!(pair = %dca_config.pair, "dca strategy enabled");
+        }
+
         if strategies.is_empty() {
             warn!("no strategies enabled, nothing to do");
             return Ok(());

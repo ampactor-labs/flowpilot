@@ -1,4 +1,5 @@
 use clap::{Parser, ValueEnum};
+use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -53,6 +54,78 @@ pub enum Command {
 
     /// Start interactive Telegram bot mode
     Bot,
+
+    /// Start the web server (REST API + WebSocket)
+    Server {
+        /// Host address to bind to
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+
+        /// Port to listen on
+        #[arg(short, long, default_value = "8080")]
+        port: u16,
+
+        /// Path to TOML config file
+        #[arg(short, long, default_value = "config/default.toml")]
+        config: String,
+
+        /// Enable CORS for development
+        #[arg(long, default_value = "true")]
+        cors: bool,
+    },
+
+    /// Export trade history to file
+    Export {
+        /// Output format (csv or json)
+        #[arg(short, long, default_value = "csv")]
+        format: String,
+
+        /// Output file path
+        #[arg(short, long)]
+        output: PathBuf,
+
+        /// Start date filter (ISO 8601, e.g., 2024-01-01)
+        #[arg(long)]
+        from: Option<String>,
+
+        /// End date filter (ISO 8601, e.g., 2024-12-31)
+        #[arg(long)]
+        to: Option<String>,
+
+        /// Path to SQLite database file
+        #[arg(long, default_value = "data/flowpilot.db")]
+        db: String,
+    },
+
+    /// Show performance metrics
+    Metrics {
+        /// Filter by strategy name (grid, arb, lp, dca)
+        #[arg(long)]
+        strategy: Option<String>,
+
+        /// Path to SQLite database file
+        #[arg(long, default_value = "data/flowpilot.db")]
+        db: String,
+    },
+
+    /// Generate tax report for a given year
+    TaxReport {
+        /// Tax year to generate report for
+        #[arg(long)]
+        year: i32,
+
+        /// Cost basis method (fifo, lifo, hifo)
+        #[arg(long, default_value = "fifo")]
+        method: String,
+
+        /// Output file path for Form 8949 CSV
+        #[arg(short, long)]
+        output: PathBuf,
+
+        /// Path to SQLite database file
+        #[arg(long, default_value = "data/flowpilot.db")]
+        db: String,
+    },
 }
 
 #[derive(clap::Subcommand, Debug)]
@@ -114,5 +187,6 @@ pub enum StrategyChoice {
     Grid,
     Arb,
     Lp,
+    Dca,
     All,
 }

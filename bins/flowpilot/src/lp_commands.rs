@@ -2,8 +2,8 @@
 
 use flowpilot_core::config::AppConfig;
 use flowpilot_lp::{
-    format_lp_pools, format_lp_position, format_lp_status, format_position_not_found,
-    ILMetrics, OrcaClient, PositionReader,
+    ILMetrics, OrcaClient, PositionReader, format_lp_pools, format_lp_position, format_lp_status,
+    format_position_not_found,
 };
 use flowpilot_solana::Wallet;
 
@@ -12,9 +12,10 @@ use crate::cli::LpSubcommand;
 /// Execute an LP subcommand.
 pub async fn execute(subcommand: LpSubcommand, config: &AppConfig) -> anyhow::Result<()> {
     // Get Solana config
-    let sol_config = config.solana.as_ref().ok_or_else(|| {
-        anyhow::anyhow!("LP commands require [solana] config section")
-    })?;
+    let sol_config = config
+        .solana
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("LP commands require [solana] config section"))?;
 
     // Create clients using RPC URL from config
     let orca_client = OrcaClient::new(&sol_config.rpc_url);
@@ -38,9 +39,16 @@ pub async fn execute(subcommand: LpSubcommand, config: &AppConfig) -> anyhow::Re
             run_positions(&orca_client, &wallet).await?;
         }
 
-        LpSubcommand::Open { pool, lower, upper, amount } => {
-            println!("Opening position on pool {} with range {}-{} and amount {}",
-                     pool, lower, upper, amount);
+        LpSubcommand::Open {
+            pool,
+            lower,
+            upper,
+            amount,
+        } => {
+            println!(
+                "Opening position on pool {} with range {}-{} and amount {}",
+                pool, lower, upper, amount
+            );
             println!("(Live position opening not implemented - use Telegram bot or direct SDK)");
         }
 
@@ -82,7 +90,9 @@ async fn run_status(orca_client: &OrcaClient, wallet: &Wallet) -> anyhow::Result
         let pool = orca_client
             .get_pool_state(&position.pool_address)
             .await
-            .map_err(|e| anyhow::anyhow!("failed to fetch pool {}: {}", position.pool_address, e))?;
+            .map_err(|e| {
+                anyhow::anyhow!("failed to fetch pool {}: {}", position.pool_address, e)
+            })?;
 
         let in_range = position.is_in_range(pool.current_tick);
         let metrics = ILMetrics::calculate(position, pool.current_price, in_range);
@@ -129,10 +139,8 @@ async fn run_pools(orca_client: &OrcaClient, wallet: &Wallet) -> anyhow::Result<
         .map_err(|e| anyhow::anyhow!("failed to fetch positions: {}", e))?;
 
     // Get unique pool addresses
-    let mut pool_addresses: Vec<String> = positions
-        .iter()
-        .map(|p| p.pool_address.clone())
-        .collect();
+    let mut pool_addresses: Vec<String> =
+        positions.iter().map(|p| p.pool_address.clone()).collect();
     pool_addresses.sort();
     pool_addresses.dedup();
 
@@ -207,9 +215,9 @@ async fn run_positions(orca_client: &OrcaClient, wallet: &Wallet) -> anyhow::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Utc;
     use flowpilot_lp::{LPPosition, PoolInfo, PositionStatus, Protocol};
     use rust_decimal::Decimal;
-    use chrono::Utc;
 
     fn create_test_position() -> LPPosition {
         LPPosition {
@@ -376,7 +384,10 @@ mod tests {
 
         // value = token_a_amount * price + token_b_amount
         // value = 10 * 150 + 1500 = 3000
-        assert_eq!(position.value_in_token_b(current_price), Decimal::from(3000));
+        assert_eq!(
+            position.value_in_token_b(current_price),
+            Decimal::from(3000)
+        );
     }
 
     #[test]
@@ -386,7 +397,10 @@ mod tests {
 
         // unclaimed = fees_a_unclaimed * price + fees_b_unclaimed
         // unclaimed = 0.5 * 150 + 75 = 150
-        assert_eq!(position.unclaimed_fees_value(current_price), Decimal::from(150));
+        assert_eq!(
+            position.unclaimed_fees_value(current_price),
+            Decimal::from(150)
+        );
     }
 
     #[test]
@@ -412,7 +426,9 @@ mod tests {
     fn test_lp_subcommand_variants() {
         // Test that all subcommand variants can be constructed
         let _ = LpSubcommand::Status;
-        let _ = LpSubcommand::Position { id: "test".to_string() };
+        let _ = LpSubcommand::Position {
+            id: "test".to_string(),
+        };
         let _ = LpSubcommand::Pools;
         let _ = LpSubcommand::Positions;
         let _ = LpSubcommand::Open {
@@ -421,9 +437,15 @@ mod tests {
             upper: Decimal::from(200),
             amount: Decimal::from(10),
         };
-        let _ = LpSubcommand::Close { id: "test".to_string() };
-        let _ = LpSubcommand::Collect { id: "test".to_string() };
-        let _ = LpSubcommand::Rebalance { id: "test".to_string() };
+        let _ = LpSubcommand::Close {
+            id: "test".to_string(),
+        };
+        let _ = LpSubcommand::Collect {
+            id: "test".to_string(),
+        };
+        let _ = LpSubcommand::Rebalance {
+            id: "test".to_string(),
+        };
     }
 
     #[test]

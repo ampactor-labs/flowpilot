@@ -9,17 +9,18 @@ use tracing::{error, info};
 
 use flowpilot_core::config::AppConfig;
 use flowpilot_lp::{
-    format_invalid_command, format_lp_help, format_lp_pools, format_lp_position,
-    format_lp_status, format_position_not_found, parse_lp_command, ILMetrics, LpCommand,
-    OrcaClient, PositionReader,
+    ILMetrics, LpCommand, OrcaClient, PositionReader, format_invalid_command, format_lp_help,
+    format_lp_pools, format_lp_position, format_lp_status, format_position_not_found,
+    parse_lp_command,
 };
 use flowpilot_solana::Wallet;
 
 /// Run the Telegram bot in interactive mode.
 pub async fn run_bot(config: AppConfig) -> anyhow::Result<()> {
-    let tg_config = config.telegram.as_ref().ok_or_else(|| {
-        anyhow::anyhow!("Telegram bot requires [telegram] config section")
-    })?;
+    let tg_config = config
+        .telegram
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("Telegram bot requires [telegram] config section"))?;
 
     let sol_config = config.solana.as_ref().ok_or_else(|| {
         anyhow::anyhow!("Telegram bot requires [solana] config section for LP commands")
@@ -40,10 +41,8 @@ pub async fn run_bot(config: AppConfig) -> anyhow::Result<()> {
     let bot = Bot::new(&tg_config.bot_token);
 
     // Create message handler
-    let handler = Update::filter_message().branch(
-        dptree::filter(|msg: Message| msg.text().is_some())
-            .endpoint(handle_message),
-    );
+    let handler = Update::filter_message()
+        .branch(dptree::filter(|msg: Message| msg.text().is_some()).endpoint(handle_message));
 
     // Pass dependencies to handler
     let deps = dptree::deps![orca_client, wallet];
@@ -88,11 +87,28 @@ async fn handle_message(
         },
         LpCommand::Pools => handle_pools(&orca_client, &wallet).await,
         LpCommand::Help => format_lp_help(),
-        LpCommand::Open => "Position opening via Telegram coming soon.\nUse CLI: flowpilot lp open".to_string(),
-        LpCommand::Close => "Position closing via Telegram coming soon.\nUse CLI: flowpilot lp close".to_string(),
-        LpCommand::Collect => "Fee collection via Telegram coming soon.\nUse CLI: flowpilot lp collect".to_string(),
-        LpCommand::Rebalance => "Rebalancing via Telegram coming soon.\nUse CLI: flowpilot lp rebalance".to_string(),
+        LpCommand::Open => {
+            "Position opening via Telegram coming soon.\nUse CLI: flowpilot lp open".to_string()
+        }
+        LpCommand::Close => {
+            "Position closing via Telegram coming soon.\nUse CLI: flowpilot lp close".to_string()
+        }
+        LpCommand::Collect => {
+            "Fee collection via Telegram coming soon.\nUse CLI: flowpilot lp collect".to_string()
+        }
+        LpCommand::Rebalance => {
+            "Rebalancing via Telegram coming soon.\nUse CLI: flowpilot lp rebalance".to_string()
+        }
         LpCommand::Auto => "Auto-rebalancing toggle coming soon.".to_string(),
+        LpCommand::ExitConfirm => {
+            "Usage: /lp exit confirm <position_id>\nConfirms auto-exit for a position.".to_string()
+        }
+        LpCommand::ExitReject => {
+            "Usage: /lp exit reject <position_id>\nRejects auto-exit for a position.".to_string()
+        }
+        LpCommand::ExitPending => {
+            "Use /lp status to see positions with pending auto-exit.".to_string()
+        }
         LpCommand::Unknown => format_invalid_command(args),
     };
 
@@ -168,10 +184,8 @@ async fn handle_pools(orca_client: &OrcaClient, wallet: &Wallet) -> String {
         Err(e) => return format!("Error fetching positions: {}", e),
     };
 
-    let mut pool_addresses: Vec<String> = positions
-        .iter()
-        .map(|p| p.pool_address.clone())
-        .collect();
+    let mut pool_addresses: Vec<String> =
+        positions.iter().map(|p| p.pool_address.clone()).collect();
     pool_addresses.sort();
     pool_addresses.dedup();
 

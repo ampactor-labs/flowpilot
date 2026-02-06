@@ -4,12 +4,16 @@ mod lp_strategy;
 mod orchestrator;
 mod telegram_bot;
 
+use std::sync::Arc;
+
 use clap::Parser;
 use rust_decimal::Decimal;
+use tokio::sync::RwLock;
 use tracing_subscriber::{EnvFilter, fmt};
 
-use flowpilot_core::config::AppConfig;
 use cli::{Cli, Command, LpSubcommand};
+use flowpilot_core::config::AppConfig;
+use flowpilot_core::types::Portfolio;
 use orchestrator::Orchestrator;
 
 #[tokio::main]
@@ -87,6 +91,116 @@ async fn main() -> anyhow::Result<()> {
             tracing::info!("starting Telegram bot mode");
             telegram_bot::run_bot(app_config).await?;
         }
+
+        Command::Server {
+            host,
+            port,
+            config,
+            cors,
+        } => {
+            let app_config = AppConfig::load(&config)?;
+
+            let filter = EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new(&app_config.log_level));
+            fmt()
+                .with_env_filter(filter)
+                .with_target(true)
+                .with_thread_ids(false)
+                .with_ansi(true)
+                .init();
+
+            tracing::info!(host = %host, port = %port, "starting web server");
+
+            // Get Solana config or use defaults for read-only mode
+            let solana_config = app_config.solana.as_ref().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Solana config required for web server. Add [solana] section to config."
+                )
+            })?;
+
+            // Load wallet from keypair file
+            let wallet = flowpilot_solana::Wallet::from_file(&solana_config.keypair_path)?;
+            let wallet_address = wallet.pubkey().to_string();
+
+            tracing::info!(wallet = %wallet_address, "wallet loaded");
+
+            // Create MultiProtocolClient for LP operations
+            let protocol_client = Arc::new(flowpilot_lp::MultiProtocolClient::with_orca(
+                &solana_config.rpc_url,
+            ));
+
+            // Create handlers
+            let lp_handler =
+                flowpilot_api::LiveLpHandler::new(protocol_client, wallet_address);
+
+            let grid_handler = flowpilot_api::LiveGridHandler::with_defaults();
+
+            let arb_handler = flowpilot_api::LiveArbHandler::with_defaults();
+
+            let risk_handler = flowpilot_api::SimpleRiskHandler::with_defaults();
+
+            let portfolio = Arc::new(RwLock::new(Portfolio::new()));
+            let status_handler = flowpilot_api::LiveStatusHandler::minimal(portfolio);
+
+            // Create command bus
+            let command_bus = flowpilot_api::FlowpilotCommandBus::new(
+                lp_handler,
+                grid_handler,
+                arb_handler,
+                risk_handler,
+                status_handler,
+            );
+
+            // Get web config, using CLI args as overrides
+            let web_config = app_config.web.as_ref();
+            let jwt_secret = web_config
+                .and_then(|c| c.jwt_secret.clone())
+                .unwrap_or_else(|| "change-me-in-production".to_string());
+            let token_expiry = web_config
+                .map(|c| c.token_expiry_secs)
+                .unwrap_or(3600);
+            // CLI cors flag takes precedence
+            let cors_enabled = cors;
+
+            // Create web server config
+            let server_config = flowpilot_web::WebServerConfig {
+                host: host.clone(),
+                port,
+                jwt_secret,
+                token_expiry_secs: token_expiry,
+                cors_enabled,
+            };
+
+            // Create and run web server
+            let server = flowpilot_web::WebServer::new(server_config, command_bus);
+            server.run().await?;
+        }
+
+        Command::Export {
+            format,
+            output,
+            from,
+            to,
+            db,
+        } => {
+            fmt().with_target(false).with_ansi(true).init();
+            run_export(&db, &format, &output, from.as_deref(), to.as_deref())?;
+        }
+
+        Command::Metrics { strategy, db } => {
+            fmt().with_target(false).with_ansi(true).init();
+            run_metrics(&db, strategy.as_deref())?;
+        }
+
+        Command::TaxReport {
+            year,
+            method,
+            output,
+            db,
+        } => {
+            fmt().with_target(false).with_ansi(true).init();
+            run_tax_report(&db, year, &method, &output)?;
+        }
     }
 
     Ok(())
@@ -123,6 +237,17 @@ fn log_startup_banner(config: &AppConfig) {
             pool = %lp.pool_address,
             dex = ?lp.dex,
             "strategy enabled: lp"
+        );
+    }
+    if let Some(ref dca) = config.dca
+        && dca.enabled
+    {
+        tracing::info!(
+            pair = %dca.pair,
+            purchase_amount = %dca.purchase_amount,
+            interval_secs = dca.interval_secs,
+            total_budget = %dca.total_budget,
+            "strategy enabled: dca"
         );
     }
 
@@ -259,4 +384,289 @@ fn run_backtest(config_path: &str, prices_path: &str) -> anyhow::Result<()> {
 async fn run_lp_command(subcommand: LpSubcommand) -> anyhow::Result<()> {
     let app_config = AppConfig::load("config/default.toml")?;
     lp_commands::execute(subcommand, &app_config).await
+}
+
+/// Export trade history to CSV or JSON.
+fn run_export(
+    db_path: &str,
+    format: &str,
+    output: &std::path::Path,
+    from: Option<&str>,
+    to: Option<&str>,
+) -> anyhow::Result<()> {
+    use flowpilot_analytics::{TradeExporter, export::ExportFormat};
+
+    let store = flowpilot_pnl::persistence::TradeStore::open(db_path)
+        .map_err(|e| anyhow::anyhow!("failed to open database at {}: {}", db_path, e))?;
+
+    // Load all trades
+    let mut all_trades = Vec::new();
+    for strategy in &["grid", "arb", "lp", "dca"] {
+        let trades = store
+            .get_trades_by_strategy(strategy)
+            .map_err(|e| anyhow::anyhow!("failed to load {} trades: {}", strategy, e))?;
+        all_trades.extend(trades);
+    }
+
+    // Sort by timestamp
+    all_trades.sort_by_key(|t| t.timestamp);
+
+    // Filter by date range if specified
+    let trades: Vec<_> = all_trades
+        .into_iter()
+        .filter(|t| {
+            if let Some(from_str) = from
+                && let Ok(from_date) = chrono::NaiveDate::parse_from_str(from_str, "%Y-%m-%d")
+                && t.timestamp.date_naive() < from_date
+            {
+                return false;
+            }
+            if let Some(to_str) = to
+                && let Ok(to_date) = chrono::NaiveDate::parse_from_str(to_str, "%Y-%m-%d")
+                && t.timestamp.date_naive() > to_date
+            {
+                return false;
+            }
+            true
+        })
+        .collect();
+
+    let export_format = match format.to_lowercase().as_str() {
+        "json" => ExportFormat::Json,
+        "json-pretty" => ExportFormat::JsonPretty,
+        _ => ExportFormat::Csv,
+    };
+
+    let mut file = std::fs::File::create(output)
+        .map_err(|e| anyhow::anyhow!("failed to create output file {}: {}", output.display(), e))?;
+
+    TradeExporter::export_trades(&trades, &mut file, export_format)
+        .map_err(|e| anyhow::anyhow!("export failed: {}", e))?;
+
+    println!("Exported {} trades to {}", trades.len(), output.display());
+    Ok(())
+}
+
+/// Display performance metrics.
+fn run_metrics(db_path: &str, strategy_filter: Option<&str>) -> anyhow::Result<()> {
+    let store = flowpilot_pnl::persistence::TradeStore::open(db_path)
+        .map_err(|e| anyhow::anyhow!("failed to open database at {}: {}", db_path, e))?;
+
+    // Load trades based on filter
+    let strategies: Vec<&str> = if let Some(s) = strategy_filter {
+        vec![s]
+    } else {
+        vec!["grid", "arb", "lp", "dca"]
+    };
+
+    let mut all_trades = Vec::new();
+    for strategy in &strategies {
+        let trades = store
+            .get_trades_by_strategy(strategy)
+            .map_err(|e| anyhow::anyhow!("failed to load {} trades: {}", strategy, e))?;
+        all_trades.extend(trades);
+    }
+
+    if all_trades.is_empty() {
+        println!("No trades found for the specified criteria.");
+        return Ok(());
+    }
+
+    // Sort by timestamp
+    all_trades.sort_by_key(|t| t.timestamp);
+
+    // Calculate basic metrics from trades
+    let mut total_pnl = Decimal::ZERO;
+    let mut total_fees = Decimal::ZERO;
+    let mut winning_trades = 0u32;
+    let mut losing_trades = 0u32;
+    let mut gross_profit = Decimal::ZERO;
+    let mut gross_loss = Decimal::ZERO;
+    let mut largest_win = Decimal::ZERO;
+    let mut largest_loss = Decimal::ZERO;
+
+    for trade in &all_trades {
+        let pnl = trade.notional() - trade.fee;
+        total_fees += trade.fee;
+
+        if pnl > Decimal::ZERO {
+            winning_trades += 1;
+            gross_profit += pnl;
+            if pnl > largest_win {
+                largest_win = pnl;
+            }
+        } else {
+            losing_trades += 1;
+            gross_loss += pnl.abs();
+            if pnl.abs() > largest_loss {
+                largest_loss = pnl.abs();
+            }
+        }
+        total_pnl += pnl;
+    }
+
+    let total_trades = all_trades.len() as u32;
+    let win_rate = if total_trades > 0 {
+        Decimal::from(winning_trades) / Decimal::from(total_trades) * Decimal::ONE_HUNDRED
+    } else {
+        Decimal::ZERO
+    };
+
+    let profit_factor = if gross_loss > Decimal::ZERO {
+        gross_profit / gross_loss
+    } else if gross_profit > Decimal::ZERO {
+        Decimal::from(100)
+    } else {
+        Decimal::ZERO
+    };
+
+    let avg_win = if winning_trades > 0 {
+        gross_profit / Decimal::from(winning_trades)
+    } else {
+        Decimal::ZERO
+    };
+
+    let avg_loss = if losing_trades > 0 {
+        gross_loss / Decimal::from(losing_trades)
+    } else {
+        Decimal::ZERO
+    };
+
+    let expectancy = if total_trades > 0 {
+        total_pnl / Decimal::from(total_trades)
+    } else {
+        Decimal::ZERO
+    };
+
+    // Print metrics
+    println!("=== Performance Metrics ===");
+    if let Some(s) = strategy_filter {
+        println!("Strategy:        {}", s);
+    } else {
+        println!("Strategy:        all");
+    }
+    println!("Total Trades:    {}", total_trades);
+    println!("Winning Trades:  {}", winning_trades);
+    println!("Losing Trades:   {}", losing_trades);
+    println!("Win Rate:        {}%", win_rate.round_dp(2));
+    println!();
+    println!("Total P&L:       {}", total_pnl.round_dp(4));
+    println!("Total Fees:      {}", total_fees.round_dp(4));
+    println!("Gross Profit:    {}", gross_profit.round_dp(4));
+    println!("Gross Loss:      {}", gross_loss.round_dp(4));
+    println!();
+    println!("Profit Factor:   {}", profit_factor.round_dp(2));
+    println!("Expectancy:      {}", expectancy.round_dp(4));
+    println!("Avg Win:         {}", avg_win.round_dp(4));
+    println!("Avg Loss:        {}", avg_loss.round_dp(4));
+    println!("Largest Win:     {}", largest_win.round_dp(4));
+    println!("Largest Loss:    {}", largest_loss.round_dp(4));
+
+    if !all_trades.is_empty() {
+        let first_trade = all_trades.first().unwrap();
+        let last_trade = all_trades.last().unwrap();
+        println!();
+        println!(
+            "Period:          {} to {}",
+            first_trade.timestamp.format("%Y-%m-%d"),
+            last_trade.timestamp.format("%Y-%m-%d")
+        );
+    }
+
+    Ok(())
+}
+
+/// Generate a tax report for the specified year.
+fn run_tax_report(
+    db_path: &str,
+    year: i32,
+    method: &str,
+    output: &std::path::Path,
+) -> anyhow::Result<()> {
+    use flowpilot_analytics::{TaxCalculator, TaxMethod, TradeExporter};
+    use flowpilot_core::types::OrderSide;
+
+    let tax_method = match method.to_lowercase().as_str() {
+        "lifo" => TaxMethod::Lifo,
+        "hifo" => TaxMethod::Hifo,
+        _ => TaxMethod::Fifo,
+    };
+
+    let store = flowpilot_pnl::persistence::TradeStore::open(db_path)
+        .map_err(|e| anyhow::anyhow!("failed to open database at {}: {}", db_path, e))?;
+
+    // Load all trades
+    let mut all_trades = Vec::new();
+    for strategy in &["grid", "arb", "lp", "dca"] {
+        let trades = store
+            .get_trades_by_strategy(strategy)
+            .map_err(|e| anyhow::anyhow!("failed to load {} trades: {}", strategy, e))?;
+        all_trades.extend(trades);
+    }
+
+    // Sort by timestamp
+    all_trades.sort_by_key(|t| t.timestamp);
+
+    // Process trades through tax calculator
+    let mut calculator = TaxCalculator::new(tax_method);
+
+    for trade in &all_trades {
+        let asset = &trade.pair.base;
+
+        match trade.side {
+            OrderSide::Buy => {
+                calculator.record_acquisition(
+                    asset,
+                    trade.quantity,
+                    trade.price,
+                    trade.fee,
+                    trade.timestamp,
+                    &trade.strategy,
+                    Some(trade.id.clone()),
+                );
+            }
+            OrderSide::Sell => {
+                if let Err(e) = calculator.record_disposal(
+                    asset,
+                    trade.quantity,
+                    trade.price,
+                    trade.fee,
+                    trade.timestamp,
+                    Some(trade.id.clone()),
+                ) {
+                    tracing::warn!(
+                        trade_id = %trade.id,
+                        error = %e,
+                        "skipping disposal (insufficient lots)"
+                    );
+                }
+            }
+        }
+    }
+
+    // Generate report for the specified year
+    let report = calculator.generate_tax_report(year);
+
+    // Export to Form 8949 CSV
+    let mut file = std::fs::File::create(output)
+        .map_err(|e| anyhow::anyhow!("failed to create output file {}: {}", output.display(), e))?;
+
+    TradeExporter::export_form_8949(&report, &mut file)
+        .map_err(|e| anyhow::anyhow!("export failed: {}", e))?;
+
+    // Print summary
+    println!("=== Tax Report {} ===", year);
+    println!("Method:              {:?}", tax_method);
+    println!("Disposals:           {}", report.disposals.len());
+    println!();
+    println!("Short-Term Gains:    {}", report.short_term_gains.round_dp(2));
+    println!("Short-Term Losses:   {}", report.short_term_losses.round_dp(2));
+    println!("Long-Term Gains:     {}", report.long_term_gains.round_dp(2));
+    println!("Long-Term Losses:    {}", report.long_term_losses.round_dp(2));
+    println!();
+    println!("Net Gain/Loss:       {}", report.net_gain.round_dp(2));
+    println!();
+    println!("Form 8949 exported to: {}", output.display());
+
+    Ok(())
 }

@@ -3,38 +3,71 @@
 //! Wraps the LP monitoring components from flowpilot-lp into a unified
 //! strategy that can be run by the orchestrator.
 
-use std::sync::Arc;
 use async_trait::async_trait;
+use std::sync::Arc;
 use tokio::sync::watch;
 use tracing::{debug, error, info, warn};
 
 use flowpilot_core::config::LpConfig;
 use flowpilot_core::error::FlowpilotError;
-use flowpilot_core::traits::Strategy;
-use flowpilot_core::types::{RiskProfile, StrategyState};
+use flowpilot_core::traits::{Notifier, Strategy};
+use flowpilot_core::types::{Alert, RiskProfile, StrategyState};
 use flowpilot_lp::{MonitorConfig, MonitorEvent, OrcaClient, PositionMonitor};
 use flowpilot_solana::Wallet;
+
+/// Truncate a long ID string for display (e.g., position IDs, pool addresses).
+fn truncate_id(id: &str) -> String {
+    if id.len() <= 16 {
+        id.to_string()
+    } else {
+        format!("{}...{}", &id[..8], &id[id.len() - 4..])
+    }
+}
 
 /// LP monitoring strategy that tracks positions and emits alerts.
 pub struct LpStrategy {
     config: LpConfig,
     rpc_url: String,
     wallet: Arc<Wallet>,
+    notifier: Option<Arc<dyn Notifier>>,
     initialized: bool,
 }
 
 impl LpStrategy {
     /// Create a new LP strategy.
-    pub fn new(
+    pub fn new(config: LpConfig, rpc_url: String, wallet: Arc<Wallet>) -> Self {
+        Self {
+            config,
+            rpc_url,
+            wallet,
+            notifier: None,
+            initialized: false,
+        }
+    }
+
+    /// Create a new LP strategy with a notifier for Telegram alerts.
+    #[allow(dead_code)]
+    pub fn with_notifier(
         config: LpConfig,
         rpc_url: String,
         wallet: Arc<Wallet>,
+        notifier: Arc<dyn Notifier>,
     ) -> Self {
         Self {
             config,
             rpc_url,
             wallet,
+            notifier: Some(notifier),
             initialized: false,
+        }
+    }
+
+    /// Send an alert via the configured notifier.
+    async fn send_alert(&self, alert: Alert) {
+        if let Some(notifier) = &self.notifier
+            && let Err(e) = notifier.send_alert(alert).await
+        {
+            error!(error = %e, "failed to send LP alert");
         }
     }
 }
@@ -70,10 +103,7 @@ impl Strategy for LpStrategy {
         Ok(())
     }
 
-    async fn run(
-        &mut self,
-        mut shutdown: watch::Receiver<bool>,
-    ) -> Result<(), FlowpilotError> {
+    async fn run(&mut self, mut shutdown: watch::Receiver<bool>) -> Result<(), FlowpilotError> {
         if !self.initialized {
             return Err(FlowpilotError::Config("LP strategy not initialized".into()));
         }
@@ -108,7 +138,7 @@ impl Strategy for LpStrategy {
 
                 Some(event) = event_rx.recv() => {
                     match event {
-                        MonitorEvent::OutOfRange { position_id, current_tick, tick_lower, tick_upper, .. } => {
+                        MonitorEvent::OutOfRange { position_id, current_tick, tick_lower, tick_upper, pool_address } => {
                             warn!(
                                 position = %position_id,
                                 current_tick,
@@ -116,22 +146,43 @@ impl Strategy for LpStrategy {
                                 tick_upper,
                                 "position went out of range"
                             );
-                            // TODO: Send Telegram alert
-                            // TODO: Trigger auto-rebalance if configured
+                            self.send_alert(Alert::warning(
+                                "Position Out of Range",
+                                format!(
+                                    "Position {} is now out of range.\n\
+                                     Pool: {}\n\
+                                     Current tick: {}\n\
+                                     Range: {} to {}",
+                                    truncate_id(&position_id),
+                                    truncate_id(&pool_address),
+                                    current_tick,
+                                    tick_lower,
+                                    tick_upper
+                                ),
+                            ).with_strategy("lp")).await;
                         }
 
-                        MonitorEvent::BackInRange { position_id, .. } => {
+                        MonitorEvent::BackInRange { position_id, pool_address } => {
                             info!(position = %position_id, "position back in range");
+                            self.send_alert(Alert::info(
+                                "Position Back in Range",
+                                format!(
+                                    "Position {} is back in range.\nPool: {}",
+                                    truncate_id(&position_id),
+                                    truncate_id(&pool_address)
+                                ),
+                            ).with_strategy("lp")).await;
                         }
 
-                        MonitorEvent::ILAlert(alert) => {
+                        MonitorEvent::ILAlert(il_alert) => {
                             warn!(
-                                position = %alert.position_id,
-                                alert_type = ?alert.alert_type,
-                                il_ratio = %alert.metrics.il_ratio,
+                                position = %il_alert.position_id,
+                                alert_type = ?il_alert.alert_type,
+                                il_ratio = %il_alert.metrics.il_ratio,
                                 "IL alert triggered"
                             );
-                            // TODO: Send Telegram alert
+                            // Use the built-in conversion from ILAlert to core Alert
+                            self.send_alert(il_alert.to_core_alert()).await;
                         }
 
                         MonitorEvent::StatusUpdate { position_id, old_status, new_status } => {
@@ -141,10 +192,29 @@ impl Strategy for LpStrategy {
                                 new = ?new_status,
                                 "position status changed"
                             );
+                            // Status changes are logged but not alerted unless closed
+                            if matches!(new_status, flowpilot_lp::types::PositionStatus::Closed) {
+                                self.send_alert(Alert::info(
+                                    "Position Closed",
+                                    format!(
+                                        "Position {} has been closed.\nPrevious status: {:?}",
+                                        truncate_id(&position_id),
+                                        old_status
+                                    ),
+                                ).with_strategy("lp")).await;
+                            }
                         }
 
                         MonitorEvent::PositionError { position_id, error } => {
                             error!(position = %position_id, error = %error, "position monitoring error");
+                            self.send_alert(Alert::warning(
+                                "Position Monitoring Error",
+                                format!(
+                                    "Error monitoring position {}:\n{}",
+                                    truncate_id(&position_id),
+                                    error
+                                ),
+                            ).with_strategy("lp")).await;
                         }
 
                         MonitorEvent::TickComplete { positions_checked, out_of_range_count, duration_ms } => {
@@ -154,6 +224,75 @@ impl Strategy for LpStrategy {
                                 duration_ms,
                                 "monitor tick complete"
                             );
+                            // No alert for routine tick completions
+                        }
+
+                        MonitorEvent::AutoExitPending { position_id, pool_name, protocol, il_ratio, net_pnl_pct, reason, expires_at } => {
+                            warn!(
+                                position = %position_id,
+                                reason = ?reason,
+                                "auto-exit pending confirmation"
+                            );
+                            let il_pct = il_ratio * rust_decimal::Decimal::ONE_HUNDRED;
+                            self.send_alert(Alert::warning(
+                                "Auto-Exit Pending Confirmation",
+                                format!(
+                                    "Position {} on {} ({}) requires confirmation for auto-exit.\n\
+                                     Reason: {}\n\
+                                     IL: {:.2}%\n\
+                                     Net P&L: {:.2}%\n\
+                                     Expires: {}",
+                                    truncate_id(&position_id),
+                                    pool_name,
+                                    protocol,
+                                    reason.description(),
+                                    il_pct,
+                                    net_pnl_pct,
+                                    expires_at.format("%Y-%m-%d %H:%M:%S UTC")
+                                ),
+                            ).with_strategy("lp")).await;
+                        }
+
+                        MonitorEvent::AutoExitExecuted(result) => {
+                            info!(
+                                position = %result.position_id,
+                                reason = ?result.reason,
+                                "auto-exit executed"
+                            );
+                            // Use the built-in conversion from AutoExitResult to Alert
+                            self.send_alert(result.to_alert()).await;
+                        }
+
+                        MonitorEvent::AutoExitFailed { position_id, error } => {
+                            error!(
+                                position = %position_id,
+                                error = %error,
+                                "auto-exit failed"
+                            );
+                            self.send_alert(Alert::critical(
+                                "Auto-Exit Failed",
+                                format!(
+                                    "Failed to execute auto-exit for position {}:\n{}",
+                                    truncate_id(&position_id),
+                                    error
+                                ),
+                            ).with_strategy("lp")).await;
+                        }
+
+                        MonitorEvent::AutoExitExpired { position_id, pool_name } => {
+                            warn!(
+                                position = %position_id,
+                                "auto-exit confirmation expired"
+                            );
+                            self.send_alert(Alert::warning(
+                                "Auto-Exit Confirmation Expired",
+                                format!(
+                                    "Auto-exit confirmation expired for position {} ({}).\n\
+                                     The position remains open.",
+                                    truncate_id(&position_id),
+                                    pool_name
+                                ),
+                            ).with_strategy("lp")).await;
                         }
                     }
                 }
@@ -185,8 +324,8 @@ impl Strategy for LpStrategy {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rust_decimal::Decimal;
     use flowpilot_core::config::{DexSource, RebalanceStrategyConfig};
+    use rust_decimal::Decimal;
 
     fn create_test_config() -> LpConfig {
         LpConfig {
@@ -203,6 +342,7 @@ mod tests {
             compound_fees: false,
             compound_threshold: Decimal::new(10, 0),
             monitor_interval_secs: 60,
+            auto_exit: None,
         }
     }
 
@@ -214,14 +354,16 @@ mod tests {
         // A valid Solana keypair is 64 bytes: the first 32 are the secret key,
         // the last 32 are derived public key. We'll use a fixed test keypair.
         let test_keypair_bytes: [u8; 64] = [
-            174, 47, 154, 16, 202, 193, 206, 113, 199, 190, 53, 133, 169, 175, 31, 56,
-            222, 53, 138, 189, 224, 216, 117, 173, 10, 149, 53, 45, 73, 251, 237, 246,
-            15, 185, 186, 82, 177, 240, 148, 69, 241, 227, 167, 80, 141, 89, 240, 121,
-            121, 35, 172, 247, 68, 251, 226, 218, 48, 63, 176, 109, 168, 89, 238, 135,
+            174, 47, 154, 16, 202, 193, 206, 113, 199, 190, 53, 133, 169, 175, 31, 56, 222, 53,
+            138, 189, 224, 216, 117, 173, 10, 149, 53, 45, 73, 251, 237, 246, 15, 185, 186, 82,
+            177, 240, 148, 69, 241, 227, 167, 80, 141, 89, 240, 121, 121, 35, 172, 247, 68, 251,
+            226, 218, 48, 63, 176, 109, 168, 89, 238, 135,
         ];
 
-        let json_content = format!("[{}]",
-            test_keypair_bytes.iter()
+        let json_content = format!(
+            "[{}]",
+            test_keypair_bytes
+                .iter()
                 .map(|b| b.to_string())
                 .collect::<Vec<_>>()
                 .join(",")
@@ -259,7 +401,11 @@ mod tests {
     fn test_lp_strategy_name() {
         let config = create_test_config();
         let wallet = create_test_wallet();
-        let strategy = LpStrategy::new(config, "https://api.mainnet-beta.solana.com".to_string(), wallet);
+        let strategy = LpStrategy::new(
+            config,
+            "https://api.mainnet-beta.solana.com".to_string(),
+            wallet,
+        );
 
         assert_eq!(strategy.name(), "lp");
     }
@@ -268,7 +414,11 @@ mod tests {
     fn test_lp_strategy_risk_profile() {
         let config = create_test_config();
         let wallet = create_test_wallet();
-        let strategy = LpStrategy::new(config, "https://api.mainnet-beta.solana.com".to_string(), wallet);
+        let strategy = LpStrategy::new(
+            config,
+            "https://api.mainnet-beta.solana.com".to_string(),
+            wallet,
+        );
 
         assert_eq!(strategy.risk_profile(), RiskProfile::Low);
     }
@@ -277,7 +427,11 @@ mod tests {
     fn test_lp_strategy_current_state_not_initialized() {
         let config = create_test_config();
         let wallet = create_test_wallet();
-        let strategy = LpStrategy::new(config, "https://api.mainnet-beta.solana.com".to_string(), wallet);
+        let strategy = LpStrategy::new(
+            config,
+            "https://api.mainnet-beta.solana.com".to_string(),
+            wallet,
+        );
 
         assert_eq!(strategy.current_state(), StrategyState::Stopped);
     }
@@ -286,7 +440,11 @@ mod tests {
     fn test_lp_strategy_current_state_initialized() {
         let config = create_test_config();
         let wallet = create_test_wallet();
-        let mut strategy = LpStrategy::new(config, "https://api.mainnet-beta.solana.com".to_string(), wallet);
+        let mut strategy = LpStrategy::new(
+            config,
+            "https://api.mainnet-beta.solana.com".to_string(),
+            wallet,
+        );
 
         // Manually set initialized to test state
         strategy.initialized = true;
@@ -297,7 +455,11 @@ mod tests {
     async fn test_lp_strategy_run_not_initialized() {
         let config = create_test_config();
         let wallet = create_test_wallet();
-        let mut strategy = LpStrategy::new(config, "https://api.mainnet-beta.solana.com".to_string(), wallet);
+        let mut strategy = LpStrategy::new(
+            config,
+            "https://api.mainnet-beta.solana.com".to_string(),
+            wallet,
+        );
 
         let (tx, rx) = tokio::sync::watch::channel(false);
         let result = strategy.run(rx).await;
@@ -316,7 +478,11 @@ mod tests {
     async fn test_lp_strategy_teardown() {
         let config = create_test_config();
         let wallet = create_test_wallet();
-        let mut strategy = LpStrategy::new(config, "https://api.mainnet-beta.solana.com".to_string(), wallet);
+        let mut strategy = LpStrategy::new(
+            config,
+            "https://api.mainnet-beta.solana.com".to_string(),
+            wallet,
+        );
 
         strategy.initialized = true;
         assert!(strategy.initialized);
@@ -344,7 +510,11 @@ mod tests {
         config.dex = DexSource::Raydium;
         let wallet = create_test_wallet();
 
-        let strategy = LpStrategy::new(config, "https://api.mainnet-beta.solana.com".to_string(), wallet);
+        let strategy = LpStrategy::new(
+            config,
+            "https://api.mainnet-beta.solana.com".to_string(),
+            wallet,
+        );
 
         // Should still work with Raydium
         assert_eq!(strategy.name(), "lp");
