@@ -94,8 +94,8 @@ pub fn format_daily_report(report: &DailyReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flowpilot_core::types::{OrderSide, StrategyReport, StrategyState, TradePair};
     use chrono::Utc;
+    use flowpilot_core::types::{OrderSide, StrategyReport, StrategyState, TradePair};
     use rust_decimal_macros::dec;
 
     #[test]
