@@ -21,6 +21,12 @@ optional Telegram notifications.
 - Telegram alerts for trades, errors, and daily reports
 - TOML configuration with `.env` secret injection
 - Graceful shutdown with open order cancellation
+- Dollar-cost averaging (DCA) strategy for scheduled purchases
+- LP position management for Orca Whirlpools (open, close, rebalance, fee collection)
+- Tax lot tracking with FIFO/LIFO/HIFO methods and CSV export
+- Performance analytics (Sharpe ratio, max drawdown, win rate)
+- REST API and WebSocket server for web/mobile integration
+- Backtesting framework for all strategies with historical data
 
 ## Architecture
 
@@ -134,13 +140,19 @@ cargo run -p flowpilot -- run --strategy arb
 
 ```bash
 flowpilot run --strategy <grid|arb|lp|all>  # Run strategies
+flowpilot run --paper                        # Paper trading mode
 flowpilot status                             # P&L summary
-flowpilot backtest -c config.toml -p prices.csv
+flowpilot backtest -c config.toml -p prices.csv  # Backtest strategies
 flowpilot lp status                          # LP portfolio overview
 flowpilot lp position <id>                   # Position details
 flowpilot lp pools                           # Tracked pools
 flowpilot lp positions                       # All positions
+flowpilot lp open <pool> --lower X --upper Y --amount Z  # Open LP position
+flowpilot lp close <id>                      # Close LP position
+flowpilot lp collect <id|all>                # Collect fees
+flowpilot lp rebalance <id>                  # Rebalance position
 flowpilot bot                                # Telegram bot mode
+flowpilot server --host 127.0.0.1 --port 8080  # Start REST API server
 ```
 
 ## Configuration Guide
@@ -403,6 +415,260 @@ If you do not have a Solana wallet yet:
 
 **Never use your main wallet.** The bot's keypair should contain only the
 funds you are willing to risk.
+
+## Dollar-Cost Averaging (DCA) Strategy
+
+### How It Works
+
+DCA executes regular purchases at fixed time intervals, spreading your
+investment over time to reduce the impact of volatility on your average
+purchase price. Instead of timing the market, you buy consistently regardless
+of price.
+
+### Configuration
+
+```toml
+[dca]
+enabled = true
+pair = "SOL/USDC"
+purchase_amount = "10"     # Amount to buy each interval (in quote currency)
+interval_secs = 3600       # Buy every hour (3600 seconds)
+total_budget = "1000"      # Total budget limit
+max_price = "200"          # Skip purchase if price exceeds this
+min_price = "50"           # Skip purchase if price below this (optional)
+use_jito = false           # Use Jito bundles for execution
+```
+
+### When to Use DCA
+
+- Building a long-term position in an asset you believe in
+- Reducing emotional decision-making around market timing
+- Accumulating during volatile or uncertain market conditions
+
+DCA works best for assets with long-term upward potential. It smooths out
+volatility but will not protect you if the asset trends to zero.
+
+## LP Management Guide
+
+### Concentrated Liquidity on Orca Whirlpools
+
+flowpilot manages liquidity positions on Orca Whirlpools, Solana's concentrated
+liquidity AMM. You provide liquidity within a specific price range and earn
+trading fees when the price stays in your range.
+
+### LP Commands
+
+```bash
+# View all positions
+flowpilot lp status
+flowpilot lp positions
+
+# View specific position
+flowpilot lp position <position-address>
+
+# Open a new position
+flowpilot lp open SOL/USDC --lower 100 --upper 150 --amount 10
+
+# Collect accumulated fees
+flowpilot lp collect <position-address>
+flowpilot lp collect all
+
+# Close position and withdraw liquidity
+flowpilot lp close <position-address>
+
+# Rebalance to new price range
+flowpilot lp rebalance <position-address>
+```
+
+### Configuration
+
+```toml
+[lp]
+enabled = true
+pools = [
+    "whirlpool-address-1",
+    "whirlpool-address-2",
+]
+auto_rebalance = true          # Automatically rebalance out-of-range positions
+rebalance_threshold_pct = "20" # Rebalance when price moves 20% from range center
+auto_compound = true           # Reinvest collected fees
+il_alert_threshold_pct = "5"   # Alert when impermanent loss exceeds 5%
+```
+
+### Understanding Impermanent Loss
+
+When providing liquidity, you are exposed to impermanent loss (IL) if the
+price moves significantly from your entry point. flowpilot tracks IL for
+each position and can alert you when it exceeds a threshold.
+
+The narrower your price range, the higher your fee earnings when in range,
+but the greater your IL exposure and the more likely price moves out of range.
+
+## Analytics and Tax Reporting
+
+flowpilot includes tools for tax lot tracking and performance analysis.
+
+### Tax Lot Methods
+
+The analytics module supports multiple cost basis methods:
+
+- **FIFO** (First In, First Out): Default method, sells oldest lots first
+- **LIFO** (Last In, First Out): Sells newest lots first
+- **HIFO** (Highest In, First Out): Sells highest-cost lots first (minimizes gains)
+- **Specific ID**: Manually select which lots to sell
+
+### Generating Tax Reports
+
+```rust
+use flowpilot_analytics::{TaxCalculator, TaxMethod};
+
+let mut calc = TaxCalculator::new(TaxMethod::Fifo);
+// Trades are automatically recorded from the P&L tracker
+let report = calc.generate_tax_report(2024)?;
+
+// Export to CSV (Form 8949 compatible)
+report.export_csv("tax_report_2024.csv")?;
+```
+
+### Performance Metrics
+
+The analytics module calculates:
+
+- **Total Return**: Absolute and percentage return
+- **Sharpe Ratio**: Risk-adjusted return (higher is better)
+- **Sortino Ratio**: Downside risk-adjusted return
+- **Max Drawdown**: Largest peak-to-trough decline
+- **Win Rate**: Percentage of profitable trades
+- **Profit Factor**: Gross profit / gross loss ratio
+
+## REST API and WebSocket Server
+
+flowpilot includes a web server for integration with dashboards, mobile apps,
+or custom interfaces.
+
+### Starting the Server
+
+```bash
+flowpilot server --host 127.0.0.1 --port 8080
+```
+
+### REST API Endpoints
+
+All endpoints are prefixed with `/api/v1/`.
+
+**Status**
+- `GET /status` - System status
+- `GET /portfolio` - Portfolio summary
+
+**LP Management**
+- `GET /lp/status` - LP portfolio overview
+- `GET /lp/positions` - All LP positions
+- `GET /lp/positions/:id` - Specific position details
+- `GET /lp/pools` - Tracked pools
+- `POST /lp/positions` - Open new position
+- `DELETE /lp/positions/:id` - Close position
+- `POST /lp/positions/:id/collect` - Collect fees
+- `POST /lp/positions/:id/rebalance` - Rebalance position
+
+**Grid Strategy**
+- `GET /grid/status` - Grid status and stats
+- `GET /grid/levels` - Current grid levels
+- `POST /grid/start` - Start grid strategy
+- `POST /grid/stop` - Stop grid strategy
+- `PUT /grid` - Update grid parameters
+
+**Arbitrage**
+- `GET /arb/status` - Arb strategy status
+- `GET /arb/opportunities` - Current opportunities
+- `GET /arb/history` - Execution history
+- `POST /arb/start` - Start arb scanning
+- `POST /arb/stop` - Stop arb scanning
+
+**Risk**
+- `GET /risk/status` - Risk status and limits
+- `POST /risk/circuit-breaker/trigger` - Manually trigger circuit breaker
+- `POST /risk/circuit-breaker/reset` - Reset circuit breaker
+
+### WebSocket
+
+Connect to `/ws` for real-time updates:
+
+```javascript
+const ws = new WebSocket('ws://localhost:8080/ws');
+ws.onmessage = (event) => {
+  const msg = JSON.parse(event.data);
+  console.log('Event:', msg.type, msg.data);
+};
+```
+
+Events include: `trade_executed`, `position_updated`, `price_update`,
+`circuit_breaker_triggered`, `strategy_started`, `strategy_stopped`.
+
+### Authentication
+
+The API uses JWT tokens. Obtain a token via your configured auth method
+and include it in the `Authorization` header:
+
+```
+Authorization: Bearer <your-jwt-token>
+```
+
+## Backtesting
+
+Test your strategies against historical data before risking real capital.
+
+### Running a Backtest
+
+```bash
+flowpilot backtest -c config/default.toml -p data/btc_prices.csv
+```
+
+### CSV Data Format
+
+**Price ticks** (timestamp, price, optional bid/ask/volume):
+```csv
+timestamp,price,bid,ask,volume
+1700000000,42000.50,41999.00,42002.00,1500
+1700000060,42010.00,42008.50,42011.50,1200
+```
+
+**OHLCV candles**:
+```csv
+timestamp,open,high,low,close,volume
+1700000000,42000,42500,41800,42300,50000
+1700003600,42300,42800,42200,42600,48000
+```
+
+### Backtest Output
+
+The backtester reports:
+
+- **Total P&L**: Net profit/loss over the period
+- **Number of Trades**: Buy and sell count
+- **Win Rate**: Percentage of profitable round-trips
+- **Max Drawdown**: Largest decline from peak equity
+- **Sharpe Ratio**: Risk-adjusted return metric
+- **Equity Curve**: Time series of portfolio value
+
+### Strategy-Specific Backtesting
+
+Each strategy has its own backtester:
+
+- **Grid**: Tests grid placement and fill simulation
+- **Arb**: Includes Jito bundle success/failure simulation
+- **LP**: Tracks impermanent loss and fee accrual over time
+
+### Limitations
+
+Backtesting cannot perfectly predict live performance:
+
+- Historical fills may not reflect actual slippage
+- Jito bundle success rates are simulated, not actual
+- Market impact of your orders is not modeled
+- Past performance does not guarantee future results
+
+Use backtesting to validate strategy logic and parameter sensitivity, not
+to predict exact returns.
 
 ## Deployment
 
