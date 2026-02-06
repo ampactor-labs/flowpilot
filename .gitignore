@@ -1,0 +1,7 @@
+/target
+.env
+config/production.toml
+*.keypair
+*.json.bak
+data/*.db
+data/*.db-journal

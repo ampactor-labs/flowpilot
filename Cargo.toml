@@ -1,0 +1,95 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/flowpilot-core",
+    "crates/flowpilot-risk",
+    "crates/flowpilot-pnl",
+    "crates/flowpilot-notify",
+    "crates/flowpilot-exchange",
+    "crates/flowpilot-grid",
+    "crates/flowpilot-solana",
+    "crates/flowpilot-arb",
+    "crates/flowpilot-paper",
+    "crates/flowpilot-lp",
+    "bins/flowpilot",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT"
+
+[workspace.dependencies]
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+futures = "0.3"
+async-trait = "0.1"
+
+# HTTP / WebSocket
+reqwest = { version = "0.13", features = ["json", "rustls"] }
+tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+# Crypto / signing
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+
+# Solana
+solana-sdk = "3.0"
+solana-client = "3.1"
+spl-token = "9"
+spl-associated-token-account = "8"
+
+# Orca Whirlpools
+orca_whirlpools_client = "7.1"
+orca_whirlpools_core = "2.0"
+
+# Telegram notifications
+teloxide = { version = "0.17", features = ["macros"] }
+
+# Database (trade history)
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# Decimal math (critical for financial precision)
+rust_decimal = "1"
+rust_decimal_macros = "1"
+
+# Error handling
+thiserror = "2"
+anyhow = "1"
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+# CLI
+clap = { version = "4", features = ["derive"] }
+
+# Time
+chrono = { version = "0.4", features = ["serde"] }
+
+# Secrets loading
+dotenvy = "0.15"
+
+# Testing
+mockall = "0.13"
+
+# UUID generation
+uuid = { version = "1", features = ["v4"] }
+
+# Internal crates
+flowpilot-core = { path = "crates/flowpilot-core" }
+flowpilot-risk = { path = "crates/flowpilot-risk" }
+flowpilot-pnl = { path = "crates/flowpilot-pnl" }
+flowpilot-notify = { path = "crates/flowpilot-notify" }
+flowpilot-exchange = { path = "crates/flowpilot-exchange" }
+flowpilot-grid = { path = "crates/flowpilot-grid" }
+flowpilot-solana = { path = "crates/flowpilot-solana" }
+flowpilot-arb = { path = "crates/flowpilot-arb" }
+flowpilot-paper = { path = "crates/flowpilot-paper" }
+flowpilot-lp = { path = "crates/flowpilot-lp" }

@@ -1,0 +1,324 @@
+use flowpilot_core::FlowpilotError;
+use rust_decimal::Decimal;
+use solana_client::rpc_client::RpcClient;
+use solana_client::rpc_config::CommitmentConfig;
+use solana_client::rpc_request::TokenAccountsFilter;
+use solana_sdk::pubkey::Pubkey;
+use solana_sdk::signature::Signature;
+use solana_sdk::transaction::Transaction;
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
+use tracing::{error, info, warn};
+
+use flowpilot_core::config::SolanaConfig;
+
+const MAX_RETRIES: u32 = 3;
+const BASE_DELAY_MS: u64 = 500;
+
+/// Wrapper around Solana RPC client with retry and backoff.
+pub struct SolanaClient {
+    rpc: Arc<RpcClient>,
+    commitment: CommitmentConfig,
+}
+
+impl SolanaClient {
+    /// Create a new Solana client from config.
+    pub fn new(config: &SolanaConfig) -> Result<Self, FlowpilotError> {
+        let commitment = CommitmentConfig::from_str(&config.commitment)
+            .map_err(|e| FlowpilotError::SolanaRpc(format!("invalid commitment level: {e}")))?;
+
+        let rpc = RpcClient::new_with_commitment(config.rpc_url.clone(), commitment);
+
+        info!(rpc_url = %config.rpc_url, commitment = %config.commitment, "solana client initialized");
+
+        Ok(Self {
+            rpc: Arc::new(rpc),
+            commitment,
+        })
+    }
+
+    /// Get SOL balance for an account in lamports.
+    pub async fn get_balance(&self, pubkey: &Pubkey) -> Result<u64, FlowpilotError> {
+        let rpc = self.rpc.clone();
+        let pk = *pubkey;
+        retry_rpc(|| {
+            let rpc = rpc.clone();
+            async move {
+                tokio::task::spawn_blocking(move || rpc.get_balance(&pk))
+                    .await
+                    .map_err(|e| FlowpilotError::SolanaRpc(format!("task join error: {e}")))?
+                    .map_err(|e| FlowpilotError::SolanaRpc(e.to_string()))
+            }
+        })
+        .await
+    }
+
+    /// Get SOL balance as a Decimal (in SOL, not lamports).
+    pub async fn get_balance_sol(&self, pubkey: &Pubkey) -> Result<Decimal, FlowpilotError> {
+        let lamports = self.get_balance(pubkey).await?;
+        Ok(Decimal::from(lamports) / Decimal::from(1_000_000_000u64))
+    }
+
+    /// Get all SPL token accounts for a wallet.
+    pub async fn get_token_accounts(
+        &self,
+        owner: &Pubkey,
+    ) -> Result<Vec<(Pubkey, u64)>, FlowpilotError> {
+        let rpc = self.rpc.clone();
+        let owner = *owner;
+        let token_program_id = spl_token::id();
+
+        retry_rpc(|| {
+            let rpc = rpc.clone();
+            async move {
+                let accounts = tokio::task::spawn_blocking(move || {
+                    rpc.get_token_accounts_by_owner(
+                        &owner,
+                        TokenAccountsFilter::ProgramId(token_program_id),
+                    )
+                })
+                .await
+                .map_err(|e| FlowpilotError::SolanaRpc(format!("task join error: {e}")))?
+                .map_err(|e| FlowpilotError::SolanaRpc(e.to_string()))?;
+
+                let mut result = Vec::new();
+                for keyed_account in accounts {
+                    let pubkey = Pubkey::from_str(&keyed_account.pubkey)
+                        .map_err(|e| FlowpilotError::SolanaRpc(format!("invalid pubkey: {e}")))?;
+                    let account: solana_sdk::account::Account =
+                        keyed_account.account.decode().ok_or_else(|| {
+                            FlowpilotError::SolanaRpc("failed to decode account".into())
+                        })?;
+                    let data = account.data;
+                    if data.len() >= 72 {
+                        let amount =
+                            u64::from_le_bytes(data[64..72].try_into().map_err(|_| {
+                                FlowpilotError::SolanaRpc("invalid token data".into())
+                            })?);
+                        result.push((pubkey, amount));
+                    }
+                }
+                Ok(result)
+            }
+        })
+        .await
+    }
+
+    /// Send a signed transaction.
+    pub async fn send_transaction(
+        &self,
+        transaction: &Transaction,
+    ) -> Result<Signature, FlowpilotError> {
+        let rpc = self.rpc.clone();
+        let tx = transaction.clone();
+
+        retry_rpc(|| {
+            let rpc = rpc.clone();
+            let tx = tx.clone();
+            async move {
+                let sig =
+                    tokio::task::spawn_blocking(move || rpc.send_and_confirm_transaction(&tx))
+                        .await
+                        .map_err(|e| FlowpilotError::SolanaRpc(format!("task join error: {e}")))?
+                        .map_err(|e| FlowpilotError::TransactionFailed(e.to_string()))?;
+
+                info!(signature = %sig, "transaction confirmed");
+                Ok(sig)
+            }
+        })
+        .await
+    }
+
+    /// Confirm a transaction by signature.
+    pub async fn confirm_transaction(&self, signature: &Signature) -> Result<bool, FlowpilotError> {
+        let rpc = self.rpc.clone();
+        let sig = *signature;
+        let commitment = self.commitment;
+
+        tokio::task::spawn_blocking(move || {
+            rpc.confirm_transaction_with_commitment(&sig, commitment)
+                .map(|response| response.value)
+                .map_err(|e| FlowpilotError::SolanaRpc(e.to_string()))
+        })
+        .await
+        .map_err(|e| FlowpilotError::SolanaRpc(format!("task join error: {e}")))?
+    }
+
+    /// Get latest blockhash for transaction building.
+    pub async fn get_latest_blockhash(&self) -> Result<solana_sdk::hash::Hash, FlowpilotError> {
+        let rpc = self.rpc.clone();
+        tokio::task::spawn_blocking(move || {
+            rpc.get_latest_blockhash()
+                .map_err(|e| FlowpilotError::SolanaRpc(e.to_string()))
+        })
+        .await
+        .map_err(|e| FlowpilotError::SolanaRpc(format!("task join error: {e}")))?
+    }
+
+    /// Get an account's data bytes.
+    pub async fn get_account_data(&self, pubkey: &Pubkey) -> Result<Vec<u8>, FlowpilotError> {
+        let rpc = self.rpc.clone();
+        let pk = *pubkey;
+        retry_rpc(|| {
+            let rpc = rpc.clone();
+            async move {
+                let account = tokio::task::spawn_blocking(move || rpc.get_account(&pk))
+                    .await
+                    .map_err(|e| FlowpilotError::SolanaRpc(format!("task join error: {e}")))?
+                    .map_err(|e| FlowpilotError::SolanaRpc(e.to_string()))?;
+                Ok(account.data)
+            }
+        })
+        .await
+    }
+
+    /// Get reference to the inner RPC client.
+    pub fn rpc(&self) -> &RpcClient {
+        &self.rpc
+    }
+
+    /// Get a cloneable Arc to the inner RPC client.
+    /// Useful for spawning blocking tasks.
+    pub fn rpc_arc(&self) -> Arc<RpcClient> {
+        self.rpc.clone()
+    }
+}
+
+/// Retry an async RPC call with exponential backoff.
+async fn retry_rpc<F, Fut, T>(mut f: F) -> Result<T, FlowpilotError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, FlowpilotError>>,
+{
+    let mut attempt = 0;
+    loop {
+        match f().await {
+            Ok(val) => return Ok(val),
+            Err(e) => {
+                attempt += 1;
+                if attempt >= MAX_RETRIES {
+                    error!(attempts = attempt, error = %e, "rpc call failed after max retries");
+                    return Err(e);
+                }
+                let delay = BASE_DELAY_MS * 2u64.pow(attempt - 1);
+                warn!(attempt, delay_ms = delay, error = %e, "rpc call failed, retrying");
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_retry_config() {
+        assert_eq!(MAX_RETRIES, 3);
+        assert_eq!(BASE_DELAY_MS, 500);
+    }
+
+    #[test]
+    fn test_exponential_backoff_delays() {
+        assert_eq!(BASE_DELAY_MS * 2u64.pow(0), 500);
+        assert_eq!(BASE_DELAY_MS * 2u64.pow(1), 1000);
+        assert_eq!(BASE_DELAY_MS * 2u64.pow(2), 2000);
+    }
+
+    #[tokio::test]
+    async fn test_retry_rpc_succeeds_first_try() {
+        let result = retry_rpc(|| async { Ok::<_, FlowpilotError>(42) }).await;
+        assert_eq!(result.unwrap(), 42);
+    }
+
+    #[tokio::test]
+    async fn test_retry_rpc_fails_all_attempts() {
+        let counter = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counter_clone = counter.clone();
+        let result: Result<(), FlowpilotError> = retry_rpc(|| {
+            let counter = counter_clone.clone();
+            async move {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(FlowpilotError::SolanaRpc("test error".into()))
+            }
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(
+            counter.load(std::sync::atomic::Ordering::SeqCst),
+            MAX_RETRIES
+        );
+    }
+
+    #[tokio::test]
+    async fn test_retry_rpc_succeeds_on_second_try() {
+        let counter = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counter_clone = counter.clone();
+        let result = retry_rpc(|| {
+            let counter = counter_clone.clone();
+            async move {
+                let attempt = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if attempt == 0 {
+                    Err(FlowpilotError::SolanaRpc("transient error".into()))
+                } else {
+                    Ok(42)
+                }
+            }
+        })
+        .await;
+        assert_eq!(result.unwrap(), 42);
+        assert_eq!(
+            counter.load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn test_retry_rpc_succeeds_on_last_try() {
+        let counter = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counter_clone = counter.clone();
+        let result = retry_rpc(|| {
+            let counter = counter_clone.clone();
+            async move {
+                let attempt = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if attempt < MAX_RETRIES - 1 {
+                    Err(FlowpilotError::SolanaRpc("transient error".into()))
+                } else {
+                    Ok("success")
+                }
+            }
+        })
+        .await;
+        assert_eq!(result.unwrap(), "success");
+        assert_eq!(
+            counter.load(std::sync::atomic::Ordering::SeqCst),
+            MAX_RETRIES
+        );
+    }
+
+    #[test]
+    fn test_balance_conversion_to_sol() {
+        // Test that lamport to SOL conversion math is correct
+        let lamports: u64 = 1_500_000_000; // 1.5 SOL
+        let sol = Decimal::from(lamports) / Decimal::from(1_000_000_000u64);
+        assert_eq!(sol, Decimal::new(15, 1)); // 1.5
+    }
+
+    #[test]
+    fn test_balance_conversion_small_amounts() {
+        // Test small lamport amounts
+        let lamports: u64 = 1; // 1 lamport = 0.000000001 SOL
+        let sol = Decimal::from(lamports) / Decimal::from(1_000_000_000u64);
+        assert!(sol > Decimal::ZERO);
+        assert!(sol < Decimal::new(1, 8)); // Less than 0.00000001
+    }
+
+    #[test]
+    fn test_balance_conversion_max_lamports() {
+        // Test max supply (~500M SOL = 500 * 10^9 * 10^9 lamports)
+        let lamports: u64 = 500_000_000_000_000_000;
+        let sol = Decimal::from(lamports) / Decimal::from(1_000_000_000u64);
+        assert_eq!(sol, Decimal::from(500_000_000));
+    }
+}

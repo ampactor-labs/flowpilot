@@ -1,0 +1,40 @@
+# Paper trading configuration
+# Uses real price feeds but simulated order execution
+
+mode = "paper"
+log_level = "debug"
+db_path = "data/paper.db"
+
+[grid]
+enabled = true
+pair = "BTC/USDT"
+upper_price = "52000"
+lower_price = "48000"
+grid_count = 10
+grid_type = "arithmetic"
+total_investment = "200"
+
+[arb]
+enabled = false
+token_pairs = []
+min_profit_bps = 30
+max_trade_size_sol = "0.1"
+dexes = ["jupiter"]
+use_jito = false
+jito_tip_lamports = 10000
+scan_interval_ms = 1000
+
+[risk]
+max_drawdown_pct = "20"
+max_position_pct = "80"
+daily_loss_limit = "100"
+max_open_orders = 50
+circuit_breaker_cooldown_secs = 60
+
+[cex]
+api_key = "${CEX_API_KEY}"
+secret_key = "${CEX_SECRET_KEY}"
+testnet = true
+recv_window = 5000
+base_url = "https://api.crypto.com/exchange/v1"
+ws_url = "wss://stream.crypto.com/exchange/v1/market"

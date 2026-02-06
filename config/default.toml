@@ -1,0 +1,83 @@
+# flowpilot configuration
+# See .env.example for secret values (API keys, tokens, keypair paths)
+
+mode = "paper"
+log_level = "info"
+db_path = "data/flowpilot.db"
+
+# --- Grid Trading Strategy ---
+[grid]
+enabled = true
+pair = "BTC/USDT"
+upper_price = "52000"
+lower_price = "48000"
+grid_count = 20
+grid_type = "arithmetic"       # "arithmetic" or "geometric"
+total_investment = "200"       # Total USDT to deploy across the grid
+# take_profit = "55000"        # Optional: exit if price hits this
+# stop_loss = "45000"          # Optional: exit if price drops to this
+
+# --- Solana Arbitrage Strategy ---
+[arb]
+enabled = false
+token_pairs = [
+    "So11111111111111111111111111111111111111112/EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",  # SOL/USDC
+]
+min_profit_bps = 30            # Minimum spread to execute (basis points)
+max_trade_size_sol = "0.5"     # Max SOL per trade
+dexes = ["jupiter", "raydium", "orca"]
+use_jito = true
+jito_tip_lamports = 10000
+scan_interval_ms = 500
+
+# --- Liquidity Provision (Concentrated LP) Strategy ---
+# Uncomment to enable LP autopilot
+# [lp]
+# enabled = true
+# pool_address = ""            # Pool address (e.g., Orca Whirlpool address)
+# dex = "orca"                 # "orca", "raydium", or "jupiter"
+# token_a_mint = ""            # Token A mint address
+# token_b_mint = ""            # Token B mint address
+# rebalance_strategy = "hold"  # "hold", "rebalance", or "range_shift"
+# range_lower_pct = "10"       # Lower bound: current price - 10%
+# range_upper_pct = "10"       # Upper bound: current price + 10%
+# rebalance_threshold_pct = "5" # Rebalance when price moves 5% from center
+# max_slippage_bps = 50        # Max slippage: 0.5%
+# compound_fees = true         # Auto-compound collected fees
+# compound_threshold = "10"    # Minimum USD value to trigger compound
+# monitor_interval_secs = 60   # Position monitoring interval
+
+# --- Risk Management ---
+[risk]
+max_drawdown_pct = "10"        # Circuit breaker at 10% drawdown
+max_position_pct = "50"        # Max 50% of portfolio in one position
+daily_loss_limit = "50"        # Halt trading after $50 daily loss
+max_open_orders = 50
+circuit_breaker_cooldown_secs = 300
+
+# --- CEX Connection (Crypto.com Exchange) ---
+[cex]
+api_key = "${CEX_API_KEY}"
+secret_key = "${CEX_SECRET_KEY}"
+testnet = false
+recv_window = 5000
+base_url = "https://api.crypto.com/exchange/v1"
+ws_url = "wss://stream.crypto.com/exchange/v1/market"
+
+# --- Telegram Notifications ---
+# Uncomment to enable
+# [telegram]
+# bot_token = "${TELEGRAM_BOT_TOKEN}"
+# chat_id = 0                  # Replace with your chat ID
+# alert_on_trade = true
+# alert_on_error = true
+# daily_report_hour_utc = 0
+
+# --- Solana Connection ---
+# Uncomment to enable arb/lp strategies
+# [solana]
+# rpc_url = "https://api.mainnet-beta.solana.com"
+# ws_url = "wss://api.mainnet-beta.solana.com"
+# keypair_path = "${SOLANA_KEYPAIR_PATH}"
+# jito_block_engine_url = "https://mainnet.block-engine.jito.wtf"
+# commitment = "confirmed"

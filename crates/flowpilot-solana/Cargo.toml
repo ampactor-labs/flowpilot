@@ -1,0 +1,26 @@
+[package]
+name = "flowpilot-solana"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+flowpilot-core = { workspace = true }
+tokio = { workspace = true }
+async-trait = { workspace = true }
+solana-sdk = { workspace = true }
+solana-client = { workspace = true }
+spl-token = { workspace = true }
+spl-associated-token-account = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rust_decimal = { workspace = true }
+tracing = { workspace = true }
+chrono = { workspace = true }
+thiserror = { workspace = true }
+bincode = "1"
+solana-system-interface = { version = "3", features = ["bincode"] }
+solana-compute-budget-interface = "3"
+
+[dev-dependencies]
+mockall = { workspace = true }

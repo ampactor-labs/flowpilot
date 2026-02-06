@@ -1,0 +1,30 @@
+[package]
+name = "flowpilot"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "flowpilot"
+path = "src/main.rs"
+
+[dependencies]
+flowpilot-core = { workspace = true }
+flowpilot-risk = { workspace = true }
+flowpilot-pnl = { workspace = true }
+flowpilot-notify = { workspace = true }
+flowpilot-exchange = { workspace = true }
+flowpilot-grid = { workspace = true }
+flowpilot-solana = { workspace = true }
+flowpilot-arb = { workspace = true }
+flowpilot-paper = { workspace = true }
+flowpilot-lp = { workspace = true }
+tokio = { workspace = true }
+clap = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+anyhow = { workspace = true }
+dotenvy = { workspace = true }
+rust_decimal = { workspace = true }
+chrono = { workspace = true }
+teloxide = { workspace = true }
+async-trait = { workspace = true }

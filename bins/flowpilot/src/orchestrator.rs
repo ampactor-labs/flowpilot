@@ -1,0 +1,278 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::{RwLock, watch};
+use tracing::{error, info, warn};
+
+use flowpilot_core::config::{AppConfig, TradingMode};
+use flowpilot_core::traits::{Exchange, Notifier, Strategy};
+use flowpilot_core::types::Alert;
+use flowpilot_exchange::CexClient;
+use flowpilot_grid::GridStrategy;
+use flowpilot_paper::PaperExchange;
+use flowpilot_risk::RiskManager;
+use rust_decimal::Decimal;
+
+use crate::cli::StrategyChoice;
+use crate::lp_strategy::LpStrategy;
+
+/// Main orchestrator that initializes and runs trading strategies.
+pub struct Orchestrator {
+    config: AppConfig,
+    strategy_choice: StrategyChoice,
+}
+
+impl Orchestrator {
+    pub fn new(config: AppConfig, strategy_choice: StrategyChoice) -> Self {
+        Self {
+            config,
+            strategy_choice,
+        }
+    }
+
+    /// Run the orchestrator: initialize services and start strategies.
+    pub async fn run(self) -> Result<(), anyhow::Error> {
+        info!(mode = ?self.config.mode, "starting orchestrator");
+
+        // Initialize notifications (optional)
+        let notifier: Option<Arc<dyn Notifier>> = if let Some(ref tg_config) = self.config.telegram
+        {
+            let n = flowpilot_notify::telegram::TelegramNotifier::new(tg_config);
+            let n: Arc<dyn Notifier> = Arc::new(n);
+            n.send_alert(Alert::info(
+                "Bot Starting",
+                format!("flowpilot starting in {:?} mode", self.config.mode),
+            ))
+            .await
+            .ok();
+            Some(n)
+        } else {
+            warn!("no telegram config - notifications disabled");
+            None
+        };
+
+        // Initialize risk manager
+        let risk_gate = Arc::new(RwLock::new(RiskManager::new(&self.config.risk)));
+
+        // Create exchange client (real or paper)
+        let exchange: Arc<dyn Exchange> = self.create_exchange()?;
+
+        // Initialize P&L persistence
+        let _trade_store = flowpilot_pnl::persistence::TradeStore::open(&self.config.db_path)
+            .map_err(|e| anyhow::anyhow!("failed to open trade store: {}", e))?;
+        info!(db_path = %self.config.db_path, "trade store initialized");
+
+        // Collect strategies to run
+        let mut strategies: Vec<Box<dyn Strategy>> = Vec::new();
+
+        // Grid strategy
+        if matches!(
+            self.strategy_choice,
+            StrategyChoice::Grid | StrategyChoice::All
+        ) && let Some(ref grid_config) = self.config.grid
+            && grid_config.enabled
+        {
+            let strategy =
+                GridStrategy::new(grid_config.clone(), exchange.clone(), risk_gate.clone());
+            strategies.push(Box::new(strategy));
+            info!(pair = %grid_config.pair, "grid strategy enabled");
+        }
+
+        // Arb strategy
+        if matches!(
+            self.strategy_choice,
+            StrategyChoice::Arb | StrategyChoice::All
+        ) && let Some(ref arb_config) = self.config.arb
+            && arb_config.enabled
+        {
+            if let Some(ref sol_config) = self.config.solana {
+                match self.create_arb_strategy(arb_config, sol_config) {
+                    Ok(arb_strategy) => {
+                        strategies.push(arb_strategy);
+                        info!("arb strategy enabled (Solana)");
+                    }
+                    Err(e) => {
+                        error!(error = %e, "failed to initialize arb strategy");
+                        if let Some(ref n) = notifier {
+                            n.send_alert(Alert::critical("Arb Init Failed", e.to_string()))
+                                .await
+                                .ok();
+                        }
+                    }
+                }
+            } else {
+                warn!("arb strategy enabled but no solana config");
+            }
+        }
+
+        // LP strategy
+        if matches!(
+            self.strategy_choice,
+            StrategyChoice::Lp | StrategyChoice::All
+        ) && let Some(ref lp_config) = self.config.lp
+            && lp_config.enabled
+        {
+            if let Some(ref sol_config) = self.config.solana {
+                match self.create_lp_strategy(lp_config, sol_config) {
+                    Ok(lp_strategy) => {
+                        strategies.push(lp_strategy);
+                        info!(pool = %lp_config.pool_address, "lp strategy enabled");
+                    }
+                    Err(e) => {
+                        error!(error = %e, "failed to initialize LP strategy");
+                        if let Some(ref n) = notifier {
+                            n.send_alert(Alert::critical("LP Init Failed", e.to_string()))
+                                .await
+                                .ok();
+                        }
+                    }
+                }
+            } else {
+                warn!("lp strategy enabled but no solana config");
+            }
+        }
+
+        if strategies.is_empty() {
+            warn!("no strategies enabled, nothing to do");
+            return Ok(());
+        }
+
+        // Initialize all strategies
+        for strategy in &mut strategies {
+            info!(name = strategy.name(), "initializing strategy");
+            strategy.initialize().await.map_err(|e| {
+                anyhow::anyhow!("failed to initialize strategy {}: {}", strategy.name(), e)
+            })?;
+        }
+
+        // Set up shutdown channel
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        // SIGINT handler
+        let shutdown_tx_clone = shutdown_tx.clone();
+        let notifier_clone = notifier.clone();
+        tokio::spawn(async move {
+            tokio::signal::ctrl_c()
+                .await
+                .expect("failed to listen for ctrl+c");
+            info!("received SIGINT, initiating graceful shutdown");
+            if let Some(ref n) = notifier_clone {
+                n.send_alert(Alert::warning("Shutting Down", "SIGINT received"))
+                    .await
+                    .ok();
+            }
+            let _ = shutdown_tx_clone.send(true);
+        });
+
+        // Spawn each strategy as a tokio task
+        let mut handles = Vec::new();
+        for mut strategy in strategies {
+            let shutdown_rx = shutdown_rx.clone();
+            let name = strategy.name().to_string();
+
+            let handle = tokio::spawn(async move {
+                info!(strategy = %name, "starting strategy");
+                match strategy.run(shutdown_rx).await {
+                    Ok(()) => info!(strategy = %name, "strategy exited normally"),
+                    Err(e) => error!(strategy = %name, error = %e, "strategy exited with error"),
+                }
+
+                info!(strategy = %name, "tearing down strategy");
+                if let Err(e) = strategy.teardown().await {
+                    error!(strategy = %name, error = %e, "strategy teardown failed");
+                }
+            });
+            handles.push(handle);
+        }
+
+        // Wait for all strategy tasks to complete
+        for handle in handles {
+            if let Err(e) = handle.await {
+                error!(error = %e, "strategy task panicked");
+            }
+        }
+
+        if let Some(ref n) = notifier {
+            n.send_alert(Alert::info("Bot Stopped", "all strategies have stopped"))
+                .await
+                .ok();
+        }
+
+        info!("all strategies stopped, orchestrator exiting");
+        Ok(())
+    }
+
+    /// Create the appropriate exchange client based on trading mode.
+    fn create_exchange(&self) -> Result<Arc<dyn Exchange>, anyhow::Error> {
+        match self.config.mode {
+            TradingMode::Paper => {
+                let price_source: Arc<dyn Exchange> = if let Some(ref cex_config) = self.config.cex
+                {
+                    Arc::new(CexClient::new(cex_config.clone()))
+                } else {
+                    return Err(anyhow::anyhow!(
+                        "paper mode requires cex config for price data"
+                    ));
+                };
+
+                let mut initial_balances = HashMap::new();
+                initial_balances.insert("USDT".to_string(), Decimal::new(10_000, 0));
+                initial_balances.insert("BTC".to_string(), Decimal::ZERO);
+                initial_balances.insert("ETH".to_string(), Decimal::ZERO);
+                initial_balances.insert("SOL".to_string(), Decimal::ZERO);
+
+                let paper = PaperExchange::new(price_source, initial_balances);
+                Ok(Arc::new(paper))
+            }
+            TradingMode::Live => {
+                let cex_config = self
+                    .config
+                    .cex
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("live mode requires cex configuration"))?;
+                Ok(Arc::new(CexClient::new(cex_config.clone())))
+            }
+        }
+    }
+
+    /// Create the Solana arb strategy.
+    fn create_arb_strategy(
+        &self,
+        arb_config: &flowpilot_core::config::ArbConfig,
+        sol_config: &flowpilot_core::config::SolanaConfig,
+    ) -> Result<Box<dyn Strategy>, anyhow::Error> {
+        let solana_client = flowpilot_solana::SolanaClient::new(sol_config)
+            .map_err(|e| anyhow::anyhow!("failed to create Solana client: {}", e))?;
+        let wallet = flowpilot_solana::Wallet::from_file(&sol_config.keypair_path)
+            .map_err(|e| anyhow::anyhow!("failed to load Solana wallet: {}", e))?;
+
+        info!(pubkey = %wallet.pubkey(), "solana wallet loaded");
+
+        let strategy = flowpilot_arb::ArbStrategy::new(
+            arb_config.clone(),
+            Arc::new(solana_client),
+            Arc::new(wallet),
+        );
+
+        Ok(Box::new(strategy))
+    }
+
+    /// Create the LP monitoring strategy.
+    fn create_lp_strategy(
+        &self,
+        lp_config: &flowpilot_core::config::LpConfig,
+        sol_config: &flowpilot_core::config::SolanaConfig,
+    ) -> Result<Box<dyn Strategy>, anyhow::Error> {
+        let wallet = flowpilot_solana::Wallet::from_file(&sol_config.keypair_path)
+            .map_err(|e| anyhow::anyhow!("failed to load Solana wallet: {}", e))?;
+
+        info!(pubkey = %wallet.pubkey(), "solana wallet loaded for LP");
+
+        let strategy = LpStrategy::new(
+            lp_config.clone(),
+            sol_config.rpc_url.clone(),
+            Arc::new(wallet),
+        );
+
+        Ok(Box::new(strategy))
+    }
+}

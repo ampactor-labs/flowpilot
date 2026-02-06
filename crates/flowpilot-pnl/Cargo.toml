@@ -1,0 +1,19 @@
+[package]
+name = "flowpilot-pnl"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+flowpilot-core = { workspace = true }
+tokio = { workspace = true }
+async-trait = { workspace = true }
+rust_decimal = { workspace = true }
+rusqlite = { workspace = true }
+chrono = { workspace = true }
+tracing = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+rust_decimal_macros = { workspace = true }
