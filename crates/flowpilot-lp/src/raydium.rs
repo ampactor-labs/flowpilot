@@ -2,21 +2,60 @@
 
 use crate::orca::{OrcaError, OrcaResult, PositionReader};
 use crate::types::{LPPosition, PoolInfo, PositionStatus, Protocol};
-use flowpilot_solana::SolanaClient;
 use async_trait::async_trait;
 use chrono::Utc;
+use flowpilot_solana::{SolanaClient, TransactionBuilder};
 use rust_decimal::Decimal;
 use solana_client::rpc_config::RpcProgramAccountsConfig;
 use solana_client::rpc_filter::{Memcmp, MemcmpEncodedBytes, RpcFilterType};
-use solana_sdk::pubkey::Pubkey;
+use solana_sdk::{
+    instruction::{AccountMeta, Instruction},
+    pubkey::Pubkey,
+    signer::{keypair::Keypair, Signer},
+    sysvar,
+    transaction::Transaction,
+};
+use spl_associated_token_account::get_associated_token_address;
 use std::str::FromStr;
 use std::sync::Arc;
-use tracing::debug;
+use tracing::{debug, info};
 
 use crate::rebalance::tick_to_price;
 
 /// Raydium CLMM program ID (mainnet).
 pub const RAYDIUM_CLMM_PROGRAM_ID: &str = "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK";
+
+/// SPL Token program ID.
+pub const TOKEN_PROGRAM_ID: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
+
+/// SPL Token 2022 program ID.
+pub const TOKEN_2022_PROGRAM_ID: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+
+/// SPL Associated Token Account program ID.
+pub const ASSOCIATED_TOKEN_PROGRAM_ID: &str = "ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL";
+
+/// System Program ID.
+pub const SYSTEM_PROGRAM_ID: Pubkey = solana_sdk::pubkey!("11111111111111111111111111111111");
+
+/// Metadata program ID.
+pub const METADATA_PROGRAM_ID: &str = "metaqbxxUerdq28cj1RbAWkYQm3ybzjb6a8bt518x1s";
+
+/// Raydium CLMM instruction discriminators.
+mod instruction_discriminator {
+    /// open_position instruction discriminator.
+    pub const OPEN_POSITION: [u8; 8] = [0x87, 0x80, 0x2f, 0x4d, 0x0b, 0xa3, 0x6e, 0x59];
+    /// close_position instruction discriminator.
+    pub const CLOSE_POSITION: [u8; 8] = [0x7b, 0x86, 0x51, 0x0f, 0x0f, 0x0e, 0xfc, 0x7a];
+    /// increase_liquidity instruction discriminator.
+    pub const INCREASE_LIQUIDITY: [u8; 8] = [0x2e, 0x9c, 0xf3, 0x76, 0x0d, 0xc7, 0x61, 0xe3];
+    /// decrease_liquidity instruction discriminator.
+    pub const DECREASE_LIQUIDITY: [u8; 8] = [0xa0, 0x26, 0xd0, 0x6f, 0x68, 0x5b, 0x2c, 0x01];
+    /// collect (collect_fees) instruction discriminator.
+    pub const COLLECT: [u8; 8] = [0xd2, 0xa3, 0x8d, 0x01, 0x4e, 0x86, 0x7e, 0x8e];
+}
+
+/// Tick array size for Raydium CLMM.
+const TICK_ARRAY_SIZE: i32 = 60;
 
 /// Raydium CLMM pool state parsed from on-chain account data.
 #[derive(Debug, Clone)]
@@ -48,6 +87,59 @@ pub struct Position {
     pub fee_growth_inside_1_last: u128,
     pub tokens_owed_0: u64,
     pub tokens_owed_1: u64,
+}
+
+/// Result of building an open position transaction.
+#[derive(Debug)]
+pub struct OpenPositionResult {
+    /// The unsigned transaction to open the position.
+    pub transaction: Transaction,
+    /// The keypair for the position NFT mint (must be included when signing).
+    pub nft_mint_keypair: Keypair,
+    /// The derived position PDA address.
+    pub position_address: Pubkey,
+    /// The NFT token account address.
+    pub nft_token_account: Pubkey,
+}
+
+/// Result of building a collect fees transaction.
+#[derive(Debug)]
+pub struct CollectFeesResult {
+    /// The unsigned transaction to collect fees.
+    pub transaction: Transaction,
+    /// Estimated fees to collect in token 0.
+    pub tokens_owed_0: u64,
+    /// Estimated fees to collect in token 1.
+    pub tokens_owed_1: u64,
+}
+
+/// Result of building an increase liquidity transaction.
+#[derive(Debug)]
+pub struct IncreaseLiquidityResult {
+    /// The unsigned transaction to increase liquidity.
+    pub transaction: Transaction,
+    /// Amount of liquidity being added.
+    pub liquidity: u128,
+}
+
+/// Result of building a decrease liquidity transaction.
+#[derive(Debug)]
+pub struct DecreaseLiquidityResult {
+    /// The unsigned transaction to decrease liquidity.
+    pub transaction: Transaction,
+    /// Amount of liquidity being removed.
+    pub liquidity: u128,
+}
+
+/// Result of building a close position transaction.
+#[derive(Debug)]
+pub struct ClosePositionResult {
+    /// The unsigned transaction to close the position.
+    pub transaction: Transaction,
+    /// The position being closed.
+    pub position_address: Pubkey,
+    /// The NFT mint being burned.
+    pub nft_mint: Pubkey,
 }
 
 // Raydium CLMM PoolState account layout offsets
@@ -130,11 +222,84 @@ impl RaydiumClient {
         Ok(Self { solana, program_id })
     }
 
+    /// Get a reference to the underlying Solana client.
+    pub fn solana(&self) -> &SolanaClient {
+        &self.solana
+    }
+
+    /// Parse pool state from raw account data without fetching from chain.
+    pub fn parse_pool_state_from_data(&self, data: &[u8]) -> Result<PoolState, OrcaError> {
+        if data.len() < POOL_MIN_SIZE {
+            return Err(OrcaError::InvalidAccountData(format!(
+                "pool account data too small: {} bytes, expected at least {}",
+                data.len(),
+                POOL_MIN_SIZE
+            )));
+        }
+
+        // Verify discriminator
+        let discriminator: [u8; 8] = data[0..8]
+            .try_into()
+            .map_err(|_| OrcaError::InvalidAccountData("invalid discriminator bytes".into()))?;
+        if discriminator != POOL_STATE_DISCRIMINATOR {
+            return Err(OrcaError::InvalidAccountData(
+                "account is not a Raydium CLMM pool".into(),
+            ));
+        }
+
+        let token_mint_0 = parse_pubkey(data, POOL_TOKEN_MINT_0_OFFSET)?;
+        let token_mint_1 = parse_pubkey(data, POOL_TOKEN_MINT_1_OFFSET)?;
+        let token_vault_0 = parse_pubkey(data, POOL_TOKEN_VAULT_0_OFFSET)?;
+        let token_vault_1 = parse_pubkey(data, POOL_TOKEN_VAULT_1_OFFSET)?;
+
+        let mint_decimals_0 = data[POOL_MINT_DECIMALS_0_OFFSET];
+        let mint_decimals_1 = data[POOL_MINT_DECIMALS_1_OFFSET];
+
+        let tick_spacing = u16::from_le_bytes(
+            data[POOL_TICK_SPACING_OFFSET..POOL_TICK_SPACING_OFFSET + 2]
+                .try_into()
+                .map_err(|_| OrcaError::InvalidAccountData("invalid tick_spacing bytes".into()))?,
+        );
+
+        let liquidity = u128::from_le_bytes(
+            data[POOL_LIQUIDITY_OFFSET..POOL_LIQUIDITY_OFFSET + 16]
+                .try_into()
+                .map_err(|_| OrcaError::InvalidAccountData("invalid liquidity bytes".into()))?,
+        );
+
+        let sqrt_price_x64 = u128::from_le_bytes(
+            data[POOL_SQRT_PRICE_OFFSET..POOL_SQRT_PRICE_OFFSET + 16]
+                .try_into()
+                .map_err(|_| OrcaError::InvalidAccountData("invalid sqrt_price bytes".into()))?,
+        );
+
+        let tick_current = i32::from_le_bytes(
+            data[POOL_TICK_CURRENT_OFFSET..POOL_TICK_CURRENT_OFFSET + 4]
+                .try_into()
+                .map_err(|_| OrcaError::InvalidAccountData("invalid tick_current bytes".into()))?,
+        );
+
+        // Fee rate is derived from amm_config; use 0 as placeholder
+        let fee_rate = 0u32;
+
+        Ok(PoolState {
+            pool_address: Pubkey::default(), // Will be set by caller
+            token_mint_0,
+            token_mint_1,
+            token_vault_0,
+            token_vault_1,
+            sqrt_price_x64,
+            tick_current,
+            liquidity,
+            fee_rate,
+            tick_spacing,
+            mint_decimals_0,
+            mint_decimals_1,
+        })
+    }
+
     /// Fetch raw pool state from an on-chain account.
-    pub async fn get_raw_pool_state(
-        &self,
-        pool_pubkey: &Pubkey,
-    ) -> Result<PoolState, OrcaError> {
+    pub async fn get_raw_pool_state(&self, pool_pubkey: &Pubkey) -> Result<PoolState, OrcaError> {
         let data = self
             .solana
             .get_account_data(pool_pubkey)
@@ -220,10 +385,7 @@ impl RaydiumClient {
     }
 
     /// Fetch a raw position by its public key.
-    pub async fn get_raw_position(
-        &self,
-        position_pubkey: &Pubkey,
-    ) -> Result<Position, OrcaError> {
+    pub async fn get_raw_position(&self, position_pubkey: &Pubkey) -> Result<Position, OrcaError> {
         let data = self
             .solana
             .get_account_data(position_pubkey)
@@ -310,6 +472,781 @@ impl RaydiumClient {
         );
 
         Ok(positions)
+    }
+
+    // =========================================================================
+    // Transaction Builders
+    // =========================================================================
+
+    /// Get the Raydium CLMM program ID as a Pubkey.
+    pub fn program_id(&self) -> Pubkey {
+        self.program_id
+    }
+
+    /// Derive the personal position PDA for a given NFT mint.
+    pub fn derive_position_pda(nft_mint: &Pubkey) -> (Pubkey, u8) {
+        let program_id = Pubkey::from_str(RAYDIUM_CLMM_PROGRAM_ID).expect("valid program id");
+        Pubkey::find_program_address(&[b"position", nft_mint.as_ref()], &program_id)
+    }
+
+    /// Derive the protocol position PDA for a given pool and tick range.
+    pub fn derive_protocol_position_pda(
+        pool_id: &Pubkey,
+        tick_lower: i32,
+        tick_upper: i32,
+    ) -> (Pubkey, u8) {
+        let program_id = Pubkey::from_str(RAYDIUM_CLMM_PROGRAM_ID).expect("valid program id");
+        Pubkey::find_program_address(
+            &[
+                b"position",
+                pool_id.as_ref(),
+                &tick_lower.to_le_bytes(),
+                &tick_upper.to_le_bytes(),
+            ],
+            &program_id,
+        )
+    }
+
+    /// Derive the tick array PDA for a given pool and start tick index.
+    pub fn derive_tick_array_pda(pool_id: &Pubkey, start_tick_index: i32) -> (Pubkey, u8) {
+        let program_id = Pubkey::from_str(RAYDIUM_CLMM_PROGRAM_ID).expect("valid program id");
+        Pubkey::find_program_address(
+            &[
+                b"tick_array",
+                pool_id.as_ref(),
+                &start_tick_index.to_le_bytes(),
+            ],
+            &program_id,
+        )
+    }
+
+    /// Calculate the start tick index for a tick array containing the given tick.
+    pub fn get_tick_array_start_index(tick_index: i32, tick_spacing: u16) -> i32 {
+        let ticks_per_array = TICK_ARRAY_SIZE * tick_spacing as i32;
+        let mut start = tick_index / ticks_per_array * ticks_per_array;
+        if tick_index < 0 && tick_index % ticks_per_array != 0 {
+            start -= ticks_per_array;
+        }
+        start
+    }
+
+    /// Build an unsigned transaction to open a new position.
+    ///
+    /// ## Arguments
+    /// * `pool_address` - The CLMM pool address
+    /// * `tick_lower` - Lower tick of the position range
+    /// * `tick_upper` - Upper tick of the position range
+    /// * `liquidity` - Initial liquidity to add (0 for position-only)
+    /// * `amount_0_max` - Maximum amount of token 0 to deposit
+    /// * `amount_1_max` - Maximum amount of token 1 to deposit
+    /// * `owner` - The wallet that will own the position
+    #[allow(clippy::too_many_arguments)]
+    pub async fn build_open_position_tx(
+        &self,
+        pool_address: &Pubkey,
+        tick_lower: i32,
+        tick_upper: i32,
+        liquidity: u128,
+        amount_0_max: u64,
+        amount_1_max: u64,
+        owner: &Pubkey,
+    ) -> OrcaResult<OpenPositionResult> {
+        // Fetch pool state
+        let pool_state = self.get_raw_pool_state(pool_address).await?;
+
+        // Create a new keypair for the NFT mint
+        let nft_mint_keypair = Keypair::new();
+        let nft_mint = nft_mint_keypair.pubkey();
+
+        // Derive the personal position PDA
+        let (position_pda, _) = Self::derive_position_pda(&nft_mint);
+
+        // Derive the protocol position PDA
+        let (protocol_position, _) =
+            Self::derive_protocol_position_pda(pool_address, tick_lower, tick_upper);
+
+        // Derive tick arrays
+        let lower_tick_array_start =
+            Self::get_tick_array_start_index(tick_lower, pool_state.tick_spacing);
+        let upper_tick_array_start =
+            Self::get_tick_array_start_index(tick_upper, pool_state.tick_spacing);
+        let (tick_array_lower, _) =
+            Self::derive_tick_array_pda(pool_address, lower_tick_array_start);
+        let (tick_array_upper, _) =
+            Self::derive_tick_array_pda(pool_address, upper_tick_array_start);
+
+        // NFT token account (ATA for the owner)
+        let nft_token_account = get_associated_token_address(owner, &nft_mint);
+
+        // Owner's token accounts
+        let token_account_0 = get_associated_token_address(owner, &pool_state.token_mint_0);
+        let token_account_1 = get_associated_token_address(owner, &pool_state.token_mint_1);
+
+        // Build open_position instruction
+        let open_position_ix = Self::build_open_position_instruction(
+            pool_address,
+            owner,
+            &nft_mint,
+            &position_pda,
+            &nft_token_account,
+            tick_lower,
+            tick_upper,
+        )?;
+
+        let mut instructions = vec![open_position_ix];
+
+        // If liquidity > 0, also build increase_liquidity instruction
+        if liquidity > 0 {
+            let increase_ix = Self::build_increase_liquidity_instruction(
+                pool_address,
+                owner,
+                &position_pda,
+                &nft_token_account,
+                &token_account_0,
+                &token_account_1,
+                &pool_state.token_vault_0,
+                &pool_state.token_vault_1,
+                &tick_array_lower,
+                &tick_array_upper,
+                &protocol_position,
+                &pool_state.token_mint_0,
+                &pool_state.token_mint_1,
+                liquidity,
+                amount_0_max,
+                amount_1_max,
+            )?;
+            instructions.push(increase_ix);
+        }
+
+        // Get recent blockhash
+        let recent_blockhash = self
+            .solana
+            .get_latest_blockhash()
+            .await
+            .map_err(|e| OrcaError::Rpc(e.to_string()))?;
+
+        // Build unsigned transaction
+        let transaction = TransactionBuilder::new()
+            .add_instructions(instructions)
+            .set_compute_units(400_000)
+            .build_unsigned(owner, recent_blockhash)
+            .map_err(|e| OrcaError::Transaction(e.to_string()))?;
+
+        info!(
+            pool = %pool_address,
+            tick_lower,
+            tick_upper,
+            nft_mint = %nft_mint,
+            liquidity,
+            "raydium open position transaction built"
+        );
+
+        Ok(OpenPositionResult {
+            transaction,
+            nft_mint_keypair,
+            position_address: position_pda,
+            nft_token_account,
+        })
+    }
+
+    /// Build an unsigned transaction to close a position.
+    ///
+    /// This builds a transaction that:
+    /// 1. Decreases all remaining liquidity (if any)
+    /// 2. Collects all unclaimed fees
+    /// 3. Closes the position and burns the NFT
+    pub async fn build_close_position_tx(
+        &self,
+        position_address: &Pubkey,
+        nft_mint: &Pubkey,
+        owner: &Pubkey,
+    ) -> OrcaResult<ClosePositionResult> {
+        // Fetch position state
+        let position = self.get_raw_position(position_address).await?;
+
+        // Fetch pool state
+        let pool_state = self.get_raw_pool_state(&position.pool_id).await?;
+
+        // Derive tick arrays
+        let lower_tick_array_start =
+            Self::get_tick_array_start_index(position.tick_lower, pool_state.tick_spacing);
+        let upper_tick_array_start =
+            Self::get_tick_array_start_index(position.tick_upper, pool_state.tick_spacing);
+        let (tick_array_lower, _) =
+            Self::derive_tick_array_pda(&position.pool_id, lower_tick_array_start);
+        let (tick_array_upper, _) =
+            Self::derive_tick_array_pda(&position.pool_id, upper_tick_array_start);
+
+        // Derive protocol position
+        let (protocol_position, _) = Self::derive_protocol_position_pda(
+            &position.pool_id,
+            position.tick_lower,
+            position.tick_upper,
+        );
+
+        // Token accounts
+        let nft_token_account = get_associated_token_address(owner, nft_mint);
+        let token_account_0 = get_associated_token_address(owner, &pool_state.token_mint_0);
+        let token_account_1 = get_associated_token_address(owner, &pool_state.token_mint_1);
+
+        let mut instructions = Vec::new();
+
+        // 1. Decrease liquidity to zero (if any remains)
+        if position.liquidity > 0 {
+            let decrease_ix = Self::build_decrease_liquidity_instruction(
+                &position.pool_id,
+                owner,
+                position_address,
+                &nft_token_account,
+                &token_account_0,
+                &token_account_1,
+                &pool_state.token_vault_0,
+                &pool_state.token_vault_1,
+                &tick_array_lower,
+                &tick_array_upper,
+                &protocol_position,
+                &pool_state.token_mint_0,
+                &pool_state.token_mint_1,
+                position.liquidity,
+                0, // amount_0_min
+                0, // amount_1_min
+            )?;
+            instructions.push(decrease_ix);
+        }
+
+        // 2. Collect fees
+        let collect_ix = Self::build_collect_instruction(
+            &position.pool_id,
+            owner,
+            position_address,
+            &nft_token_account,
+            &token_account_0,
+            &token_account_1,
+            &pool_state.token_vault_0,
+            &pool_state.token_vault_1,
+            &pool_state.token_mint_0,
+            &pool_state.token_mint_1,
+        )?;
+        instructions.push(collect_ix);
+
+        // 3. Close position
+        let close_ix =
+            Self::build_close_position_instruction(owner, position_address, nft_mint, owner)?;
+        instructions.push(close_ix);
+
+        // Get recent blockhash
+        let recent_blockhash = self
+            .solana
+            .get_latest_blockhash()
+            .await
+            .map_err(|e| OrcaError::Rpc(e.to_string()))?;
+
+        // Build unsigned transaction
+        let transaction = TransactionBuilder::new()
+            .add_instructions(instructions)
+            .set_compute_units(400_000)
+            .build_unsigned(owner, recent_blockhash)
+            .map_err(|e| OrcaError::Transaction(e.to_string()))?;
+
+        info!(
+            position = %position_address,
+            nft_mint = %nft_mint,
+            liquidity = position.liquidity,
+            "raydium close position transaction built"
+        );
+
+        Ok(ClosePositionResult {
+            transaction,
+            position_address: *position_address,
+            nft_mint: *nft_mint,
+        })
+    }
+
+    /// Build an unsigned transaction to collect fees from a position.
+    pub async fn build_collect_fees_tx(
+        &self,
+        position_address: &Pubkey,
+        nft_mint: &Pubkey,
+        owner: &Pubkey,
+    ) -> OrcaResult<CollectFeesResult> {
+        // Fetch position state
+        let position = self.get_raw_position(position_address).await?;
+
+        // Fetch pool state
+        let pool_state = self.get_raw_pool_state(&position.pool_id).await?;
+
+        // Token accounts
+        let nft_token_account = get_associated_token_address(owner, nft_mint);
+        let token_account_0 = get_associated_token_address(owner, &pool_state.token_mint_0);
+        let token_account_1 = get_associated_token_address(owner, &pool_state.token_mint_1);
+
+        // Build collect instruction
+        let collect_ix = Self::build_collect_instruction(
+            &position.pool_id,
+            owner,
+            position_address,
+            &nft_token_account,
+            &token_account_0,
+            &token_account_1,
+            &pool_state.token_vault_0,
+            &pool_state.token_vault_1,
+            &pool_state.token_mint_0,
+            &pool_state.token_mint_1,
+        )?;
+
+        // Get recent blockhash
+        let recent_blockhash = self
+            .solana
+            .get_latest_blockhash()
+            .await
+            .map_err(|e| OrcaError::Rpc(e.to_string()))?;
+
+        // Build unsigned transaction
+        let transaction = TransactionBuilder::new()
+            .add_instruction(collect_ix)
+            .set_compute_units(200_000)
+            .build_unsigned(owner, recent_blockhash)
+            .map_err(|e| OrcaError::Transaction(e.to_string()))?;
+
+        debug!(
+            position = %position_address,
+            tokens_owed_0 = position.tokens_owed_0,
+            tokens_owed_1 = position.tokens_owed_1,
+            "raydium collect fees transaction built"
+        );
+
+        Ok(CollectFeesResult {
+            transaction,
+            tokens_owed_0: position.tokens_owed_0,
+            tokens_owed_1: position.tokens_owed_1,
+        })
+    }
+
+    /// Build an unsigned transaction to increase liquidity in a position.
+    pub async fn build_increase_liquidity_tx(
+        &self,
+        position_address: &Pubkey,
+        nft_mint: &Pubkey,
+        owner: &Pubkey,
+        liquidity: u128,
+        amount_0_max: u64,
+        amount_1_max: u64,
+    ) -> OrcaResult<IncreaseLiquidityResult> {
+        // Fetch position state
+        let position = self.get_raw_position(position_address).await?;
+
+        // Fetch pool state
+        let pool_state = self.get_raw_pool_state(&position.pool_id).await?;
+
+        // Derive tick arrays
+        let lower_tick_array_start =
+            Self::get_tick_array_start_index(position.tick_lower, pool_state.tick_spacing);
+        let upper_tick_array_start =
+            Self::get_tick_array_start_index(position.tick_upper, pool_state.tick_spacing);
+        let (tick_array_lower, _) =
+            Self::derive_tick_array_pda(&position.pool_id, lower_tick_array_start);
+        let (tick_array_upper, _) =
+            Self::derive_tick_array_pda(&position.pool_id, upper_tick_array_start);
+
+        // Derive protocol position
+        let (protocol_position, _) = Self::derive_protocol_position_pda(
+            &position.pool_id,
+            position.tick_lower,
+            position.tick_upper,
+        );
+
+        // Token accounts
+        let nft_token_account = get_associated_token_address(owner, nft_mint);
+        let token_account_0 = get_associated_token_address(owner, &pool_state.token_mint_0);
+        let token_account_1 = get_associated_token_address(owner, &pool_state.token_mint_1);
+
+        // Build increase_liquidity instruction
+        let increase_ix = Self::build_increase_liquidity_instruction(
+            &position.pool_id,
+            owner,
+            position_address,
+            &nft_token_account,
+            &token_account_0,
+            &token_account_1,
+            &pool_state.token_vault_0,
+            &pool_state.token_vault_1,
+            &tick_array_lower,
+            &tick_array_upper,
+            &protocol_position,
+            &pool_state.token_mint_0,
+            &pool_state.token_mint_1,
+            liquidity,
+            amount_0_max,
+            amount_1_max,
+        )?;
+
+        // Get recent blockhash
+        let recent_blockhash = self
+            .solana
+            .get_latest_blockhash()
+            .await
+            .map_err(|e| OrcaError::Rpc(e.to_string()))?;
+
+        // Build unsigned transaction
+        let transaction = TransactionBuilder::new()
+            .add_instruction(increase_ix)
+            .set_compute_units(300_000)
+            .build_unsigned(owner, recent_blockhash)
+            .map_err(|e| OrcaError::Transaction(e.to_string()))?;
+
+        debug!(
+            position = %position_address,
+            liquidity,
+            "raydium increase liquidity transaction built"
+        );
+
+        Ok(IncreaseLiquidityResult {
+            transaction,
+            liquidity,
+        })
+    }
+
+    /// Build an unsigned transaction to decrease liquidity from a position.
+    pub async fn build_decrease_liquidity_tx(
+        &self,
+        position_address: &Pubkey,
+        nft_mint: &Pubkey,
+        owner: &Pubkey,
+        liquidity: u128,
+        amount_0_min: u64,
+        amount_1_min: u64,
+    ) -> OrcaResult<DecreaseLiquidityResult> {
+        // Fetch position state
+        let position = self.get_raw_position(position_address).await?;
+
+        // Fetch pool state
+        let pool_state = self.get_raw_pool_state(&position.pool_id).await?;
+
+        // Derive tick arrays
+        let lower_tick_array_start =
+            Self::get_tick_array_start_index(position.tick_lower, pool_state.tick_spacing);
+        let upper_tick_array_start =
+            Self::get_tick_array_start_index(position.tick_upper, pool_state.tick_spacing);
+        let (tick_array_lower, _) =
+            Self::derive_tick_array_pda(&position.pool_id, lower_tick_array_start);
+        let (tick_array_upper, _) =
+            Self::derive_tick_array_pda(&position.pool_id, upper_tick_array_start);
+
+        // Derive protocol position
+        let (protocol_position, _) = Self::derive_protocol_position_pda(
+            &position.pool_id,
+            position.tick_lower,
+            position.tick_upper,
+        );
+
+        // Token accounts
+        let nft_token_account = get_associated_token_address(owner, nft_mint);
+        let token_account_0 = get_associated_token_address(owner, &pool_state.token_mint_0);
+        let token_account_1 = get_associated_token_address(owner, &pool_state.token_mint_1);
+
+        // Build decrease_liquidity instruction
+        let decrease_ix = Self::build_decrease_liquidity_instruction(
+            &position.pool_id,
+            owner,
+            position_address,
+            &nft_token_account,
+            &token_account_0,
+            &token_account_1,
+            &pool_state.token_vault_0,
+            &pool_state.token_vault_1,
+            &tick_array_lower,
+            &tick_array_upper,
+            &protocol_position,
+            &pool_state.token_mint_0,
+            &pool_state.token_mint_1,
+            liquidity,
+            amount_0_min,
+            amount_1_min,
+        )?;
+
+        // Get recent blockhash
+        let recent_blockhash = self
+            .solana
+            .get_latest_blockhash()
+            .await
+            .map_err(|e| OrcaError::Rpc(e.to_string()))?;
+
+        // Build unsigned transaction
+        let transaction = TransactionBuilder::new()
+            .add_instruction(decrease_ix)
+            .set_compute_units(300_000)
+            .build_unsigned(owner, recent_blockhash)
+            .map_err(|e| OrcaError::Transaction(e.to_string()))?;
+
+        debug!(
+            position = %position_address,
+            liquidity,
+            "raydium decrease liquidity transaction built"
+        );
+
+        Ok(DecreaseLiquidityResult {
+            transaction,
+            liquidity,
+        })
+    }
+
+    // =========================================================================
+    // Instruction Builders
+    // =========================================================================
+
+    /// Build the open_position instruction.
+    fn build_open_position_instruction(
+        pool_id: &Pubkey,
+        payer: &Pubkey,
+        nft_mint: &Pubkey,
+        personal_position: &Pubkey,
+        nft_token_account: &Pubkey,
+        tick_lower: i32,
+        tick_upper: i32,
+    ) -> OrcaResult<Instruction> {
+        let program_id =
+            Pubkey::from_str(RAYDIUM_CLMM_PROGRAM_ID).expect("valid raydium program id");
+        let token_program = Pubkey::from_str(TOKEN_PROGRAM_ID)
+            .map_err(|e| OrcaError::InvalidPubkey(e.to_string()))?;
+        let associated_token_program = Pubkey::from_str(ASSOCIATED_TOKEN_PROGRAM_ID)
+            .map_err(|e| OrcaError::InvalidPubkey(e.to_string()))?;
+        let metadata_program = Pubkey::from_str(METADATA_PROGRAM_ID)
+            .map_err(|e| OrcaError::InvalidPubkey(e.to_string()))?;
+
+        // Derive metadata account
+        let (metadata_account, _) = Pubkey::find_program_address(
+            &[b"metadata", metadata_program.as_ref(), nft_mint.as_ref()],
+            &metadata_program,
+        );
+
+        // Build instruction data
+        // Format: discriminator (8) + tick_lower (4) + tick_upper (4)
+        let mut data = Vec::with_capacity(16);
+        data.extend_from_slice(&instruction_discriminator::OPEN_POSITION);
+        data.extend_from_slice(&tick_lower.to_le_bytes());
+        data.extend_from_slice(&tick_upper.to_le_bytes());
+
+        let accounts = vec![
+            AccountMeta::new(*payer, true),                             // payer (signer, writable)
+            AccountMeta::new_readonly(*payer, false),                   // positionNftOwner
+            AccountMeta::new(*nft_mint, true),                          // positionNftMint (signer, writable)
+            AccountMeta::new(*nft_token_account, false),                // positionNftAccount (writable)
+            AccountMeta::new(metadata_account, false),                  // metadataAccount (writable)
+            AccountMeta::new_readonly(*pool_id, false),                 // poolState
+            AccountMeta::new(*personal_position, false),                // personalPosition (writable)
+            AccountMeta::new_readonly(token_program, false),            // tokenProgram
+            AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),        // systemProgram
+            AccountMeta::new_readonly(sysvar::rent::ID, false),         // rent
+            AccountMeta::new_readonly(associated_token_program, false), // associatedTokenProgram
+            AccountMeta::new_readonly(metadata_program, false),         // metadataProgram
+        ];
+
+        Ok(Instruction {
+            program_id,
+            accounts,
+            data,
+        })
+    }
+
+    /// Build the increase_liquidity instruction.
+    #[allow(clippy::too_many_arguments)]
+    fn build_increase_liquidity_instruction(
+        pool_id: &Pubkey,
+        position_authority: &Pubkey,
+        personal_position: &Pubkey,
+        nft_token_account: &Pubkey,
+        token_account_0: &Pubkey,
+        token_account_1: &Pubkey,
+        token_vault_0: &Pubkey,
+        token_vault_1: &Pubkey,
+        tick_array_lower: &Pubkey,
+        tick_array_upper: &Pubkey,
+        protocol_position: &Pubkey,
+        token_mint_0: &Pubkey,
+        token_mint_1: &Pubkey,
+        liquidity: u128,
+        amount_0_max: u64,
+        amount_1_max: u64,
+    ) -> OrcaResult<Instruction> {
+        let program_id =
+            Pubkey::from_str(RAYDIUM_CLMM_PROGRAM_ID).expect("valid raydium program id");
+        let token_program = Pubkey::from_str(TOKEN_PROGRAM_ID)
+            .map_err(|e| OrcaError::InvalidPubkey(e.to_string()))?;
+        let token_2022_program = Pubkey::from_str(TOKEN_2022_PROGRAM_ID)
+            .map_err(|e| OrcaError::InvalidPubkey(e.to_string()))?;
+
+        // Build instruction data
+        // Format: discriminator (8) + liquidity (16) + amount_0_max (8) + amount_1_max (8)
+        let mut data = Vec::with_capacity(40);
+        data.extend_from_slice(&instruction_discriminator::INCREASE_LIQUIDITY);
+        data.extend_from_slice(&liquidity.to_le_bytes());
+        data.extend_from_slice(&amount_0_max.to_le_bytes());
+        data.extend_from_slice(&amount_1_max.to_le_bytes());
+
+        let accounts = vec![
+            AccountMeta::new_readonly(*position_authority, true), // nftOwner (signer)
+            AccountMeta::new_readonly(*nft_token_account, false), // nftAccount
+            AccountMeta::new(*pool_id, false),                    // poolState (writable)
+            AccountMeta::new(*protocol_position, false),          // protocolPosition (writable)
+            AccountMeta::new(*personal_position, false),          // personalPosition (writable)
+            AccountMeta::new(*tick_array_lower, false),           // tickArrayLower (writable)
+            AccountMeta::new(*tick_array_upper, false),           // tickArrayUpper (writable)
+            AccountMeta::new(*token_account_0, false),            // tokenAccount0 (writable)
+            AccountMeta::new(*token_account_1, false),            // tokenAccount1 (writable)
+            AccountMeta::new(*token_vault_0, false),              // tokenVault0 (writable)
+            AccountMeta::new(*token_vault_1, false),              // tokenVault1 (writable)
+            AccountMeta::new_readonly(token_program, false),      // tokenProgram
+            AccountMeta::new_readonly(token_2022_program, false), // tokenProgram2022
+            AccountMeta::new_readonly(*token_mint_0, false),      // vault0Mint
+            AccountMeta::new_readonly(*token_mint_1, false),      // vault1Mint
+        ];
+
+        Ok(Instruction {
+            program_id,
+            accounts,
+            data,
+        })
+    }
+
+    /// Build the decrease_liquidity instruction.
+    #[allow(clippy::too_many_arguments)]
+    fn build_decrease_liquidity_instruction(
+        pool_id: &Pubkey,
+        position_authority: &Pubkey,
+        personal_position: &Pubkey,
+        nft_token_account: &Pubkey,
+        token_account_0: &Pubkey,
+        token_account_1: &Pubkey,
+        token_vault_0: &Pubkey,
+        token_vault_1: &Pubkey,
+        tick_array_lower: &Pubkey,
+        tick_array_upper: &Pubkey,
+        protocol_position: &Pubkey,
+        token_mint_0: &Pubkey,
+        token_mint_1: &Pubkey,
+        liquidity: u128,
+        amount_0_min: u64,
+        amount_1_min: u64,
+    ) -> OrcaResult<Instruction> {
+        let program_id =
+            Pubkey::from_str(RAYDIUM_CLMM_PROGRAM_ID).expect("valid raydium program id");
+        let token_program = Pubkey::from_str(TOKEN_PROGRAM_ID)
+            .map_err(|e| OrcaError::InvalidPubkey(e.to_string()))?;
+        let token_2022_program = Pubkey::from_str(TOKEN_2022_PROGRAM_ID)
+            .map_err(|e| OrcaError::InvalidPubkey(e.to_string()))?;
+
+        // Build instruction data
+        // Format: discriminator (8) + liquidity (16) + amount_0_min (8) + amount_1_min (8)
+        let mut data = Vec::with_capacity(40);
+        data.extend_from_slice(&instruction_discriminator::DECREASE_LIQUIDITY);
+        data.extend_from_slice(&liquidity.to_le_bytes());
+        data.extend_from_slice(&amount_0_min.to_le_bytes());
+        data.extend_from_slice(&amount_1_min.to_le_bytes());
+
+        let accounts = vec![
+            AccountMeta::new_readonly(*position_authority, true), // nftOwner (signer)
+            AccountMeta::new_readonly(*nft_token_account, false), // nftAccount
+            AccountMeta::new(*personal_position, false),          // personalPosition (writable)
+            AccountMeta::new(*pool_id, false),                    // poolState (writable)
+            AccountMeta::new(*protocol_position, false),          // protocolPosition (writable)
+            AccountMeta::new(*token_vault_0, false),              // tokenVault0 (writable)
+            AccountMeta::new(*token_vault_1, false),              // tokenVault1 (writable)
+            AccountMeta::new(*tick_array_lower, false),           // tickArrayLower (writable)
+            AccountMeta::new(*tick_array_upper, false),           // tickArrayUpper (writable)
+            AccountMeta::new(*token_account_0, false),            // recipientTokenAccount0 (writable)
+            AccountMeta::new(*token_account_1, false),            // recipientTokenAccount1 (writable)
+            AccountMeta::new_readonly(token_program, false),      // tokenProgram
+            AccountMeta::new_readonly(token_2022_program, false), // tokenProgram2022
+            AccountMeta::new_readonly(*token_mint_0, false),      // vault0Mint
+            AccountMeta::new_readonly(*token_mint_1, false),      // vault1Mint
+        ];
+
+        Ok(Instruction {
+            program_id,
+            accounts,
+            data,
+        })
+    }
+
+    /// Build the collect (collect_fees) instruction.
+    #[allow(clippy::too_many_arguments)]
+    fn build_collect_instruction(
+        pool_id: &Pubkey,
+        position_authority: &Pubkey,
+        personal_position: &Pubkey,
+        nft_token_account: &Pubkey,
+        recipient_token_account_0: &Pubkey,
+        recipient_token_account_1: &Pubkey,
+        token_vault_0: &Pubkey,
+        token_vault_1: &Pubkey,
+        token_mint_0: &Pubkey,
+        token_mint_1: &Pubkey,
+    ) -> OrcaResult<Instruction> {
+        let program_id =
+            Pubkey::from_str(RAYDIUM_CLMM_PROGRAM_ID).expect("valid raydium program id");
+        let token_program = Pubkey::from_str(TOKEN_PROGRAM_ID)
+            .map_err(|e| OrcaError::InvalidPubkey(e.to_string()))?;
+        let token_2022_program = Pubkey::from_str(TOKEN_2022_PROGRAM_ID)
+            .map_err(|e| OrcaError::InvalidPubkey(e.to_string()))?;
+
+        // Build instruction data (just discriminator)
+        let data = instruction_discriminator::COLLECT.to_vec();
+
+        let accounts = vec![
+            AccountMeta::new_readonly(*position_authority, true), // nftOwner (signer)
+            AccountMeta::new_readonly(*nft_token_account, false), // nftAccount
+            AccountMeta::new(*personal_position, false),          // personalPosition (writable)
+            AccountMeta::new_readonly(*pool_id, false),           // poolState
+            AccountMeta::new(*token_vault_0, false),              // tokenVault0 (writable)
+            AccountMeta::new(*token_vault_1, false),              // tokenVault1 (writable)
+            AccountMeta::new(*recipient_token_account_0, false),  // recipientTokenAccount0 (writable)
+            AccountMeta::new(*recipient_token_account_1, false),  // recipientTokenAccount1 (writable)
+            AccountMeta::new_readonly(token_program, false),      // tokenProgram
+            AccountMeta::new_readonly(token_2022_program, false), // tokenProgram2022
+            AccountMeta::new_readonly(*token_mint_0, false),      // vault0Mint
+            AccountMeta::new_readonly(*token_mint_1, false),      // vault1Mint
+        ];
+
+        Ok(Instruction {
+            program_id,
+            accounts,
+            data,
+        })
+    }
+
+    /// Build the close_position instruction.
+    fn build_close_position_instruction(
+        position_authority: &Pubkey,
+        personal_position: &Pubkey,
+        nft_mint: &Pubkey,
+        nft_destination: &Pubkey,
+    ) -> OrcaResult<Instruction> {
+        let program_id =
+            Pubkey::from_str(RAYDIUM_CLMM_PROGRAM_ID).expect("valid raydium program id");
+        let token_program = Pubkey::from_str(TOKEN_PROGRAM_ID)
+            .map_err(|e| OrcaError::InvalidPubkey(e.to_string()))?;
+
+        // Derive NFT token account
+        let nft_token_account = get_associated_token_address(position_authority, nft_mint);
+
+        // Build instruction data (just discriminator)
+        let data = instruction_discriminator::CLOSE_POSITION.to_vec();
+
+        let accounts = vec![
+            AccountMeta::new_readonly(*position_authority, true), // nftOwner (signer)
+            AccountMeta::new(nft_token_account, false),           // positionNftAccount (writable)
+            AccountMeta::new(*personal_position, false),          // personalPosition (writable)
+            AccountMeta::new(*nft_mint, false),                   // positionNftMint (writable)
+            AccountMeta::new(*nft_destination, false),            // nftDestinationRent (writable)
+            AccountMeta::new_readonly(token_program, false),      // tokenProgram
+            AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),  // systemProgram
+        ];
+
+        Ok(Instruction {
+            program_id,
+            accounts,
+            data,
+        })
     }
 }
 
@@ -399,10 +1336,10 @@ fn raw_to_lp_position(raw: &Position, pool: &PoolState) -> LPPosition {
         )
     };
 
-    let fees_a = Decimal::from(raw.tokens_owed_0)
-        / Decimal::from(10u64.pow(pool.mint_decimals_0 as u32));
-    let fees_b = Decimal::from(raw.tokens_owed_1)
-        / Decimal::from(10u64.pow(pool.mint_decimals_1 as u32));
+    let fees_a =
+        Decimal::from(raw.tokens_owed_0) / Decimal::from(10u64.pow(pool.mint_decimals_0 as u32));
+    let fees_b =
+        Decimal::from(raw.tokens_owed_1) / Decimal::from(10u64.pow(pool.mint_decimals_1 as u32));
 
     let now = Utc::now();
 

@@ -19,6 +19,7 @@ solana-sdk = { workspace = true }
 solana-client = { workspace = true }
 spl-associated-token-account = { workspace = true }
 uuid = { workspace = true }
+reqwest = { workspace = true }
 
 # Orca Whirlpools SDK
 orca_whirlpools_client = "7.1"

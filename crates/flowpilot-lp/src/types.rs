@@ -215,7 +215,8 @@ impl ILMetrics {
         };
 
         let net_pnl = lp_value + fees_earned - hodl_value;
-        let initial_value = position.token_a_deposited * position.entry_price + position.token_b_deposited;
+        let initial_value =
+            position.token_a_deposited * position.entry_price + position.token_b_deposited;
         let net_pnl_pct = if initial_value.is_zero() {
             Decimal::ZERO
         } else {

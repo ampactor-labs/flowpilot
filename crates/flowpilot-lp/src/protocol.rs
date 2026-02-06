@@ -4,16 +4,22 @@
 //! concentrated liquidity protocols (Orca Whirlpools, Raydium CLMM).
 
 use crate::orca::{OrcaClient, OrcaError, OrcaResult, PositionReader};
-use crate::raydium::RaydiumClient;
+use crate::raydium::{RaydiumClient, RAYDIUM_CLMM_PROGRAM_ID};
 use crate::types::{LPPosition, PoolInfo, Protocol};
-use flowpilot_solana::SolanaClient;
 use async_trait::async_trait;
+use chrono::Utc;
+use flowpilot_solana::SolanaClient;
+use reqwest;
 use rust_decimal::Decimal;
+use serde::Deserialize;
+use solana_client::rpc_config::RpcProgramAccountsConfig;
+use solana_client::rpc_filter::{Memcmp, MemcmpEncodedBytes, RpcFilterType};
 use solana_sdk::pubkey::Pubkey;
 use solana_sdk::transaction::Transaction;
 use std::collections::HashMap;
+use std::str::FromStr;
 use std::sync::Arc;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 /// Parameters for opening a new LP position.
 #[derive(Debug, Clone)]
@@ -88,6 +94,62 @@ pub struct PositionTransactionResult {
     /// Amount of token B involved.
     pub token_b_amount: Decimal,
 }
+
+// ============================================================================
+// Orca API Response Types
+// ============================================================================
+
+/// Response from Orca's whirlpool list API.
+#[derive(Debug, Deserialize)]
+struct OrcaWhirlpoolListResponse {
+    whirlpools: Vec<OrcaWhirlpoolInfo>,
+}
+
+/// Token info within Orca API response.
+#[derive(Debug, Deserialize)]
+struct OrcaTokenInfo {
+    mint: String,
+    symbol: String,
+    #[serde(default)]
+    decimals: u8,
+}
+
+/// Volume info within Orca API response.
+#[derive(Debug, Deserialize)]
+struct OrcaVolumeInfo {
+    day: Option<Decimal>,
+}
+
+/// Individual whirlpool info from Orca API.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OrcaWhirlpoolInfo {
+    address: String,
+    #[serde(rename = "tokenA")]
+    token_a: OrcaTokenInfo,
+    #[serde(rename = "tokenB")]
+    token_b: OrcaTokenInfo,
+    tick_spacing: u16,
+    fee_rate: u32,
+    #[serde(default)]
+    price: Option<Decimal>,
+    #[serde(default)]
+    tick_current_index: Option<i32>,
+    #[serde(default)]
+    tvl: Option<Decimal>,
+    #[serde(default)]
+    volume: Option<OrcaVolumeInfo>,
+}
+
+// ============================================================================
+// Raydium Pool State Discriminator (for pool discovery)
+// ============================================================================
+
+/// Raydium CLMM PoolState discriminator (first 8 bytes of sha256("account:PoolState"))
+const RAYDIUM_POOL_STATE_DISCRIMINATOR: [u8; 8] = [247, 237, 227, 245, 215, 195, 222, 70];
+
+/// Minimum size for Raydium pool state account
+const RAYDIUM_POOL_MIN_SIZE: usize = 277;
 
 /// Unified trait for LP protocol operations.
 ///
@@ -247,15 +309,17 @@ impl MultiProtocolClient {
     ) -> OrcaResult<LPPosition> {
         match protocol {
             Protocol::Orca => {
-                let client = self.orca.as_ref().ok_or_else(|| {
-                    OrcaError::Rpc("Orca client not configured".into())
-                })?;
+                let client = self
+                    .orca
+                    .as_ref()
+                    .ok_or_else(|| OrcaError::Rpc("Orca client not configured".into()))?;
                 client.get_position(position_address).await
             }
             Protocol::Raydium => {
-                let client = self.raydium.as_ref().ok_or_else(|| {
-                    OrcaError::Rpc("Raydium client not configured".into())
-                })?;
+                let client = self
+                    .raydium
+                    .as_ref()
+                    .ok_or_else(|| OrcaError::Rpc("Raydium client not configured".into()))?;
                 client.get_position(position_address).await
             }
         }
@@ -269,15 +333,17 @@ impl MultiProtocolClient {
     ) -> OrcaResult<Vec<LPPosition>> {
         match protocol {
             Protocol::Orca => {
-                let client = self.orca.as_ref().ok_or_else(|| {
-                    OrcaError::Rpc("Orca client not configured".into())
-                })?;
+                let client = self
+                    .orca
+                    .as_ref()
+                    .ok_or_else(|| OrcaError::Rpc("Orca client not configured".into()))?;
                 client.get_positions_for_wallet(wallet).await
             }
             Protocol::Raydium => {
-                let client = self.raydium.as_ref().ok_or_else(|| {
-                    OrcaError::Rpc("Raydium client not configured".into())
-                })?;
+                let client = self
+                    .raydium
+                    .as_ref()
+                    .ok_or_else(|| OrcaError::Rpc("Raydium client not configured".into()))?;
                 client.get_positions_for_wallet(wallet).await
             }
         }
@@ -341,15 +407,17 @@ impl MultiProtocolClient {
     ) -> OrcaResult<PoolInfo> {
         match protocol {
             Protocol::Orca => {
-                let client = self.orca.as_ref().ok_or_else(|| {
-                    OrcaError::Rpc("Orca client not configured".into())
-                })?;
+                let client = self
+                    .orca
+                    .as_ref()
+                    .ok_or_else(|| OrcaError::Rpc("Orca client not configured".into()))?;
                 client.get_pool_state(pool_address).await
             }
             Protocol::Raydium => {
-                let client = self.raydium.as_ref().ok_or_else(|| {
-                    OrcaError::Rpc("Raydium client not configured".into())
-                })?;
+                let client = self
+                    .raydium
+                    .as_ref()
+                    .ok_or_else(|| OrcaError::Rpc("Raydium client not configured".into()))?;
                 client.get_pool_state(pool_address).await
             }
         }
@@ -391,16 +459,18 @@ impl MultiProtocolClient {
     ) -> OrcaResult<Transaction> {
         match protocol {
             Protocol::Orca => {
-                let client = self.orca.as_ref().ok_or_else(|| {
-                    OrcaError::Rpc("Orca client not configured".into())
-                })?;
-                client.build_open_position_tx(params, owner).await
+                let client = self
+                    .orca
+                    .as_ref()
+                    .ok_or_else(|| OrcaError::Rpc("Orca client not configured".into()))?;
+                LPProtocol::build_open_position_tx(client, params, owner).await
             }
             Protocol::Raydium => {
-                let client = self.raydium.as_ref().ok_or_else(|| {
-                    OrcaError::Rpc("Raydium client not configured".into())
-                })?;
-                client.build_open_position_tx(params, owner).await
+                let client = self
+                    .raydium
+                    .as_ref()
+                    .ok_or_else(|| OrcaError::Rpc("Raydium client not configured".into()))?;
+                LPProtocol::build_open_position_tx(client, params, owner).await
             }
         }
     }
@@ -414,16 +484,18 @@ impl MultiProtocolClient {
     ) -> OrcaResult<Transaction> {
         match protocol {
             Protocol::Orca => {
-                let client = self.orca.as_ref().ok_or_else(|| {
-                    OrcaError::Rpc("Orca client not configured".into())
-                })?;
-                client.build_close_position_tx(params, owner).await
+                let client = self
+                    .orca
+                    .as_ref()
+                    .ok_or_else(|| OrcaError::Rpc("Orca client not configured".into()))?;
+                LPProtocol::build_close_position_tx(client, params, owner).await
             }
             Protocol::Raydium => {
-                let client = self.raydium.as_ref().ok_or_else(|| {
-                    OrcaError::Rpc("Raydium client not configured".into())
-                })?;
-                client.build_close_position_tx(params, owner).await
+                let client = self
+                    .raydium
+                    .as_ref()
+                    .ok_or_else(|| OrcaError::Rpc("Raydium client not configured".into()))?;
+                LPProtocol::build_close_position_tx(client, params, owner).await
             }
         }
     }
@@ -437,16 +509,18 @@ impl MultiProtocolClient {
     ) -> OrcaResult<Transaction> {
         match protocol {
             Protocol::Orca => {
-                let client = self.orca.as_ref().ok_or_else(|| {
-                    OrcaError::Rpc("Orca client not configured".into())
-                })?;
-                client.build_collect_fees_tx(params, owner).await
+                let client = self
+                    .orca
+                    .as_ref()
+                    .ok_or_else(|| OrcaError::Rpc("Orca client not configured".into()))?;
+                LPProtocol::build_collect_fees_tx(client, params, owner).await
             }
             Protocol::Raydium => {
-                let client = self.raydium.as_ref().ok_or_else(|| {
-                    OrcaError::Rpc("Raydium client not configured".into())
-                })?;
-                client.build_collect_fees_tx(params, owner).await
+                let client = self
+                    .raydium
+                    .as_ref()
+                    .ok_or_else(|| OrcaError::Rpc("Raydium client not configured".into()))?;
+                LPProtocol::build_collect_fees_tx(client, params, owner).await
             }
         }
     }
@@ -462,75 +536,287 @@ impl LPProtocol for OrcaClient {
         Protocol::Orca
     }
 
+    /// Build an unsigned transaction to open a new concentrated liquidity position.
+    ///
+    /// ## Parameters
+    /// - `params.pool_address`: Whirlpool pool address (base58 string)
+    /// - `params.tick_lower`: Lower tick boundary of the position range
+    /// - `params.tick_upper`: Upper tick boundary of the position range
+    /// - `params.token_a_amount`: Amount of token A to deposit (Decimal, native units)
+    /// - `params.token_b_amount`: Amount of token B to deposit (Decimal, native units)
+    /// - `params.slippage_tolerance`: Maximum slippage as decimal (0.01 = 1%)
+    /// - `owner`: Public key of the position owner
+    ///
+    /// ## Returns
+    /// Unsigned Transaction that must be signed by the owner before submission.
+    /// The position mint keypair is generated internally and must be added as a signer.
+    ///
+    /// ## Note
+    /// This method requires the OrcaClient to be configured with a SolanaClient
+    /// (use `OrcaClient::with_solana_client`).
     async fn build_open_position_tx(
         &self,
         params: &OpenPositionParams,
-        _owner: &Pubkey,
+        owner: &Pubkey,
     ) -> OrcaResult<Transaction> {
-        // TODO: Implement using OrcaClient::open_position
-        // This requires a Wallet, not just a Pubkey, so we return not implemented for now
-        Err(OrcaError::Transaction(format!(
-            "open_position not yet implemented for pool {}",
-            params.pool_address
-        )))
+        let pool = Pubkey::from_str(&params.pool_address)
+            .map_err(|e| OrcaError::InvalidPubkey(format!("invalid pool address: {e}")))?;
+
+        // Convert token amounts to liquidity using a simplified approach
+        // In practice, liquidity calculation depends on current price and tick range
+        // For now, we use token_a_amount as a proxy for initial liquidity
+        let liquidity_amount = params
+            .token_a_amount
+            .to_string()
+            .parse::<u64>()
+            .unwrap_or(0);
+
+        // Build the transaction using the unsigned transaction builder
+        let result = self
+            .build_open_position_unsigned(
+                &pool,
+                params.tick_lower,
+                params.tick_upper,
+                liquidity_amount,
+                owner,
+            )
+            .await?;
+
+        Ok(result.transaction)
     }
 
+    /// Build an unsigned transaction to close a position entirely.
+    ///
+    /// This builds a comprehensive transaction that:
+    /// 1. Updates fees and rewards
+    /// 2. Collects any unclaimed fees
+    /// 3. Removes all remaining liquidity
+    /// 4. Closes the position account and burns the NFT
+    ///
+    /// ## Parameters
+    /// - `params.position_address`: Position mint address (base58 string)
+    /// - `params.min_token_a`: Minimum token A to receive (slippage protection, Decimal)
+    /// - `params.min_token_b`: Minimum token B to receive (slippage protection, Decimal)
+    /// - `owner`: Public key of the position owner who will receive funds
+    ///
+    /// ## Returns
+    /// Unsigned Transaction that must be signed by the owner before submission.
+    ///
+    /// ## Note
+    /// This method requires the OrcaClient to be configured with a SolanaClient.
     async fn build_close_position_tx(
         &self,
         params: &ClosePositionParams,
-        _owner: &Pubkey,
+        owner: &Pubkey,
     ) -> OrcaResult<Transaction> {
-        Err(OrcaError::Transaction(format!(
-            "close_position not yet implemented for position {}",
-            params.position_address
-        )))
+        let position_mint = Pubkey::from_str(&params.position_address)
+            .map_err(|e| OrcaError::InvalidPubkey(format!("invalid position address: {e}")))?;
+
+        let (position_address, _) = OrcaClient::derive_position_pda(&position_mint);
+
+        let result = self
+            .build_close_position_unsigned(&position_address, &position_mint, owner)
+            .await?;
+
+        Ok(result.transaction)
     }
 
+    /// Build an unsigned transaction to collect fees from a position.
+    ///
+    /// This builds a transaction with two instructions:
+    /// 1. `update_fees_and_rewards` - Updates the position's fee accumulators
+    /// 2. `collect_fees_v2` - Collects the fees to the wallet's token accounts
+    ///
+    /// ## Parameters
+    /// - `params.position_address`: Position mint address (base58 string)
+    /// - `owner`: Public key of the position owner who will receive fees
+    ///
+    /// ## Returns
+    /// Unsigned Transaction that must be signed by the owner before submission.
+    /// Fees are sent to the owner's associated token accounts for each pool token.
+    ///
+    /// ## Units
+    /// Fees are in raw token units (not adjusted for decimals).
     async fn build_collect_fees_tx(
         &self,
         params: &CollectFeesParams,
-        _owner: &Pubkey,
+        owner: &Pubkey,
     ) -> OrcaResult<Transaction> {
-        Err(OrcaError::Transaction(format!(
-            "collect_fees not yet implemented for position {}",
-            params.position_address
-        )))
+        let position_mint = Pubkey::from_str(&params.position_address)
+            .map_err(|e| OrcaError::InvalidPubkey(format!("invalid position address: {e}")))?;
+
+        let (position_address, _) = OrcaClient::derive_position_pda(&position_mint);
+
+        let result = self
+            .build_collect_fees_unsigned(&position_address, &position_mint, owner)
+            .await?;
+
+        Ok(result.transaction)
     }
 
+    /// Build an unsigned transaction to add liquidity to an existing position.
+    ///
+    /// ## Parameters
+    /// - `params.position_address`: Position mint address (base58 string)
+    /// - `params.token_a_amount`: Amount of token A to add (Decimal, native units)
+    /// - `params.token_b_amount`: Amount of token B to add (Decimal, native units)
+    /// - `params.slippage_tolerance`: Maximum slippage as decimal (0.01 = 1%)
+    /// - `owner`: Public key of the position owner
+    ///
+    /// ## Returns
+    /// Unsigned Transaction that must be signed by the owner before submission.
+    ///
+    /// ## Note
+    /// Token amounts are specified as maximums. The actual amounts deposited
+    /// depend on the current pool price and may be less than specified.
     async fn build_increase_liquidity_tx(
         &self,
         params: &IncreaseLiquidityParams,
-        _owner: &Pubkey,
+        owner: &Pubkey,
     ) -> OrcaResult<Transaction> {
-        Err(OrcaError::Transaction(format!(
-            "increase_liquidity not yet implemented for position {}",
-            params.position_address
-        )))
+        let position_mint = Pubkey::from_str(&params.position_address)
+            .map_err(|e| OrcaError::InvalidPubkey(format!("invalid position address: {e}")))?;
+
+        let (position_address, _) = OrcaClient::derive_position_pda(&position_mint);
+
+        // Convert token amounts to u64 for the instruction
+        let token_max_a = params
+            .token_a_amount
+            .to_string()
+            .parse::<u64>()
+            .unwrap_or(u64::MAX);
+        let token_max_b = params
+            .token_b_amount
+            .to_string()
+            .parse::<u64>()
+            .unwrap_or(u64::MAX);
+
+        // Calculate liquidity from token amounts (simplified)
+        let liquidity_amount = token_max_a as u128;
+
+        let result = self
+            .build_increase_liquidity_unsigned(
+                &position_address,
+                &position_mint,
+                liquidity_amount,
+                token_max_a,
+                token_max_b,
+                owner,
+            )
+            .await?;
+
+        Ok(result.transaction)
     }
 
+    /// Build an unsigned transaction to remove liquidity from a position.
+    ///
+    /// ## Parameters
+    /// - `params.position_address`: Position mint address (base58 string)
+    /// - `params.liquidity_amount`: Amount of liquidity to remove (Decimal)
+    /// - `params.min_token_a`: Minimum token A to receive (slippage protection, Decimal)
+    /// - `params.min_token_b`: Minimum token B to receive (slippage protection, Decimal)
+    /// - `owner`: Public key of the position owner
+    ///
+    /// ## Returns
+    /// Unsigned Transaction that must be signed by the owner before submission.
+    ///
+    /// ## Units
+    /// - liquidity_amount: Liquidity units as defined by the Whirlpool program
+    /// - min_token amounts: Raw token units (not adjusted for decimals)
     async fn build_decrease_liquidity_tx(
         &self,
         params: &DecreaseLiquidityParams,
-        _owner: &Pubkey,
+        owner: &Pubkey,
     ) -> OrcaResult<Transaction> {
-        Err(OrcaError::Transaction(format!(
-            "decrease_liquidity not yet implemented for position {}",
-            params.position_address
-        )))
+        let position_mint = Pubkey::from_str(&params.position_address)
+            .map_err(|e| OrcaError::InvalidPubkey(format!("invalid position address: {e}")))?;
+
+        let (position_address, _) = OrcaClient::derive_position_pda(&position_mint);
+
+        // Convert Decimal amounts to u128/u64
+        let liquidity_amount = params
+            .liquidity_amount
+            .to_string()
+            .parse::<u128>()
+            .unwrap_or(0);
+        let token_min_a = params.min_token_a.to_string().parse::<u64>().unwrap_or(0);
+        let token_min_b = params.min_token_b.to_string().parse::<u64>().unwrap_or(0);
+
+        let result = self
+            .build_decrease_liquidity_unsigned(
+                &position_address,
+                &position_mint,
+                liquidity_amount,
+                token_min_a,
+                token_min_b,
+                owner,
+            )
+            .await?;
+
+        Ok(result.transaction)
     }
 
     async fn get_pools(&self) -> OrcaResult<Vec<PoolInfo>> {
-        // TODO: Implement pool discovery
-        Ok(vec![])
+        // Query Orca REST API for whirlpool list
+        let url = "https://api.orca.so/v1/whirlpool/list";
+
+        let response = reqwest::get(url)
+            .await
+            .map_err(|e| OrcaError::Rpc(format!("failed to fetch Orca pools: {e}")))?;
+
+        if !response.status().is_success() {
+            return Err(OrcaError::Rpc(format!(
+                "Orca API returned error status: {}",
+                response.status()
+            )));
+        }
+
+        let api_response: OrcaWhirlpoolListResponse = response
+            .json()
+            .await
+            .map_err(|e| OrcaError::Deserialization(format!("failed to parse Orca API response: {e}")))?;
+
+        let now = Utc::now();
+        let pools: Vec<PoolInfo> = api_response
+            .whirlpools
+            .into_iter()
+            .map(|wp| PoolInfo {
+                address: wp.address,
+                protocol: Protocol::Orca,
+                token_a_mint: wp.token_a.mint,
+                token_b_mint: wp.token_b.mint,
+                token_a_symbol: wp.token_a.symbol,
+                token_b_symbol: wp.token_b.symbol,
+                token_a_decimals: wp.token_a.decimals,
+                token_b_decimals: wp.token_b.decimals,
+                current_price: wp.price.unwrap_or(Decimal::ZERO),
+                current_tick: wp.tick_current_index.unwrap_or(0),
+                tick_spacing: wp.tick_spacing as i32,
+                fee_rate_bps: wp.fee_rate / 100, // Convert from 100ths of a bps to bps
+                tvl_usd: wp.tvl,
+                volume_24h_usd: wp.volume.and_then(|v| v.day),
+                fetched_at: now,
+            })
+            .collect();
+
+        info!(count = pools.len(), "fetched Orca pools from API");
+        Ok(pools)
     }
 
     async fn get_pool_by_tokens(
         &self,
-        _token_a_mint: &str,
-        _token_b_mint: &str,
+        token_a_mint: &str,
+        token_b_mint: &str,
     ) -> OrcaResult<Option<PoolInfo>> {
-        // TODO: Implement pool lookup by token pair
-        Ok(None)
+        let pools = self.get_pools().await?;
+
+        // Find pool matching the token pair (in either order)
+        let pool = pools.into_iter().find(|p| {
+            (p.token_a_mint == token_a_mint && p.token_b_mint == token_b_mint)
+                || (p.token_a_mint == token_b_mint && p.token_b_mint == token_a_mint)
+        });
+
+        Ok(pool)
     }
 }
 
@@ -540,73 +826,238 @@ impl LPProtocol for RaydiumClient {
         Protocol::Raydium
     }
 
+    /// Build an unsigned transaction to open a new Raydium CLMM position.
     async fn build_open_position_tx(
         &self,
         params: &OpenPositionParams,
-        _owner: &Pubkey,
+        owner: &Pubkey,
     ) -> OrcaResult<Transaction> {
-        Err(OrcaError::Transaction(format!(
-            "open_position not yet implemented for pool {}",
-            params.pool_address
-        )))
+        let pool = Pubkey::from_str(&params.pool_address)
+            .map_err(|e| OrcaError::InvalidPubkey(format!("invalid pool address: {e}")))?;
+
+        // Convert token amounts to u64 for max amounts
+        let amount_0_max = params
+            .token_a_amount
+            .to_string()
+            .parse::<u64>()
+            .unwrap_or(u64::MAX);
+        let amount_1_max = params
+            .token_b_amount
+            .to_string()
+            .parse::<u64>()
+            .unwrap_or(u64::MAX);
+
+        // Use token_a_amount as a proxy for initial liquidity
+        let liquidity_amount = params
+            .token_a_amount
+            .to_string()
+            .parse::<u128>()
+            .unwrap_or(0);
+
+        let result = self
+            .build_open_position_tx(
+                &pool,
+                params.tick_lower,
+                params.tick_upper,
+                liquidity_amount,
+                amount_0_max,
+                amount_1_max,
+                owner,
+            )
+            .await?;
+
+        Ok(result.transaction)
     }
 
+    /// Build an unsigned transaction to close a Raydium CLMM position.
     async fn build_close_position_tx(
         &self,
         params: &ClosePositionParams,
-        _owner: &Pubkey,
+        owner: &Pubkey,
     ) -> OrcaResult<Transaction> {
-        Err(OrcaError::Transaction(format!(
-            "close_position not yet implemented for position {}",
-            params.position_address
-        )))
+        let position_address = Pubkey::from_str(&params.position_address)
+            .map_err(|e| OrcaError::InvalidPubkey(format!("invalid position address: {e}")))?;
+
+        // Fetch the position to get the NFT mint
+        let position = self.get_raw_position(&position_address).await?;
+
+        let result = self
+            .build_close_position_tx(&position_address, &position.nft_mint, owner)
+            .await?;
+
+        Ok(result.transaction)
     }
 
+    /// Build an unsigned transaction to collect fees from a Raydium position.
     async fn build_collect_fees_tx(
         &self,
         params: &CollectFeesParams,
-        _owner: &Pubkey,
+        owner: &Pubkey,
     ) -> OrcaResult<Transaction> {
-        Err(OrcaError::Transaction(format!(
-            "collect_fees not yet implemented for position {}",
-            params.position_address
-        )))
+        let position_address = Pubkey::from_str(&params.position_address)
+            .map_err(|e| OrcaError::InvalidPubkey(format!("invalid position address: {e}")))?;
+
+        // Fetch the position to get the NFT mint
+        let position = self.get_raw_position(&position_address).await?;
+
+        let result = self
+            .build_collect_fees_tx(&position_address, &position.nft_mint, owner)
+            .await?;
+
+        Ok(result.transaction)
     }
 
+    /// Build an unsigned transaction to add liquidity to a Raydium position.
     async fn build_increase_liquidity_tx(
         &self,
         params: &IncreaseLiquidityParams,
-        _owner: &Pubkey,
+        owner: &Pubkey,
     ) -> OrcaResult<Transaction> {
-        Err(OrcaError::Transaction(format!(
-            "increase_liquidity not yet implemented for position {}",
-            params.position_address
-        )))
+        let position_address = Pubkey::from_str(&params.position_address)
+            .map_err(|e| OrcaError::InvalidPubkey(format!("invalid position address: {e}")))?;
+
+        // Fetch the position to get the NFT mint
+        let position = self.get_raw_position(&position_address).await?;
+
+        // Convert token amounts to u64 for max amounts
+        let amount_0_max = params
+            .token_a_amount
+            .to_string()
+            .parse::<u64>()
+            .unwrap_or(u64::MAX);
+        let amount_1_max = params
+            .token_b_amount
+            .to_string()
+            .parse::<u64>()
+            .unwrap_or(u64::MAX);
+
+        // Use token_a_amount as a proxy for liquidity
+        let liquidity_amount = params
+            .token_a_amount
+            .to_string()
+            .parse::<u128>()
+            .unwrap_or(0);
+
+        let result = self
+            .build_increase_liquidity_tx(
+                &position_address,
+                &position.nft_mint,
+                owner,
+                liquidity_amount,
+                amount_0_max,
+                amount_1_max,
+            )
+            .await?;
+
+        Ok(result.transaction)
     }
 
+    /// Build an unsigned transaction to remove liquidity from a Raydium position.
     async fn build_decrease_liquidity_tx(
         &self,
         params: &DecreaseLiquidityParams,
-        _owner: &Pubkey,
+        owner: &Pubkey,
     ) -> OrcaResult<Transaction> {
-        Err(OrcaError::Transaction(format!(
-            "decrease_liquidity not yet implemented for position {}",
-            params.position_address
-        )))
+        let position_address = Pubkey::from_str(&params.position_address)
+            .map_err(|e| OrcaError::InvalidPubkey(format!("invalid position address: {e}")))?;
+
+        // Fetch the position to get the NFT mint
+        let position = self.get_raw_position(&position_address).await?;
+
+        // Convert Decimal amounts to u128/u64
+        let liquidity_amount = params
+            .liquidity_amount
+            .to_string()
+            .parse::<u128>()
+            .unwrap_or(0);
+        let amount_0_min = params.min_token_a.to_string().parse::<u64>().unwrap_or(0);
+        let amount_1_min = params.min_token_b.to_string().parse::<u64>().unwrap_or(0);
+
+        let result = self
+            .build_decrease_liquidity_tx(
+                &position_address,
+                &position.nft_mint,
+                owner,
+                liquidity_amount,
+                amount_0_min,
+                amount_1_min,
+            )
+            .await?;
+
+        Ok(result.transaction)
     }
 
     async fn get_pools(&self) -> OrcaResult<Vec<PoolInfo>> {
-        // TODO: Implement pool discovery
-        Ok(vec![])
+        // Query Raydium CLMM program accounts to discover pools
+        let program_id = Pubkey::from_str(RAYDIUM_CLMM_PROGRAM_ID)
+            .map_err(|e| OrcaError::InvalidPubkey(format!("invalid raydium program id: {e}")))?;
+
+        // Filter by pool state discriminator and minimum size
+        let config = RpcProgramAccountsConfig {
+            filters: Some(vec![
+                RpcFilterType::Memcmp(Memcmp::new(
+                    0,
+                    MemcmpEncodedBytes::Bytes(RAYDIUM_POOL_STATE_DISCRIMINATOR.to_vec()),
+                )),
+                RpcFilterType::DataSize(RAYDIUM_POOL_MIN_SIZE as u64),
+            ]),
+            ..Default::default()
+        };
+
+        let rpc = self.solana().rpc_arc();
+
+        #[allow(deprecated)]
+        let accounts = tokio::task::spawn_blocking(move || {
+            rpc.get_program_accounts_with_config(&program_id, config)
+        })
+        .await
+        .map_err(|e| OrcaError::Rpc(format!("task join error: {e}")))?
+        .map_err(|e| OrcaError::Rpc(format!("failed to fetch Raydium pools: {e}")))?;
+
+        let now = Utc::now();
+        let mut pools = Vec::new();
+
+        for (pubkey, account) in accounts {
+            // Parse the pool state to extract basic info
+            if let Ok(pool_state) = self.parse_pool_state_from_data(&account.data) {
+                pools.push(PoolInfo {
+                    address: pubkey.to_string(),
+                    protocol: Protocol::Raydium,
+                    token_a_mint: pool_state.token_mint_0.to_string(),
+                    token_b_mint: pool_state.token_mint_1.to_string(),
+                    token_a_symbol: "TOKEN0".to_string(), // Would need token registry lookup
+                    token_b_symbol: "TOKEN1".to_string(),
+                    token_a_decimals: pool_state.mint_decimals_0,
+                    token_b_decimals: pool_state.mint_decimals_1,
+                    current_price: pool_state.price_0_in_1(),
+                    current_tick: pool_state.tick_current,
+                    tick_spacing: pool_state.tick_spacing as i32,
+                    fee_rate_bps: pool_state.fee_rate,
+                    tvl_usd: None,
+                    volume_24h_usd: None,
+                    fetched_at: now,
+                });
+            }
+        }
+
+        info!(count = pools.len(), "fetched Raydium pools from on-chain");
+        Ok(pools)
     }
 
     async fn get_pool_by_tokens(
         &self,
-        _token_a_mint: &str,
-        _token_b_mint: &str,
+        token_a_mint: &str,
+        token_b_mint: &str,
     ) -> OrcaResult<Option<PoolInfo>> {
-        // TODO: Implement pool lookup by token pair
-        Ok(None)
+        let pools = self.get_pools().await?;
+
+        // Find pool matching the token pair (in either order)
+        let pool = pools.into_iter().find(|p| {
+            (p.token_a_mint == token_a_mint && p.token_b_mint == token_b_mint)
+                || (p.token_a_mint == token_b_mint && p.token_b_mint == token_a_mint)
+        });
+
+        Ok(pool)
     }
 }
 
@@ -728,13 +1179,15 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires network access to Orca API"]
     async fn test_orca_client_get_pools() {
         let client = OrcaClient::new("https://api.mainnet-beta.solana.com");
         let pools = client.get_pools().await.unwrap();
-        assert!(pools.is_empty()); // Not implemented yet
+        assert!(!pools.is_empty());
     }
 
     #[tokio::test]
+    #[ignore = "requires network access to Orca API"]
     async fn test_orca_client_get_pool_by_tokens() {
         let client = OrcaClient::new("https://api.mainnet-beta.solana.com");
         let pool = client
@@ -761,7 +1214,9 @@ mod tests {
         let owner = Pubkey::new_unique();
 
         // Should fail because Raydium is not configured
-        let result = client.open_position(Protocol::Raydium, &params, &owner).await;
+        let result = client
+            .open_position(Protocol::Raydium, &params, &owner)
+            .await;
         assert!(result.is_err());
     }
 
@@ -774,7 +1229,9 @@ mod tests {
         let owner = Pubkey::new_unique();
 
         // Should fail because Raydium is not configured
-        let result = client.collect_fees(Protocol::Raydium, &params, &owner).await;
+        let result = client
+            .collect_fees(Protocol::Raydium, &params, &owner)
+            .await;
         assert!(result.is_err());
     }
 

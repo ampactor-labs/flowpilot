@@ -43,23 +43,20 @@ pub mod rebalance;
 pub mod telegram;
 pub mod types;
 
-pub use billing::{
-    SubscriptionManager, SubscriptionTier, UsageRecord, UsageTracker, UsageType,
-};
+pub use billing::{SubscriptionManager, SubscriptionTier, UsageRecord, UsageTracker, UsageType};
 
 pub use il::{
-    calculate_amounts_from_liquidity, calculate_hodl_value, calculate_impermanent_loss,
-    calculate_liquidity, calculate_position_value, calculate_v2_impermanent_loss, create_position,
-    decimal_sqrt, is_in_range, ConcentratedPosition, ILError, ILResult,
+    ConcentratedPosition, ILError, ILResult, calculate_amounts_from_liquidity,
+    calculate_hodl_value, calculate_impermanent_loss, calculate_liquidity,
+    calculate_position_value, calculate_v2_impermanent_loss, create_position, decimal_sqrt,
+    is_in_range,
 };
 
 pub use rebalance::{
+    AsymmetricStrategy, CenteredStrategy, HoldStrategy, MAX_TICK, MIN_TICK, PriceRange,
+    RebalanceAction, RebalanceContext, RebalanceError, RebalanceExecutor, RebalanceExecutorConfig,
+    RebalanceOutcome, RebalancePlan, RebalanceResult, RebalanceStrategy, create_strategy,
     offset_tick, price_to_tick, tick_spacing_for_fee, tick_to_price, ticks_in_range,
-    AsymmetricStrategy, CenteredStrategy, HoldStrategy,
-    RebalanceAction, RebalanceContext, RebalanceStrategy,
-    create_strategy, MAX_TICK, MIN_TICK,
-    PriceRange, RebalanceError, RebalanceExecutor, RebalanceExecutorConfig,
-    RebalanceOutcome, RebalancePlan, RebalanceResult,
 };
 
 pub use orca::{OrcaClient, OrcaError, OrcaResult, PositionReader};
@@ -69,17 +66,32 @@ pub use types::{ILMetrics, LPPosition, PoolInfo, PortfolioSummary, PositionStatu
 pub use db::{DbPositionStatus, PositionDb, PositionRecord};
 
 pub use alerts::{
-    format_il_alert_message, format_portfolio_summary, format_rebalance_notification,
-    format_rebalance_preview, AlertState, ILAlert, ILAlertConfig, ILAlertMonitor, ILAlertType,
-    RebalanceNotification, RebalanceReason, RebalanceStatus,
+    AlertState,
     // Auto-exit types
-    AutoExitConfig, AutoExitDecision, AutoExitError, AutoExitReason, AutoExitResult,
-    AutoExitState, ILAutoExitMonitor, PendingAutoExit,
+    AutoExitConfig,
+    AutoExitDecision,
+    AutoExitError,
+    AutoExitReason,
+    AutoExitResult,
+    AutoExitState,
+    ILAlert,
+    ILAlertConfig,
+    ILAlertMonitor,
+    ILAlertType,
+    ILAutoExitMonitor,
+    PendingAutoExit,
+    RebalanceNotification,
+    RebalanceReason,
+    RebalanceStatus,
+    format_il_alert_message,
+    format_portfolio_summary,
+    format_rebalance_notification,
+    format_rebalance_preview,
 };
 
 pub use raydium::{
-    PoolState as RaydiumPoolState, Position as RaydiumPosition, RaydiumClient,
-    RAYDIUM_CLMM_PROGRAM_ID,
+    PoolState as RaydiumPoolState, Position as RaydiumPosition, RAYDIUM_CLMM_PROGRAM_ID,
+    RaydiumClient,
 };
 
 pub use monitor::{MonitorConfig, MonitorEvent, PositionMonitor, spawn_monitor};
@@ -90,13 +102,41 @@ pub use protocol::{
 };
 
 pub use telegram::{
-    format_invalid_command, format_lp_help, format_lp_pools, format_lp_position, format_lp_status,
-    format_position_line, format_position_not_found, parse_lp_command, LpCommand,
     // Action command types and formatters
-    AutoState, OpenPositionArgs, parse_auto_state, parse_open_args,
-    format_action_error, format_auto_toggle, format_close_success, format_collect_all_success,
-    format_collect_success, format_missing_auto_state, format_missing_position_id,
-    format_open_confirmation, format_open_success, format_rebalance_success,
+    AutoState,
+    CloseSuccessParams,
+    LpCommand,
+    OpenPositionArgs,
     // Parameter structs for action formatters
-    OpenSuccessParams, CloseSuccessParams, RebalanceSuccessParams,
+    OpenSuccessParams,
+    RebalanceSuccessParams,
+    format_action_error,
+    format_auto_exit_executed_notification,
+    format_auto_exit_pending_notification,
+    // Auto-exit command formatters
+    format_auto_exit_reason,
+    format_auto_toggle,
+    format_close_success,
+    format_collect_all_success,
+    format_collect_success,
+    format_exit_confirm_success,
+    format_exit_not_found,
+    format_exit_reject_success,
+    format_invalid_command,
+    format_lp_help,
+    format_lp_pools,
+    format_lp_position,
+    format_lp_status,
+    format_missing_auto_state,
+    format_missing_exit_position_id,
+    format_missing_position_id,
+    format_open_confirmation,
+    format_open_success,
+    format_pending_auto_exits,
+    format_position_line,
+    format_position_not_found,
+    format_rebalance_success,
+    parse_auto_state,
+    parse_lp_command,
+    parse_open_args,
 };

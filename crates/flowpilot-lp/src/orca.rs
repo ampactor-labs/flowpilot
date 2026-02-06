@@ -5,9 +5,9 @@
 
 use crate::rebalance::tick_to_price;
 use crate::types::{LPPosition, PoolInfo, PositionStatus, Protocol};
-use flowpilot_solana::{SolanaClient, TransactionBuilder, Wallet};
 use async_trait::async_trait;
 use chrono::Utc;
+use flowpilot_solana::{SolanaClient, TransactionBuilder, Wallet};
 use rust_decimal::Decimal;
 use solana_client::rpc_client::RpcClient;
 use solana_client::rpc_config::CommitmentConfig;
@@ -16,7 +16,7 @@ use solana_sdk::account::Account;
 use solana_sdk::{
     instruction::{AccountMeta, Instruction},
     pubkey::Pubkey,
-    signer::{keypair::Keypair, Signer},
+    signer::{Signer, keypair::Keypair},
     sysvar,
     transaction::Transaction,
 };
@@ -155,6 +155,19 @@ pub struct CollectFeesResult {
     pub transaction: Transaction,
     /// Estimated fees that will be collected.
     pub estimated_fees: EstimatedFees,
+}
+
+/// Result of building an increase liquidity transaction.
+#[derive(Debug)]
+pub struct IncreaseLiquidityResult {
+    /// The unsigned transaction to increase liquidity.
+    pub transaction: Transaction,
+    /// Amount of liquidity being added.
+    pub liquidity_amount: u128,
+    /// Maximum token A to spend (for slippage protection).
+    pub token_max_a: u64,
+    /// Maximum token B to spend (for slippage protection).
+    pub token_max_b: u64,
 }
 
 /// Result of building a decrease liquidity transaction.
@@ -339,10 +352,10 @@ impl OrcaClient {
             decimals_b,
         );
 
-        let fees_a_unclaimed = Decimal::from(position.fee_owed_a)
-            / Decimal::from(10u64.pow(decimals_a as u32));
-        let fees_b_unclaimed = Decimal::from(position.fee_owed_b)
-            / Decimal::from(10u64.pow(decimals_b as u32));
+        let fees_a_unclaimed =
+            Decimal::from(position.fee_owed_a) / Decimal::from(10u64.pow(decimals_a as u32));
+        let fees_b_unclaimed =
+            Decimal::from(position.fee_owed_b) / Decimal::from(10u64.pow(decimals_b as u32));
 
         let now = Utc::now();
 
@@ -411,7 +424,10 @@ impl OrcaClient {
     }
 
     /// Fetch position state by address using the internal RPC client.
-    async fn fetch_position_state_rpc(&self, position_address: &Pubkey) -> OrcaResult<PositionState> {
+    async fn fetch_position_state_rpc(
+        &self,
+        position_address: &Pubkey,
+    ) -> OrcaResult<PositionState> {
         let rpc = self.rpc.clone();
         let addr = *position_address;
 
@@ -602,10 +618,10 @@ impl OrcaClient {
 
         // Account metas for open_position instruction
         let accounts = vec![
-            AccountMeta::new(*funder, true),           // funder (signer, writable)
+            AccountMeta::new(*funder, true), // funder (signer, writable)
             AccountMeta::new_readonly(*funder, false), // owner
-            AccountMeta::new(*position, false),        // position (writable)
-            AccountMeta::new(*position_mint, true),    // position_mint (signer, writable)
+            AccountMeta::new(*position, false), // position (writable)
+            AccountMeta::new(*position_mint, true), // position_mint (signer, writable)
             AccountMeta::new(*position_token_account, false), // position_token_account (writable)
             AccountMeta::new_readonly(*whirlpool, false), // whirlpool
             AccountMeta::new_readonly(token_program, false), // token_program
@@ -653,14 +669,14 @@ impl OrcaClient {
             AccountMeta::new_readonly(*whirlpool, false), // whirlpool
             AccountMeta::new_readonly(token_program, false), // token_program
             AccountMeta::new_readonly(*position_authority, true), // position_authority (signer)
-            AccountMeta::new(*position, false),          // position (writable)
+            AccountMeta::new(*position, false),           // position (writable)
             AccountMeta::new_readonly(*position_token_account, false), // position_token_account
             AccountMeta::new(*token_owner_account_a, false), // token_owner_account_a (writable)
             AccountMeta::new(*token_owner_account_b, false), // token_owner_account_b (writable)
-            AccountMeta::new(*token_vault_a, false),     // token_vault_a (writable)
-            AccountMeta::new(*token_vault_b, false),     // token_vault_b (writable)
-            AccountMeta::new(*tick_array_lower, false),  // tick_array_lower (writable)
-            AccountMeta::new(*tick_array_upper, false),  // tick_array_upper (writable)
+            AccountMeta::new(*token_vault_a, false),      // token_vault_a (writable)
+            AccountMeta::new(*token_vault_b, false),      // token_vault_b (writable)
+            AccountMeta::new(*tick_array_lower, false),   // tick_array_lower (writable)
+            AccountMeta::new(*tick_array_upper, false),   // tick_array_upper (writable)
         ];
 
         Ok(Instruction {
@@ -706,11 +722,9 @@ impl OrcaClient {
                 .try_into()
                 .map_err(|_| OrcaError::InvalidAccountData("failed to parse sqrt_price".into()))?,
         );
-        let tick_current_index = i32::from_le_bytes(
-            data[81..85].try_into().map_err(|_| {
-                OrcaError::InvalidAccountData("failed to parse tick_current_index".into())
-            })?,
-        );
+        let tick_current_index = i32::from_le_bytes(data[81..85].try_into().map_err(|_| {
+            OrcaError::InvalidAccountData("failed to parse tick_current_index".into())
+        })?);
         let token_mint_a = Pubkey::try_from(&data[101..133])
             .map_err(|_| OrcaError::InvalidAccountData("failed to parse token_mint_a".into()))?;
         let token_vault_a = Pubkey::try_from(&data[133..165])
@@ -749,8 +763,9 @@ impl OrcaClient {
             )));
         }
 
-        let whirlpool = Pubkey::try_from(&data[8..40])
-            .map_err(|_| OrcaError::InvalidAccountData("failed to parse whirlpool pubkey".into()))?;
+        let whirlpool = Pubkey::try_from(&data[8..40]).map_err(|_| {
+            OrcaError::InvalidAccountData("failed to parse whirlpool pubkey".into())
+        })?;
         let position_mint = Pubkey::try_from(&data[40..72]).map_err(|_| {
             OrcaError::InvalidAccountData("failed to parse position_mint pubkey".into())
         })?;
@@ -759,16 +774,12 @@ impl OrcaClient {
                 .try_into()
                 .map_err(|_| OrcaError::InvalidAccountData("failed to parse liquidity".into()))?,
         );
-        let tick_lower_index = i32::from_le_bytes(
-            data[88..92].try_into().map_err(|_| {
-                OrcaError::InvalidAccountData("failed to parse tick_lower_index".into())
-            })?,
-        );
-        let tick_upper_index = i32::from_le_bytes(
-            data[92..96].try_into().map_err(|_| {
-                OrcaError::InvalidAccountData("failed to parse tick_upper_index".into())
-            })?,
-        );
+        let tick_lower_index = i32::from_le_bytes(data[88..92].try_into().map_err(|_| {
+            OrcaError::InvalidAccountData("failed to parse tick_lower_index".into())
+        })?);
+        let tick_upper_index = i32::from_le_bytes(data[92..96].try_into().map_err(|_| {
+            OrcaError::InvalidAccountData("failed to parse tick_upper_index".into())
+        })?);
         let fee_owed_a = u64::from_le_bytes(
             data[112..120]
                 .try_into()
@@ -881,10 +892,14 @@ impl OrcaClient {
         let pool_state = Self::parse_whirlpool_state(&pool_data)?;
 
         // Calculate tick array addresses
-        let lower_tick_array_start =
-            Self::get_tick_array_start_index(position_state.tick_lower_index, pool_state.tick_spacing);
-        let upper_tick_array_start =
-            Self::get_tick_array_start_index(position_state.tick_upper_index, pool_state.tick_spacing);
+        let lower_tick_array_start = Self::get_tick_array_start_index(
+            position_state.tick_lower_index,
+            pool_state.tick_spacing,
+        );
+        let upper_tick_array_start = Self::get_tick_array_start_index(
+            position_state.tick_upper_index,
+            pool_state.tick_spacing,
+        );
 
         let (tick_array_lower, _) =
             Self::derive_tick_array_pda(&position_state.whirlpool, lower_tick_array_start);
@@ -969,8 +984,8 @@ impl OrcaClient {
         let data = instruction_discriminator::UPDATE_FEES_AND_REWARDS.to_vec();
 
         let accounts = vec![
-            AccountMeta::new(*whirlpool, false),                 // whirlpool (writable)
-            AccountMeta::new(*position, false),                  // position (writable)
+            AccountMeta::new(*whirlpool, false), // whirlpool (writable)
+            AccountMeta::new(*position, false),  // position (writable)
             AccountMeta::new_readonly(*tick_array_lower, false), // tick_array_lower
             AccountMeta::new_readonly(*tick_array_upper, false), // tick_array_upper
         ];
@@ -1009,19 +1024,19 @@ impl OrcaClient {
         data.push(0); // Option::None for remaining_accounts_info
 
         let accounts = vec![
-            AccountMeta::new_readonly(*whirlpool, false),             // whirlpool
-            AccountMeta::new_readonly(*position_authority, true),     // position_authority (signer)
-            AccountMeta::new(*position, false),                       // position (writable)
+            AccountMeta::new_readonly(*whirlpool, false), // whirlpool
+            AccountMeta::new_readonly(*position_authority, true), // position_authority (signer)
+            AccountMeta::new(*position, false),           // position (writable)
             AccountMeta::new_readonly(*position_token_account, false), // position_token_account
-            AccountMeta::new_readonly(*token_mint_a, false),          // token_mint_a
-            AccountMeta::new_readonly(*token_mint_b, false),          // token_mint_b
-            AccountMeta::new(*token_owner_account_a, false),          // token_owner_account_a (writable)
-            AccountMeta::new(*token_vault_a, false),                  // token_vault_a (writable)
-            AccountMeta::new(*token_owner_account_b, false),          // token_owner_account_b (writable)
-            AccountMeta::new(*token_vault_b, false),                  // token_vault_b (writable)
-            AccountMeta::new_readonly(token_program, false),          // token_program_a
-            AccountMeta::new_readonly(token_program, false),          // token_program_b
-            AccountMeta::new_readonly(memo_program, false),           // memo_program
+            AccountMeta::new_readonly(*token_mint_a, false), // token_mint_a
+            AccountMeta::new_readonly(*token_mint_b, false), // token_mint_b
+            AccountMeta::new(*token_owner_account_a, false), // token_owner_account_a (writable)
+            AccountMeta::new(*token_vault_a, false),      // token_vault_a (writable)
+            AccountMeta::new(*token_owner_account_b, false), // token_owner_account_b (writable)
+            AccountMeta::new(*token_vault_b, false),      // token_vault_b (writable)
+            AccountMeta::new_readonly(token_program, false), // token_program_a
+            AccountMeta::new_readonly(token_program, false), // token_program_b
+            AccountMeta::new_readonly(memo_program, false), // memo_program
         ];
 
         Ok(Instruction {
@@ -1074,10 +1089,14 @@ impl OrcaClient {
         let pool_state = Self::parse_whirlpool_state(&pool_data)?;
 
         // Calculate tick array addresses
-        let lower_tick_array_start =
-            Self::get_tick_array_start_index(position_state.tick_lower_index, pool_state.tick_spacing);
-        let upper_tick_array_start =
-            Self::get_tick_array_start_index(position_state.tick_upper_index, pool_state.tick_spacing);
+        let lower_tick_array_start = Self::get_tick_array_start_index(
+            position_state.tick_lower_index,
+            pool_state.tick_spacing,
+        );
+        let upper_tick_array_start = Self::get_tick_array_start_index(
+            position_state.tick_upper_index,
+            pool_state.tick_spacing,
+        );
 
         let (tick_array_lower, _) =
             Self::derive_tick_array_pda(&position_state.whirlpool, lower_tick_array_start);
@@ -1166,17 +1185,17 @@ impl OrcaClient {
         data.extend_from_slice(&token_min_b.to_le_bytes());
 
         let accounts = vec![
-            AccountMeta::new(*whirlpool, false),                      // whirlpool (writable)
-            AccountMeta::new_readonly(token_program, false),          // token_program
-            AccountMeta::new_readonly(*position_authority, true),     // position_authority (signer)
-            AccountMeta::new(*position, false),                       // position (writable)
+            AccountMeta::new(*whirlpool, false), // whirlpool (writable)
+            AccountMeta::new_readonly(token_program, false), // token_program
+            AccountMeta::new_readonly(*position_authority, true), // position_authority (signer)
+            AccountMeta::new(*position, false),  // position (writable)
             AccountMeta::new_readonly(*position_token_account, false), // position_token_account
-            AccountMeta::new(*token_owner_account_a, false),          // token_owner_account_a (writable)
-            AccountMeta::new(*token_owner_account_b, false),          // token_owner_account_b (writable)
-            AccountMeta::new(*token_vault_a, false),                  // token_vault_a (writable)
-            AccountMeta::new(*token_vault_b, false),                  // token_vault_b (writable)
-            AccountMeta::new(*tick_array_lower, false),               // tick_array_lower (writable)
-            AccountMeta::new(*tick_array_upper, false),               // tick_array_upper (writable)
+            AccountMeta::new(*token_owner_account_a, false), // token_owner_account_a (writable)
+            AccountMeta::new(*token_owner_account_b, false), // token_owner_account_b (writable)
+            AccountMeta::new(*token_vault_a, false), // token_vault_a (writable)
+            AccountMeta::new(*token_vault_b, false), // token_vault_b (writable)
+            AccountMeta::new(*tick_array_lower, false), // tick_array_lower (writable)
+            AccountMeta::new(*tick_array_upper, false), // tick_array_upper (writable)
         ];
 
         Ok(Instruction {
@@ -1229,10 +1248,14 @@ impl OrcaClient {
         let pool_state = Self::parse_whirlpool_state(&pool_data)?;
 
         // Calculate tick array addresses
-        let lower_tick_array_start =
-            Self::get_tick_array_start_index(position_state.tick_lower_index, pool_state.tick_spacing);
-        let upper_tick_array_start =
-            Self::get_tick_array_start_index(position_state.tick_upper_index, pool_state.tick_spacing);
+        let lower_tick_array_start = Self::get_tick_array_start_index(
+            position_state.tick_lower_index,
+            pool_state.tick_spacing,
+        );
+        let upper_tick_array_start = Self::get_tick_array_start_index(
+            position_state.tick_upper_index,
+            pool_state.tick_spacing,
+        );
 
         let (tick_array_lower, _) =
             Self::derive_tick_array_pda(&position_state.whirlpool, lower_tick_array_start);
@@ -1348,17 +1371,649 @@ impl OrcaClient {
 
         let accounts = vec![
             AccountMeta::new_readonly(*position_authority, true), // position_authority (signer)
-            AccountMeta::new(*position_authority, false),         // receiver (writable) - receives rent
-            AccountMeta::new(*position, false),                   // position (writable)
-            AccountMeta::new(*position_mint, false),              // position_mint (writable)
-            AccountMeta::new(*position_token_account, false),     // position_token_account (writable)
-            AccountMeta::new_readonly(token_program, false),      // token_program
+            AccountMeta::new(*position_authority, false), // receiver (writable) - receives rent
+            AccountMeta::new(*position, false),           // position (writable)
+            AccountMeta::new(*position_mint, false),      // position_mint (writable)
+            AccountMeta::new(*position_token_account, false), // position_token_account (writable)
+            AccountMeta::new_readonly(token_program, false), // token_program
         ];
 
         Ok(Instruction {
             program_id,
             accounts,
             data,
+        })
+    }
+
+    // =========================================================================
+    // Unsigned Transaction Builders (for LPProtocol trait)
+    // These methods take &Pubkey instead of &Wallet to enable trait-based usage.
+    // =========================================================================
+
+    /// Build an unsigned transaction to open a new liquidity position.
+    ///
+    /// This variant takes only a `Pubkey` for the owner, making it suitable for
+    /// use with the `LPProtocol` trait. The transaction must be signed externally.
+    ///
+    /// ## Arguments
+    /// * `pool` - The Whirlpool pool address
+    /// * `lower_tick` - Lower tick of the position range
+    /// * `upper_tick` - Upper tick of the position range
+    /// * `liquidity_amount` - Amount of liquidity to provide (0 for position-only)
+    /// * `owner` - The public key that will own the position
+    ///
+    /// ## Returns
+    /// An `OpenPositionResult` containing:
+    /// - The unsigned transaction
+    /// - The position mint keypair (must be added as signer)
+    /// - The derived position PDA address
+    /// - The position token account address
+    ///
+    /// ## Units
+    /// - `liquidity_amount`: Raw liquidity units as defined by Whirlpool program
+    pub async fn build_open_position_unsigned(
+        &self,
+        pool: &Pubkey,
+        lower_tick: i32,
+        upper_tick: i32,
+        liquidity_amount: u64,
+        owner: &Pubkey,
+    ) -> OrcaResult<OpenPositionResult> {
+        let solana = self
+            .solana
+            .as_ref()
+            .ok_or_else(|| OrcaError::Rpc("SolanaClient not configured".into()))?;
+
+        // Create a new keypair for the position mint
+        let position_mint_keypair = Keypair::new();
+        let position_mint_pubkey = position_mint_keypair.pubkey();
+
+        // Derive the position PDA
+        let (position_pda, position_bump) = Self::derive_position_pda(&position_mint_pubkey);
+
+        // Derive the position token account (ATA for the owner)
+        let position_token_account = get_associated_token_address(owner, &position_mint_pubkey);
+
+        // Get tick spacing from pool state
+        let pool_state = self.get_whirlpool_state(pool).await?;
+        let tick_spacing = pool_state.tick_spacing;
+
+        // Calculate tick array start indices
+        let lower_tick_array_start = Self::get_tick_array_start_index(lower_tick, tick_spacing);
+        let upper_tick_array_start = Self::get_tick_array_start_index(upper_tick, tick_spacing);
+
+        // Derive tick array PDAs
+        let (lower_tick_array, _) = Self::derive_tick_array_pda(pool, lower_tick_array_start);
+        let (upper_tick_array, _) = Self::derive_tick_array_pda(pool, upper_tick_array_start);
+
+        // Build the open position instruction
+        let open_position_ix = Self::build_open_position_instruction(
+            pool,
+            owner,
+            &position_mint_pubkey,
+            &position_pda,
+            &position_token_account,
+            lower_tick,
+            upper_tick,
+            position_bump,
+        )?;
+
+        let mut instructions = vec![open_position_ix];
+
+        // If liquidity_amount > 0, also build increase_liquidity instruction
+        if liquidity_amount > 0 {
+            let token_owner_account_a =
+                get_associated_token_address(owner, &pool_state.token_mint_a);
+            let token_owner_account_b =
+                get_associated_token_address(owner, &pool_state.token_mint_b);
+
+            let increase_liquidity_ix = Self::build_increase_liquidity_instruction(
+                pool,
+                &position_pda,
+                &position_token_account,
+                &token_owner_account_a,
+                &token_owner_account_b,
+                &pool_state.token_vault_a,
+                &pool_state.token_vault_b,
+                &lower_tick_array,
+                &upper_tick_array,
+                owner,
+                liquidity_amount as u128,
+                u64::MAX, // token_max_a
+                u64::MAX, // token_max_b
+            )?;
+
+            instructions.push(increase_liquidity_ix);
+        }
+
+        // Get recent blockhash
+        let recent_blockhash = solana
+            .get_latest_blockhash()
+            .await
+            .map_err(|e| OrcaError::Rpc(e.to_string()))?;
+
+        // Build the unsigned transaction
+        let transaction = TransactionBuilder::new()
+            .add_instructions(instructions)
+            .set_compute_units(400_000)
+            .build_unsigned(owner, recent_blockhash)
+            .map_err(|e| OrcaError::Transaction(e.to_string()))?;
+
+        debug!(
+            pool = %pool,
+            lower_tick = lower_tick,
+            upper_tick = upper_tick,
+            position_mint = %position_mint_pubkey,
+            liquidity_amount = liquidity_amount,
+            "unsigned open position transaction built"
+        );
+
+        Ok(OpenPositionResult {
+            transaction,
+            position_mint_keypair,
+            position_address: position_pda,
+            position_token_account,
+        })
+    }
+
+    /// Build an unsigned transaction to collect fees from a position.
+    ///
+    /// This variant takes only a `Pubkey` for the owner, making it suitable for
+    /// use with the `LPProtocol` trait. The transaction must be signed externally.
+    ///
+    /// ## Arguments
+    /// * `position_address` - The position PDA address
+    /// * `position_mint` - The position's NFT mint address
+    /// * `owner` - The public key of the position owner
+    ///
+    /// ## Returns
+    /// A `CollectFeesResult` containing the unsigned transaction and estimated fees.
+    ///
+    /// ## Units
+    /// - `fee_owed_a`, `fee_owed_b`: Raw token units (not adjusted for decimals)
+    pub async fn build_collect_fees_unsigned(
+        &self,
+        position_address: &Pubkey,
+        position_mint: &Pubkey,
+        owner: &Pubkey,
+    ) -> OrcaResult<CollectFeesResult> {
+        let solana = self
+            .solana
+            .as_ref()
+            .ok_or_else(|| OrcaError::Rpc("SolanaClient not configured".into()))?;
+
+        // Fetch position data
+        let position_data = solana
+            .get_account_data(position_address)
+            .await
+            .map_err(|e| OrcaError::Rpc(e.to_string()))?;
+
+        let position_state = Self::parse_position_state(&position_data)?;
+
+        // Fetch pool data
+        let pool_data = solana
+            .get_account_data(&position_state.whirlpool)
+            .await
+            .map_err(|e| OrcaError::Rpc(e.to_string()))?;
+
+        let pool_state = Self::parse_whirlpool_state(&pool_data)?;
+
+        // Calculate tick array addresses
+        let lower_tick_array_start = Self::get_tick_array_start_index(
+            position_state.tick_lower_index,
+            pool_state.tick_spacing,
+        );
+        let upper_tick_array_start = Self::get_tick_array_start_index(
+            position_state.tick_upper_index,
+            pool_state.tick_spacing,
+        );
+
+        let (tick_array_lower, _) =
+            Self::derive_tick_array_pda(&position_state.whirlpool, lower_tick_array_start);
+        let (tick_array_upper, _) =
+            Self::derive_tick_array_pda(&position_state.whirlpool, upper_tick_array_start);
+
+        // Get owner's token accounts (ATAs)
+        let token_owner_account_a = get_associated_token_address(owner, &pool_state.token_mint_a);
+        let token_owner_account_b = get_associated_token_address(owner, &pool_state.token_mint_b);
+
+        // Get position token account (ATA for position NFT)
+        let position_token_account = get_associated_token_address(owner, position_mint);
+
+        // Build update_fees_and_rewards instruction
+        let update_fees_ix = Self::build_update_fees_and_rewards_instruction(
+            &position_state.whirlpool,
+            position_address,
+            &tick_array_lower,
+            &tick_array_upper,
+        )?;
+
+        // Build collect_fees_v2 instruction
+        let collect_fees_ix = Self::build_collect_fees_v2_instruction(
+            &position_state.whirlpool,
+            owner,
+            position_address,
+            &position_token_account,
+            &pool_state.token_mint_a,
+            &pool_state.token_mint_b,
+            &token_owner_account_a,
+            &pool_state.token_vault_a,
+            &token_owner_account_b,
+            &pool_state.token_vault_b,
+        )?;
+
+        // Get recent blockhash
+        let recent_blockhash = solana
+            .get_latest_blockhash()
+            .await
+            .map_err(|e| OrcaError::Rpc(e.to_string()))?;
+
+        // Build the unsigned transaction
+        let transaction = TransactionBuilder::new()
+            .add_instruction(update_fees_ix)
+            .add_instruction(collect_fees_ix)
+            .set_compute_units(200_000)
+            .build_unsigned(owner, recent_blockhash)
+            .map_err(|e| OrcaError::Transaction(e.to_string()))?;
+
+        let estimated_fees = EstimatedFees {
+            fee_owed_a: position_state.fee_owed_a,
+            fee_owed_b: position_state.fee_owed_b,
+            token_mint_a: pool_state.token_mint_a,
+            token_mint_b: pool_state.token_mint_b,
+        };
+
+        debug!(
+            position = %position_address,
+            fee_owed_a = position_state.fee_owed_a,
+            fee_owed_b = position_state.fee_owed_b,
+            "unsigned collect fees transaction built"
+        );
+
+        Ok(CollectFeesResult {
+            transaction,
+            estimated_fees,
+        })
+    }
+
+    /// Build an unsigned transaction to decrease liquidity from a position.
+    ///
+    /// This variant takes only a `Pubkey` for the owner, making it suitable for
+    /// use with the `LPProtocol` trait. The transaction must be signed externally.
+    ///
+    /// ## Arguments
+    /// * `position_address` - The position PDA address
+    /// * `position_mint` - The position's NFT mint address
+    /// * `liquidity_amount` - Amount of liquidity to remove
+    /// * `token_min_a` - Minimum token A to receive (slippage protection)
+    /// * `token_min_b` - Minimum token B to receive (slippage protection)
+    /// * `owner` - The public key of the position owner
+    ///
+    /// ## Returns
+    /// A `DecreaseLiquidityResult` containing the unsigned transaction.
+    ///
+    /// ## Units
+    /// - `liquidity_amount`: Liquidity units as defined by Whirlpool program
+    /// - `token_min_a`, `token_min_b`: Raw token units (not adjusted for decimals)
+    pub async fn build_decrease_liquidity_unsigned(
+        &self,
+        position_address: &Pubkey,
+        position_mint: &Pubkey,
+        liquidity_amount: u128,
+        token_min_a: u64,
+        token_min_b: u64,
+        owner: &Pubkey,
+    ) -> OrcaResult<DecreaseLiquidityResult> {
+        let solana = self
+            .solana
+            .as_ref()
+            .ok_or_else(|| OrcaError::Rpc("SolanaClient not configured".into()))?;
+
+        // Fetch position data
+        let position_data = solana
+            .get_account_data(position_address)
+            .await
+            .map_err(|e| OrcaError::Rpc(e.to_string()))?;
+
+        let position_state = Self::parse_position_state(&position_data)?;
+
+        // Fetch pool data
+        let pool_data = solana
+            .get_account_data(&position_state.whirlpool)
+            .await
+            .map_err(|e| OrcaError::Rpc(e.to_string()))?;
+
+        let pool_state = Self::parse_whirlpool_state(&pool_data)?;
+
+        // Calculate tick array addresses
+        let lower_tick_array_start = Self::get_tick_array_start_index(
+            position_state.tick_lower_index,
+            pool_state.tick_spacing,
+        );
+        let upper_tick_array_start = Self::get_tick_array_start_index(
+            position_state.tick_upper_index,
+            pool_state.tick_spacing,
+        );
+
+        let (tick_array_lower, _) =
+            Self::derive_tick_array_pda(&position_state.whirlpool, lower_tick_array_start);
+        let (tick_array_upper, _) =
+            Self::derive_tick_array_pda(&position_state.whirlpool, upper_tick_array_start);
+
+        // Get owner's token accounts (ATAs)
+        let token_owner_account_a = get_associated_token_address(owner, &pool_state.token_mint_a);
+        let token_owner_account_b = get_associated_token_address(owner, &pool_state.token_mint_b);
+
+        // Get position token account (ATA for position NFT)
+        let position_token_account = get_associated_token_address(owner, position_mint);
+
+        // Build decrease_liquidity instruction
+        let decrease_liquidity_ix = Self::build_decrease_liquidity_instruction(
+            &position_state.whirlpool,
+            position_address,
+            &position_token_account,
+            &token_owner_account_a,
+            &token_owner_account_b,
+            &pool_state.token_vault_a,
+            &pool_state.token_vault_b,
+            &tick_array_lower,
+            &tick_array_upper,
+            owner,
+            liquidity_amount,
+            token_min_a,
+            token_min_b,
+        )?;
+
+        // Get recent blockhash
+        let recent_blockhash = solana
+            .get_latest_blockhash()
+            .await
+            .map_err(|e| OrcaError::Rpc(e.to_string()))?;
+
+        // Build the unsigned transaction
+        let transaction = TransactionBuilder::new()
+            .add_instruction(decrease_liquidity_ix)
+            .set_compute_units(200_000)
+            .build_unsigned(owner, recent_blockhash)
+            .map_err(|e| OrcaError::Transaction(e.to_string()))?;
+
+        debug!(
+            position = %position_address,
+            liquidity_amount = liquidity_amount,
+            "unsigned decrease liquidity transaction built"
+        );
+
+        Ok(DecreaseLiquidityResult {
+            transaction,
+            liquidity_amount,
+            token_min_a,
+            token_min_b,
+        })
+    }
+
+    /// Build an unsigned transaction to increase liquidity in a position.
+    ///
+    /// This variant takes only a `Pubkey` for the owner, making it suitable for
+    /// use with the `LPProtocol` trait. The transaction must be signed externally.
+    ///
+    /// ## Arguments
+    /// * `position_address` - The position PDA address
+    /// * `position_mint` - The position's NFT mint address
+    /// * `liquidity_amount` - Amount of liquidity to add
+    /// * `token_max_a` - Maximum token A to deposit (slippage protection)
+    /// * `token_max_b` - Maximum token B to deposit (slippage protection)
+    /// * `owner` - The public key of the position owner
+    ///
+    /// ## Returns
+    /// An `IncreaseLiquidityResult` containing the unsigned transaction.
+    ///
+    /// ## Units
+    /// - `liquidity_amount`: Liquidity units as defined by Whirlpool program
+    /// - `token_max_a`, `token_max_b`: Raw token units (not adjusted for decimals)
+    pub async fn build_increase_liquidity_unsigned(
+        &self,
+        position_address: &Pubkey,
+        position_mint: &Pubkey,
+        liquidity_amount: u128,
+        token_max_a: u64,
+        token_max_b: u64,
+        owner: &Pubkey,
+    ) -> OrcaResult<IncreaseLiquidityResult> {
+        let solana = self
+            .solana
+            .as_ref()
+            .ok_or_else(|| OrcaError::Rpc("SolanaClient not configured".into()))?;
+
+        // Fetch position data
+        let position_data = solana
+            .get_account_data(position_address)
+            .await
+            .map_err(|e| OrcaError::Rpc(e.to_string()))?;
+
+        let position_state = Self::parse_position_state(&position_data)?;
+
+        // Fetch pool data
+        let pool_data = solana
+            .get_account_data(&position_state.whirlpool)
+            .await
+            .map_err(|e| OrcaError::Rpc(e.to_string()))?;
+
+        let pool_state = Self::parse_whirlpool_state(&pool_data)?;
+
+        // Calculate tick array addresses
+        let lower_tick_array_start = Self::get_tick_array_start_index(
+            position_state.tick_lower_index,
+            pool_state.tick_spacing,
+        );
+        let upper_tick_array_start = Self::get_tick_array_start_index(
+            position_state.tick_upper_index,
+            pool_state.tick_spacing,
+        );
+
+        let (tick_array_lower, _) =
+            Self::derive_tick_array_pda(&position_state.whirlpool, lower_tick_array_start);
+        let (tick_array_upper, _) =
+            Self::derive_tick_array_pda(&position_state.whirlpool, upper_tick_array_start);
+
+        // Get owner's token accounts (ATAs)
+        let token_owner_account_a = get_associated_token_address(owner, &pool_state.token_mint_a);
+        let token_owner_account_b = get_associated_token_address(owner, &pool_state.token_mint_b);
+
+        // Get position token account (ATA for position NFT)
+        let position_token_account = get_associated_token_address(owner, position_mint);
+
+        // Build increase_liquidity instruction
+        let increase_liquidity_ix = Self::build_increase_liquidity_instruction(
+            &position_state.whirlpool,
+            position_address,
+            &position_token_account,
+            &token_owner_account_a,
+            &token_owner_account_b,
+            &pool_state.token_vault_a,
+            &pool_state.token_vault_b,
+            &tick_array_lower,
+            &tick_array_upper,
+            owner,
+            liquidity_amount,
+            token_max_a,
+            token_max_b,
+        )?;
+
+        // Get recent blockhash
+        let recent_blockhash = solana
+            .get_latest_blockhash()
+            .await
+            .map_err(|e| OrcaError::Rpc(e.to_string()))?;
+
+        // Build the unsigned transaction
+        let transaction = TransactionBuilder::new()
+            .add_instruction(increase_liquidity_ix)
+            .set_compute_units(200_000)
+            .build_unsigned(owner, recent_blockhash)
+            .map_err(|e| OrcaError::Transaction(e.to_string()))?;
+
+        debug!(
+            position = %position_address,
+            liquidity_amount = liquidity_amount,
+            "unsigned increase liquidity transaction built"
+        );
+
+        Ok(IncreaseLiquidityResult {
+            transaction,
+            liquidity_amount,
+            token_max_a,
+            token_max_b,
+        })
+    }
+
+    /// Build an unsigned transaction to close a position entirely.
+    ///
+    /// This variant takes only a `Pubkey` for the owner, making it suitable for
+    /// use with the `LPProtocol` trait. The transaction must be signed externally.
+    ///
+    /// This builds a comprehensive transaction that:
+    /// 1. Updates fees and rewards
+    /// 2. Collects any unclaimed fees
+    /// 3. Removes all remaining liquidity
+    /// 4. Closes the position account and burns the NFT
+    ///
+    /// ## Arguments
+    /// * `position_address` - The position PDA address
+    /// * `position_mint` - The position's NFT mint address
+    /// * `owner` - The public key of the position owner (receives rent)
+    ///
+    /// ## Returns
+    /// A `ClosePositionResult` containing the unsigned transaction.
+    pub async fn build_close_position_unsigned(
+        &self,
+        position_address: &Pubkey,
+        position_mint: &Pubkey,
+        owner: &Pubkey,
+    ) -> OrcaResult<ClosePositionResult> {
+        let solana = self
+            .solana
+            .as_ref()
+            .ok_or_else(|| OrcaError::Rpc("SolanaClient not configured".into()))?;
+
+        // Fetch position data
+        let position_data = solana
+            .get_account_data(position_address)
+            .await
+            .map_err(|e| OrcaError::Rpc(e.to_string()))?;
+
+        let position_state = Self::parse_position_state(&position_data)?;
+
+        // Fetch pool data
+        let pool_data = solana
+            .get_account_data(&position_state.whirlpool)
+            .await
+            .map_err(|e| OrcaError::Rpc(e.to_string()))?;
+
+        let pool_state = Self::parse_whirlpool_state(&pool_data)?;
+
+        // Calculate tick array addresses
+        let lower_tick_array_start = Self::get_tick_array_start_index(
+            position_state.tick_lower_index,
+            pool_state.tick_spacing,
+        );
+        let upper_tick_array_start = Self::get_tick_array_start_index(
+            position_state.tick_upper_index,
+            pool_state.tick_spacing,
+        );
+
+        let (tick_array_lower, _) =
+            Self::derive_tick_array_pda(&position_state.whirlpool, lower_tick_array_start);
+        let (tick_array_upper, _) =
+            Self::derive_tick_array_pda(&position_state.whirlpool, upper_tick_array_start);
+
+        // Get owner's token accounts (ATAs)
+        let token_owner_account_a = get_associated_token_address(owner, &pool_state.token_mint_a);
+        let token_owner_account_b = get_associated_token_address(owner, &pool_state.token_mint_b);
+
+        // Get position token account (ATA for position NFT)
+        let position_token_account = get_associated_token_address(owner, position_mint);
+
+        let mut instructions = Vec::new();
+
+        // 1. Update fees and rewards
+        let update_fees_ix = Self::build_update_fees_and_rewards_instruction(
+            &position_state.whirlpool,
+            position_address,
+            &tick_array_lower,
+            &tick_array_upper,
+        )?;
+        instructions.push(update_fees_ix);
+
+        // 2. Collect fees (if any)
+        if position_state.fee_owed_a > 0 || position_state.fee_owed_b > 0 {
+            let collect_fees_ix = Self::build_collect_fees_v2_instruction(
+                &position_state.whirlpool,
+                owner,
+                position_address,
+                &position_token_account,
+                &pool_state.token_mint_a,
+                &pool_state.token_mint_b,
+                &token_owner_account_a,
+                &pool_state.token_vault_a,
+                &token_owner_account_b,
+                &pool_state.token_vault_b,
+            )?;
+            instructions.push(collect_fees_ix);
+        }
+
+        // 3. Decrease liquidity to zero (if any liquidity remains)
+        if position_state.liquidity > 0 {
+            let decrease_liquidity_ix = Self::build_decrease_liquidity_instruction(
+                &position_state.whirlpool,
+                position_address,
+                &position_token_account,
+                &token_owner_account_a,
+                &token_owner_account_b,
+                &pool_state.token_vault_a,
+                &pool_state.token_vault_b,
+                &tick_array_lower,
+                &tick_array_upper,
+                owner,
+                position_state.liquidity,
+                0, // token_min_a = 0 for closing
+                0, // token_min_b = 0 for closing
+            )?;
+            instructions.push(decrease_liquidity_ix);
+        }
+
+        // 4. Close position
+        let close_position_ix = Self::build_close_position_instruction(
+            position_address,
+            position_mint,
+            &position_token_account,
+            owner,
+        )?;
+        instructions.push(close_position_ix);
+
+        // Get recent blockhash
+        let recent_blockhash = solana
+            .get_latest_blockhash()
+            .await
+            .map_err(|e| OrcaError::Rpc(e.to_string()))?;
+
+        // Build the unsigned transaction
+        let transaction = TransactionBuilder::new()
+            .add_instructions(instructions)
+            .set_compute_units(400_000)
+            .build_unsigned(owner, recent_blockhash)
+            .map_err(|e| OrcaError::Transaction(e.to_string()))?;
+
+        debug!(
+            position = %position_address,
+            position_mint = %position_mint,
+            liquidity = position_state.liquidity,
+            "unsigned close position transaction built"
+        );
+
+        Ok(ClosePositionResult {
+            transaction,
+            position_address: *position_address,
+            position_mint: *position_mint,
         })
     }
 }
@@ -1409,10 +2064,9 @@ impl PositionReader for OrcaClient {
         let mut positions = Vec::new();
 
         for keyed_account in token_accounts {
-            let account: Account = keyed_account
-                .account
-                .decode()
-                .ok_or_else(|| OrcaError::InvalidAccountData("failed to decode token account".into()))?;
+            let account: Account = keyed_account.account.decode().ok_or_else(|| {
+                OrcaError::InvalidAccountData("failed to decode token account".into())
+            })?;
 
             if account.data.len() < 72 {
                 continue;
@@ -1496,18 +2150,39 @@ mod tests {
         let tick_spacing = 64;
         assert_eq!(OrcaClient::get_tick_array_start_index(0, tick_spacing), 0);
         assert_eq!(OrcaClient::get_tick_array_start_index(100, tick_spacing), 0);
-        assert_eq!(OrcaClient::get_tick_array_start_index(5631, tick_spacing), 0);
-        assert_eq!(OrcaClient::get_tick_array_start_index(5632, tick_spacing), 5632);
-        assert_eq!(OrcaClient::get_tick_array_start_index(10000, tick_spacing), 5632);
+        assert_eq!(
+            OrcaClient::get_tick_array_start_index(5631, tick_spacing),
+            0
+        );
+        assert_eq!(
+            OrcaClient::get_tick_array_start_index(5632, tick_spacing),
+            5632
+        );
+        assert_eq!(
+            OrcaClient::get_tick_array_start_index(10000, tick_spacing),
+            5632
+        );
     }
 
     #[test]
     fn test_get_tick_array_start_index_negative() {
         let tick_spacing = 64;
-        assert_eq!(OrcaClient::get_tick_array_start_index(-1, tick_spacing), -5632);
-        assert_eq!(OrcaClient::get_tick_array_start_index(-100, tick_spacing), -5632);
-        assert_eq!(OrcaClient::get_tick_array_start_index(-5632, tick_spacing), -5632);
-        assert_eq!(OrcaClient::get_tick_array_start_index(-5633, tick_spacing), -11264);
+        assert_eq!(
+            OrcaClient::get_tick_array_start_index(-1, tick_spacing),
+            -5632
+        );
+        assert_eq!(
+            OrcaClient::get_tick_array_start_index(-100, tick_spacing),
+            -5632
+        );
+        assert_eq!(
+            OrcaClient::get_tick_array_start_index(-5632, tick_spacing),
+            -5632
+        );
+        assert_eq!(
+            OrcaClient::get_tick_array_start_index(-5633, tick_spacing),
+            -11264
+        );
     }
 
     #[test]
