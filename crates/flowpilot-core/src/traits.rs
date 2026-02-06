@@ -5,6 +5,7 @@
 
 use async_trait::async_trait;
 use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
 
 use crate::error::FlowpilotError;
 use crate::types::*;
@@ -100,4 +101,148 @@ pub trait Notifier: Send + Sync {
 
     /// Send the daily P&L digest.
     async fn send_daily_report(&self, report: &DailyReport) -> Result<(), FlowpilotError>;
+}
+
+/// Action returned by a strategy modifier to control execution flow.
+///
+/// Modifiers return this to signal whether the strategy should continue,
+/// pause, or stop entirely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ModifierAction {
+    /// Continue normal execution.
+    #[default]
+    Continue,
+    /// Pause the strategy temporarily (no new orders, but keep existing).
+    Pause,
+    /// Stop the strategy completely (trigger teardown).
+    Stop,
+}
+
+/// Extended strategy state information passed to modifiers.
+///
+/// Contains detailed runtime information about the strategy for modifiers
+/// to make decisions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModifierState {
+    /// Current lifecycle state of the strategy.
+    pub state: StrategyState,
+    /// Current portfolio snapshot.
+    pub portfolio: Portfolio,
+    /// Last known price for the primary trading pair.
+    pub last_price: Option<Decimal>,
+    /// Highest price seen since strategy start.
+    pub high_watermark: Decimal,
+    /// Lowest price seen since strategy start.
+    pub low_watermark: Decimal,
+    /// Number of ticks (price updates) processed.
+    pub tick_count: u64,
+    /// Timestamp of the last tick.
+    pub last_tick_time: chrono::DateTime<chrono::Utc>,
+    /// Current hour in UTC (0-23), useful for time-based modifiers.
+    pub current_hour_utc: u32,
+}
+
+impl ModifierState {
+    /// Create a new modifier state with initial values.
+    pub fn new() -> Self {
+        Self {
+            state: StrategyState::Initializing,
+            portfolio: Portfolio::new(),
+            last_price: None,
+            high_watermark: Decimal::ZERO,
+            low_watermark: Decimal::MAX,
+            tick_count: 0,
+            last_tick_time: chrono::Utc::now(),
+            current_hour_utc: chrono::Utc::now()
+                .format("%H")
+                .to_string()
+                .parse()
+                .unwrap_or(0),
+        }
+    }
+
+    /// Update the state with a new price tick.
+    pub fn update_price(&mut self, price: Decimal) {
+        self.last_price = Some(price);
+        if price > self.high_watermark {
+            self.high_watermark = price;
+        }
+        if price < self.low_watermark {
+            self.low_watermark = price;
+        }
+        self.tick_count += 1;
+        self.last_tick_time = chrono::Utc::now();
+        self.current_hour_utc = chrono::Utc::now()
+            .format("%H")
+            .to_string()
+            .parse()
+            .unwrap_or(0);
+    }
+
+    /// Calculate the current drawdown from the high watermark as a percentage.
+    pub fn price_drawdown_pct(&self) -> Decimal {
+        match self.last_price {
+            Some(price) if !self.high_watermark.is_zero() => {
+                (self.high_watermark - price) / self.high_watermark * Decimal::from(100)
+            }
+            _ => Decimal::ZERO,
+        }
+    }
+}
+
+impl Default for ModifierState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// A modifier that wraps a strategy to add cross-cutting behavior.
+///
+/// Modifiers are called before and after each strategy tick, allowing them
+/// to pause, stop, or modify strategy behavior based on conditions like
+/// trailing stops, time-based pauses, or rebalance triggers.
+///
+/// # Example
+///
+/// ```rust,ignore
+/// use flowpilot_core::traits::{StrategyModifier, ModifierAction, ModifierState};
+///
+/// struct MyModifier;
+///
+/// impl StrategyModifier for MyModifier {
+///     fn name(&self) -> &str {
+///         "my-modifier"
+///     }
+///
+///     fn before_tick(&mut self, state: &ModifierState) -> ModifierAction {
+///         if some_condition(state) {
+///             ModifierAction::Pause
+///         } else {
+///             ModifierAction::Continue
+///         }
+///     }
+///
+///     fn after_tick(&mut self, _state: &ModifierState) -> ModifierAction {
+///         ModifierAction::Continue
+///     }
+/// }
+/// ```
+pub trait StrategyModifier: Send + Sync {
+    /// Human-readable name of this modifier.
+    fn name(&self) -> &str;
+
+    /// Called before each strategy tick.
+    ///
+    /// Return `ModifierAction::Pause` or `ModifierAction::Stop` to prevent
+    /// the strategy from executing this tick.
+    fn before_tick(&mut self, state: &ModifierState) -> ModifierAction;
+
+    /// Called after each strategy tick.
+    ///
+    /// Return `ModifierAction::Pause` or `ModifierAction::Stop` to affect
+    /// the next tick.
+    fn after_tick(&mut self, state: &ModifierState) -> ModifierAction;
+
+    /// Reset the modifier to its initial state.
+    fn reset(&mut self) {}
 }

@@ -32,8 +32,13 @@
 pub mod config;
 pub mod decimal;
 pub mod error;
+pub mod modifiers;
 pub mod traits;
 pub mod types;
 
 pub use error::FlowpilotError;
+pub use modifiers::{
+    AutoRebalanceModifier, ComposedStrategy, TimePauseModifier, TrailingStopModifier,
+};
+pub use traits::{ModifierAction, ModifierState, StrategyModifier};
 pub use types::*;

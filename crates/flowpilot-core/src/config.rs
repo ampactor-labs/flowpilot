@@ -1,9 +1,42 @@
+//! Application configuration types for Flowpilot.
+//!
+//! This module defines all configuration structs used throughout the platform,
+//! including strategy configs (Grid, Arb, LP, DCA), risk management, notification
+//! channels, and exchange connections.
+
 use rust_decimal::Decimal;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 use crate::error::FlowpilotError;
 
+/// Root application configuration loaded from TOML files.
+///
+/// This struct aggregates all subsystem configurations and is the primary
+/// entry point for loading settings. Supports environment variable interpolation
+/// using `${VAR_NAME}` syntax.
+///
+/// ## Required Fields
+/// - `mode`: Trading mode (`paper` or `live`)
+/// - `risk`: Risk management settings (always required)
+///
+/// ## Optional Strategy Sections
+/// - `grid`: Grid trading configuration
+/// - `arb`: Arbitrage configuration
+/// - `lp`: Liquidity provider configuration
+/// - `dca`: Dollar-cost averaging configuration
+///
+/// ## Example TOML
+/// ```toml
+/// mode = "paper"
+/// log_level = "info"
+/// db_path = "data/flowpilot.db"
+///
+/// [risk]
+/// max_drawdown_pct = "10.0"
+/// max_position_pct = "25.0"
+/// daily_loss_limit = "500.0"
+/// ```
 #[derive(Debug, Deserialize)]
 pub struct AppConfig {
     pub mode: TradingMode,
@@ -14,10 +47,12 @@ pub struct AppConfig {
     pub grid: Option<GridConfig>,
     pub arb: Option<ArbConfig>,
     pub lp: Option<LpConfig>,
+    pub dca: Option<DcaConfig>,
     pub risk: RiskConfig,
     pub telegram: Option<TelegramConfig>,
     pub cex: Option<CexConfig>,
     pub solana: Option<SolanaConfig>,
+    pub web: Option<WebConfig>,
 }
 
 fn default_log_level() -> String {
@@ -28,24 +63,82 @@ fn default_db_path() -> String {
     "data/flowpilot.db".into()
 }
 
+/// Trading mode selector.
+///
+/// Determines whether the application executes real trades or simulates them.
+/// Paper mode uses the same code paths but substitutes a simulated exchange.
+///
+/// ## Variants
+/// - `Paper`: Simulated trading with no real orders. Safe for testing.
+/// - `Live`: Real trading with actual funds. Use with caution.
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum TradingMode {
+    /// Simulated trading mode. No real orders are placed.
     Paper,
+    /// Live trading mode. Real orders with real funds.
     Live,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+/// Configuration for grid trading strategy.
+///
+/// Grid trading places buy and sell orders at regular price intervals within
+/// a defined range, profiting from price oscillations. Orders are placed in
+/// a "grid" pattern between the lower and upper price bounds.
+///
+/// ## Parameters
+/// - `pair`: Trading pair (e.g., "SOL/USDC"). Required.
+/// - `upper_price`: Top of the grid range. Required.
+/// - `lower_price`: Bottom of the grid range. Must be < upper_price. Required.
+/// - `grid_count`: Number of grid levels. Range: 2-100. Required.
+/// - `grid_type`: Arithmetic (equal spacing) or Geometric (percentage spacing). Default: Arithmetic.
+/// - `total_investment`: Total capital to deploy across the grid. Must be > 0. Required.
+/// - `take_profit`: Close all positions if price reaches this level. Optional.
+/// - `stop_loss`: Close all positions if price falls to this level. Optional.
+///
+/// ## Validation
+/// - lower_price must be < upper_price
+/// - grid_count must be >= 2
+/// - total_investment must be > 0
+///
+/// ## Example TOML
+/// ```toml
+/// [grid]
+/// enabled = true
+/// pair = "SOL/USDC"
+/// upper_price = "150.00"
+/// lower_price = "100.00"
+/// grid_count = 10
+/// grid_type = "arithmetic"
+/// total_investment = "1000.00"
+/// take_profit = "200.00"
+/// stop_loss = "80.00"
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GridConfig {
+    /// Whether grid trading is enabled.
     pub enabled: bool,
+    /// Trading pair in "BASE/QUOTE" format (e.g., "SOL/USDC").
     pub pair: String,
+    /// Upper price boundary of the grid range.
+    /// All grid levels are placed between lower_price and this value.
     pub upper_price: Decimal,
+    /// Lower price boundary of the grid range.
+    /// Must be less than upper_price.
     pub lower_price: Decimal,
+    /// Number of grid levels to create.
+    /// Minimum is 2; recommended 5+ for meaningful grid spacing.
     pub grid_count: u32,
+    /// Grid spacing algorithm.
+    /// Default: Arithmetic (equal price intervals).
     #[serde(default = "default_grid_type")]
     pub grid_type: GridType,
+    /// Total capital to deploy across all grid levels.
+    /// Must be positive. Divided evenly among grid levels.
     pub total_investment: Decimal,
+    /// Optional take-profit price. Strategy exits all positions when reached.
     pub take_profit: Option<Decimal>,
+    /// Optional stop-loss price. Strategy exits all positions when reached.
     pub stop_loss: Option<Decimal>,
 }
 
@@ -53,26 +146,100 @@ fn default_grid_type() -> GridType {
     GridType::Arithmetic
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+/// Grid spacing algorithm for grid trading.
+///
+/// Determines how price levels are distributed across the grid range.
+///
+/// ## Variants
+/// - `Arithmetic`: Equal price intervals. Best for stable, range-bound markets.
+/// - `Geometric`: Equal percentage intervals. Better for volatile markets.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum GridType {
+    /// Equal price intervals between grid levels.
+    /// Example: 100, 110, 120, 130, 140 (10 unit spacing).
     Arithmetic,
+    /// Equal percentage intervals between grid levels.
+    /// Example: 100, 110, 121, 133.1, 146.4 (10% spacing).
     Geometric,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+/// Configuration for arbitrage trading strategy.
+///
+/// Arbitrage exploits price differences between DEXes on Solana. The scanner
+/// monitors configured token pairs across multiple DEXes and executes trades
+/// when profit exceeds the minimum threshold.
+///
+/// ## Parameters
+/// - `token_pairs`: List of token pairs to monitor (e.g., ["SOL/USDC", "RAY/SOL"]). Required.
+/// - `min_profit_bps`: Minimum profit in basis points to execute. Range: 1-1000. Required.
+/// - `max_trade_size_sol`: Maximum trade size in SOL equivalent. Required.
+/// - `dexes`: DEXes to scan (jupiter, raydium, orca). Required.
+/// - `use_jito`: Use Jito bundles for MEV protection. Default: false.
+/// - `jito_tip_lamports`: Tip for Jito bundles. Default: 10000.
+/// - `scan_interval_ms`: Milliseconds between scans. Default: 500.
+/// - `use_multi_hop`: Enable 3+ leg arbitrage cycles. Default: false.
+/// - `max_hops`: Maximum legs in multi-hop cycles. Range: 2-4. Default: 3.
+///
+/// ## Validation
+/// - token_pairs must not be empty when enabled
+///
+/// ## Example TOML
+/// ```toml
+/// [arb]
+/// enabled = true
+/// token_pairs = ["SOL/USDC", "RAY/SOL", "RAY/USDC"]
+/// min_profit_bps = 10
+/// max_trade_size_sol = "5.0"
+/// dexes = ["jupiter", "raydium", "orca"]
+/// use_jito = true
+/// jito_tip_lamports = 15000
+/// scan_interval_ms = 250
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArbConfig {
+    /// Whether arbitrage strategy is enabled.
     pub enabled: bool,
+    /// Token pairs to monitor for arbitrage opportunities.
+    /// Format: "BASE/QUOTE" (e.g., "SOL/USDC").
     pub token_pairs: Vec<String>,
+    /// Minimum profit threshold in basis points (1 bps = 0.01%).
+    /// Trades below this threshold are skipped.
     pub min_profit_bps: u32,
+    /// Maximum trade size in SOL equivalent.
+    /// Limits exposure per trade.
     pub max_trade_size_sol: Decimal,
+    /// DEXes to scan for price differences.
+    /// More DEXes = more opportunities but higher latency.
     pub dexes: Vec<DexSource>,
+    /// Whether to use Jito bundles for MEV protection.
+    /// Recommended for live trading to prevent frontrunning.
     #[serde(default)]
     pub use_jito: bool,
+    /// Tip amount in lamports when using Jito bundles.
+    /// Higher tips = faster inclusion but lower profit.
+    /// Default: 10000 lamports.
     #[serde(default = "default_jito_tip")]
     pub jito_tip_lamports: u64,
+    /// Milliseconds between arbitrage scans.
+    /// Lower = more responsive but higher RPC load.
+    /// Default: 500ms.
     #[serde(default = "default_scan_interval")]
     pub scan_interval_ms: u64,
+    /// Enable multi-hop arbitrage (3+ leg cycles through multiple tokens).
+    /// Finds opportunities like SOL -> RAY -> USDC -> SOL.
+    #[serde(default)]
+    pub use_multi_hop: bool,
+    /// Maximum number of hops in a multi-hop arbitrage cycle.
+    /// Range: 2-4. Higher values find more opportunities but increase
+    /// gas costs and slippage risk.
+    /// Default: 3.
+    #[serde(default = "default_max_hops")]
+    pub max_hops: usize,
+    /// Tokens to include in multi-hop graph (mint addresses).
+    /// Leave empty to derive from token_pairs.
+    #[serde(default)]
+    pub multi_hop_tokens: Vec<String>,
 }
 
 fn default_jito_tip() -> u64 {
@@ -83,35 +250,172 @@ fn default_scan_interval() -> u64 {
     500
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+fn default_max_hops() -> usize {
+    3
+}
+
+/// Supported DEX sources for trading on Solana.
+///
+/// Each DEX has different characteristics for liquidity, fees, and features.
+///
+/// ## Variants
+/// - `Jupiter`: Aggregator that routes through multiple DEXes for best price.
+/// - `Raydium`: AMM with concentrated liquidity pools.
+/// - `Orca`: Whirlpools AMM with concentrated liquidity.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum DexSource {
+    /// Jupiter aggregator - routes through multiple DEXes.
     Jupiter,
+    /// Raydium AMM - concentrated liquidity pools.
     Raydium,
+    /// Orca Whirlpools - concentrated liquidity AMM.
     Orca,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+/// Configuration for liquidity provider (LP) strategy.
+///
+/// Manages concentrated liquidity positions on Solana DEXes, monitoring for
+/// range exits, impermanent loss, and automatic rebalancing.
+///
+/// ## Parameters
+/// - `pool_address`: On-chain address of the LP pool. Required.
+/// - `dex`: DEX protocol (orca, raydium). Required.
+/// - `token_a_mint`: Mint address of first token. Required.
+/// - `token_b_mint`: Mint address of second token. Required.
+/// - `range_lower_pct`: Lower bound of position range as % from current price. Required.
+/// - `range_upper_pct`: Upper bound of position range as % from current price. Required.
+/// - `rebalance_strategy`: How to handle out-of-range positions. Default: Hold.
+/// - `rebalance_threshold_pct`: % deviation to trigger rebalance. Default: 5%.
+/// - `max_slippage_bps`: Maximum slippage for swaps. Range: 0-1000. Default: 50.
+/// - `compound_fees`: Auto-compound earned fees. Default: true.
+/// - `compound_threshold`: Minimum fee value to compound in USD. Default: $10.
+/// - `monitor_interval_secs`: Seconds between position checks. Default: 60.
+/// - `auto_exit`: Configuration for automatic IL-triggered exits. Optional.
+///
+/// ## Validation
+/// - pool_address must not be empty
+/// - token_a_mint and token_b_mint must not be empty
+/// - range_lower_pct must be < range_upper_pct
+/// - range percentages must be between 0 and 100
+/// - max_slippage_bps cannot exceed 1000 (10%)
+///
+/// ## Example TOML
+/// ```toml
+/// [lp]
+/// enabled = true
+/// pool_address = "HJPjoWUrhoZzkNfRpHuieeFk9WcZWjwy6PBjZ81ngndJ"
+/// dex = "orca"
+/// token_a_mint = "So11111111111111111111111111111111111111112"
+/// token_b_mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+/// range_lower_pct = "10.0"
+/// range_upper_pct = "10.0"
+/// rebalance_strategy = "range_shift"
+/// compound_fees = true
+/// compound_threshold = "25.00"
+/// ```
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LpConfig {
+    /// Whether LP strategy is enabled.
     pub enabled: bool,
+    /// On-chain address of the liquidity pool.
     pub pool_address: String,
+    /// DEX protocol hosting the pool.
     pub dex: DexSource,
+    /// Mint address of the first token in the pair.
     pub token_a_mint: String,
+    /// Mint address of the second token in the pair.
     pub token_b_mint: String,
+    /// Strategy for handling out-of-range positions.
+    /// Default: Hold (do nothing).
     #[serde(default = "default_rebalance_strategy")]
     pub rebalance_strategy: RebalanceStrategyConfig,
+    /// Lower bound of position range as percentage below current price.
+    /// E.g., 10.0 means 10% below current price.
     pub range_lower_pct: Decimal,
+    /// Upper bound of position range as percentage above current price.
+    /// E.g., 10.0 means 10% above current price.
     pub range_upper_pct: Decimal,
+    /// Percentage deviation from target range to trigger rebalance.
+    /// Default: 5%.
     #[serde(default = "default_rebalance_threshold_pct")]
     pub rebalance_threshold_pct: Decimal,
+    /// Maximum slippage for swap transactions in basis points.
+    /// Range: 0-1000 (0% to 10%). Default: 50 (0.5%).
     #[serde(default = "default_max_slippage_bps")]
     pub max_slippage_bps: u32,
+    /// Whether to automatically compound earned fees back into position.
+    /// Default: true.
     #[serde(default = "default_compound_fees")]
     pub compound_fees: bool,
+    /// Minimum accumulated fee value (in USD) before compounding.
+    /// Prevents compounding tiny amounts. Default: $10.
     #[serde(default = "default_compound_threshold")]
     pub compound_threshold: Decimal,
+    /// Seconds between position monitoring checks.
+    /// Lower = more responsive but higher RPC load. Default: 60.
     #[serde(default = "default_monitor_interval_secs")]
     pub monitor_interval_secs: u64,
+    /// Auto-exit configuration for automatic position closure on IL breach.
+    /// Optional; disabled if not specified.
+    #[serde(default)]
+    pub auto_exit: Option<LpAutoExitConfig>,
+}
+
+/// Configuration for automatic LP position exit on IL threshold breach.
+///
+/// # WARNING: DANGEROUS FEATURE
+///
+/// Auto-exit will automatically close positions when IL exceeds thresholds.
+/// This realizes impermanent loss permanently and cannot be undone.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LpAutoExitConfig {
+    /// Master enable switch. Default is false.
+    #[serde(default)]
+    pub enabled: bool,
+    /// IL ratio threshold for auto-exit (e.g., -0.20 = 20% IL).
+    /// Must be negative and more severe than -0.15.
+    #[serde(default = "default_auto_exit_il_threshold")]
+    pub il_exit_threshold: Decimal,
+    /// Net loss threshold for auto-exit (e.g., -0.25 = 25% loss).
+    /// Must be negative.
+    #[serde(default = "default_auto_exit_net_loss_threshold")]
+    pub net_loss_exit_threshold: Decimal,
+    /// If true, require Telegram confirmation before closing.
+    #[serde(default = "default_true")]
+    pub require_confirmation: bool,
+    /// Timeout in seconds for confirmation (default 300s = 5 min).
+    #[serde(default = "default_auto_exit_timeout")]
+    pub confirmation_timeout_secs: u64,
+    /// Cooldown between auto-exit attempts per position (default 600s).
+    #[serde(default = "default_auto_exit_cooldown")]
+    pub cooldown_secs: u64,
+    /// Maximum auto-exits per day (0 = unlimited, default 3).
+    #[serde(default = "default_auto_exit_daily_limit")]
+    pub daily_exit_limit: u32,
+    /// Position IDs to exclude from auto-exit.
+    #[serde(default)]
+    pub excluded_positions: Vec<String>,
+}
+
+fn default_auto_exit_il_threshold() -> Decimal {
+    Decimal::new(-20, 2) // -20% IL
+}
+
+fn default_auto_exit_net_loss_threshold() -> Decimal {
+    Decimal::new(-25, 2) // -25% net loss
+}
+
+fn default_auto_exit_timeout() -> u64 {
+    300 // 5 minutes
+}
+
+fn default_auto_exit_cooldown() -> u64 {
+    600 // 10 minutes
+}
+
+fn default_auto_exit_daily_limit() -> u32 {
+    3
 }
 
 fn default_rebalance_strategy() -> RebalanceStrategyConfig {
@@ -138,21 +442,102 @@ fn default_monitor_interval_secs() -> u64 {
     60
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+/// Strategy for handling LP positions that go out of range.
+///
+/// When price moves outside the position's range, the position stops earning
+/// fees. This setting controls how to respond.
+///
+/// ## Variants
+/// - `Hold`: Do nothing; wait for price to return to range.
+/// - `Rebalance`: Close position and open new one at current price.
+/// - `RangeShift`: Shift the range bounds to recenter around current price.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RebalanceStrategyConfig {
+    /// Do nothing when out of range. Wait for price to return.
+    /// Lowest cost but may miss fee opportunities.
     Hold,
+    /// Close the position and open a new one centered at current price.
+    /// Realizes any impermanent loss but restarts fee earning.
     Rebalance,
+    /// Shift the range bounds to recenter around current price.
+    /// May require token swaps to rebalance holdings.
     RangeShift,
 }
 
+/// Configuration for Dollar-Cost Averaging (DCA) strategy.
+///
+/// DCA spreads investment over time by making regular purchases at fixed intervals,
+/// reducing the impact of volatility on the average purchase price.
+#[derive(Debug, Clone, Deserialize)]
+pub struct DcaConfig {
+    /// Whether this strategy is enabled.
+    pub enabled: bool,
+    /// Trading pair in "BASE/QUOTE" format (e.g., "SOL/USDC").
+    pub pair: String,
+    /// Amount in quote currency to purchase each interval.
+    pub purchase_amount: Decimal,
+    /// Seconds between each DCA purchase (minimum 60).
+    pub interval_secs: u64,
+    /// Total budget in quote currency. Strategy stops when exhausted.
+    pub total_budget: Decimal,
+    /// Maximum price to execute a purchase. Skip if price exceeds this.
+    pub max_price: Option<Decimal>,
+    /// Minimum price to execute a purchase. Skip if price is below this.
+    pub min_price: Option<Decimal>,
+    /// Whether to use Jito bundles for MEV protection.
+    #[serde(default)]
+    pub use_jito: bool,
+    /// Tip amount in lamports when using Jito bundles.
+    #[serde(default = "default_dca_jito_tip")]
+    pub jito_tip_lamports: u64,
+}
+
+fn default_dca_jito_tip() -> u64 {
+    10_000
+}
+
+/// Configuration for risk management and circuit breakers.
+///
+/// The RiskGate checks these limits before every order placement. If any limit
+/// is breached, the order is rejected and a circuit breaker may be triggered.
+///
+/// ## Parameters
+/// - `max_drawdown_pct`: Maximum portfolio drawdown before halting. Range: 0-100. Required.
+/// - `max_position_pct`: Maximum single position as % of portfolio. Range: 0-100. Required.
+/// - `daily_loss_limit`: Maximum daily loss in quote currency. Required.
+/// - `max_open_orders`: Maximum concurrent open orders. Default: 50.
+/// - `circuit_breaker_cooldown_secs`: Cooldown after circuit breaker trips. Default: 300.
+///
+/// ## Validation
+/// - max_drawdown_pct must be between 0 and 100
+///
+/// ## Example TOML
+/// ```toml
+/// [risk]
+/// max_drawdown_pct = "15.0"
+/// max_position_pct = "25.0"
+/// daily_loss_limit = "500.0"
+/// max_open_orders = 100
+/// circuit_breaker_cooldown_secs = 600
+/// ```
 #[derive(Debug, Deserialize)]
 pub struct RiskConfig {
+    /// Maximum portfolio drawdown percentage before halting all trading.
+    /// Range: 0-100. E.g., 15.0 means halt at 15% drawdown from peak.
     pub max_drawdown_pct: Decimal,
+    /// Maximum single position size as percentage of total portfolio.
+    /// Range: 0-100. Prevents over-concentration in one asset.
     pub max_position_pct: Decimal,
+    /// Maximum allowed loss per day in quote currency (e.g., USDC).
+    /// Trading halts when daily losses exceed this limit.
     pub daily_loss_limit: Decimal,
+    /// Maximum number of concurrent open orders across all strategies.
+    /// Default: 50. Higher values may increase exchange rate limits.
     #[serde(default = "default_max_open_orders")]
     pub max_open_orders: u32,
+    /// Seconds to wait after circuit breaker trips before resuming.
+    /// Default: 300 (5 minutes).
     #[serde(default = "default_cooldown")]
     pub circuit_breaker_cooldown_secs: u64,
 }
@@ -165,14 +550,46 @@ fn default_cooldown() -> u64 {
     300
 }
 
+/// Configuration for Telegram bot notifications.
+///
+/// Enables trade alerts, error notifications, and daily P&L reports via Telegram.
+/// Requires a bot token from @BotFather and the target chat ID.
+///
+/// ## Parameters
+/// - `bot_token`: Telegram bot API token from @BotFather. Required.
+/// - `chat_id`: Target chat/channel ID for messages. Required.
+/// - `alert_on_trade`: Send notification for each trade. Default: true.
+/// - `alert_on_error`: Send notification on errors. Default: true.
+/// - `daily_report_hour_utc`: Hour (0-23 UTC) to send daily P&L report. Default: 0.
+///
+/// ## Example TOML
+/// ```toml
+/// [telegram]
+/// bot_token = "${TELEGRAM_BOT_TOKEN}"
+/// chat_id = -1001234567890
+/// alert_on_trade = true
+/// alert_on_error = true
+/// daily_report_hour_utc = 8
+/// ```
 #[derive(Debug, Deserialize)]
 pub struct TelegramConfig {
+    /// Telegram bot API token from @BotFather.
+    /// Use environment variable interpolation: "${TELEGRAM_BOT_TOKEN}".
     pub bot_token: String,
+    /// Chat ID to send messages to.
+    /// Use @userinfobot or @getidsbot to find your chat ID.
+    /// Negative IDs for groups/channels, positive for direct messages.
     pub chat_id: i64,
+    /// Whether to send a notification for each executed trade.
+    /// Default: true.
     #[serde(default = "default_true")]
     pub alert_on_trade: bool,
+    /// Whether to send a notification when errors occur.
+    /// Default: true.
     #[serde(default = "default_true")]
     pub alert_on_error: bool,
+    /// Hour of day (0-23 UTC) to send daily P&L summary.
+    /// Default: 0 (midnight UTC).
     #[serde(default = "default_report_hour")]
     pub daily_report_hour_utc: u8,
 }
@@ -185,16 +602,237 @@ fn default_report_hour() -> u8 {
     0
 }
 
+/// Configuration for Discord webhook notifications.
+#[derive(Debug, Clone, Deserialize)]
+pub struct DiscordConfig {
+    /// Whether Discord notifications are active.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Discord webhook URL.
+    pub webhook_url: Option<String>,
+    /// Embed color for info alerts (decimal). Default: 3447003 (blue).
+    #[serde(default = "default_discord_color_info")]
+    pub color_info: u32,
+    /// Embed color for warning alerts. Default: 16776960 (yellow).
+    #[serde(default = "default_discord_color_warning")]
+    pub color_warning: u32,
+    /// Embed color for critical alerts. Default: 15158332 (red).
+    #[serde(default = "default_discord_color_critical")]
+    pub color_critical: u32,
+    /// User/role ID to @mention on critical alerts.
+    pub mention_on_critical: Option<String>,
+    /// Bot username shown in Discord.
+    #[serde(default = "default_discord_username")]
+    pub username: String,
+    /// Bot avatar URL.
+    pub avatar_url: Option<String>,
+}
+
+fn default_discord_color_info() -> u32 {
+    3447003 // Blue (#3498DB)
+}
+
+fn default_discord_color_warning() -> u32 {
+    16776960 // Yellow (#FFFF00)
+}
+
+fn default_discord_color_critical() -> u32 {
+    15158332 // Red (#E74C3C)
+}
+
+fn default_discord_username() -> String {
+    "Flowpilot".into()
+}
+
+impl Default for DiscordConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            webhook_url: None,
+            color_info: default_discord_color_info(),
+            color_warning: default_discord_color_warning(),
+            color_critical: default_discord_color_critical(),
+            mention_on_critical: None,
+            username: default_discord_username(),
+            avatar_url: None,
+        }
+    }
+}
+
+/// Configuration for Slack webhook notifications.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SlackConfig {
+    /// Whether Slack notifications are active.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Slack incoming webhook URL.
+    pub webhook_url: Option<String>,
+    /// Channel override (optional, webhook default used if not set).
+    pub channel: Option<String>,
+    /// Bot username shown in Slack.
+    #[serde(default = "default_slack_username")]
+    pub username: String,
+    /// Emoji icon for the bot.
+    #[serde(default = "default_slack_icon_emoji")]
+    pub icon_emoji: String,
+    /// Whether to use @channel on critical alerts.
+    #[serde(default)]
+    pub mention_channel_on_critical: bool,
+}
+
+fn default_slack_username() -> String {
+    "Flowpilot".into()
+}
+
+fn default_slack_icon_emoji() -> String {
+    ":chart_with_upwards_trend:".into()
+}
+
+impl Default for SlackConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            webhook_url: None,
+            channel: None,
+            username: default_slack_username(),
+            icon_emoji: default_slack_icon_emoji(),
+            mention_channel_on_critical: false,
+        }
+    }
+}
+
+/// Preset webhook formats for common integrations.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WebhookPreset {
+    /// PagerDuty Events API v2.
+    PagerDuty,
+    /// Datadog Events API.
+    Datadog,
+    /// Custom JSON payload using template.
+    #[default]
+    Custom,
+}
+
+/// Severity filter for webhook routing.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum WebhookSeverityFilter {
+    #[default]
+    Info,
+    Warning,
+    Critical,
+}
+
+/// Configuration for generic webhook notifications.
+#[derive(Debug, Clone, Deserialize)]
+pub struct WebhookConfig {
+    /// Whether this webhook is active.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Webhook endpoint URL.
+    pub url: Option<String>,
+    /// Preset format to use.
+    #[serde(default)]
+    pub preset: WebhookPreset,
+    /// PagerDuty routing key (required for PagerDuty preset).
+    pub routing_key: Option<String>,
+    /// Datadog API key (required for Datadog preset).
+    pub api_key: Option<String>,
+    /// Custom HTTP headers.
+    #[serde(default)]
+    pub headers: std::collections::HashMap<String, String>,
+    /// Custom JSON template for Custom preset.
+    pub template: Option<String>,
+    /// Minimum severity to trigger this webhook.
+    #[serde(default)]
+    pub min_severity: WebhookSeverityFilter,
+    /// Source identifier for the alert.
+    #[serde(default = "default_webhook_source")]
+    pub source: String,
+}
+
+fn default_webhook_source() -> String {
+    "flowpilot".into()
+}
+
+impl Default for WebhookConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: None,
+            preset: WebhookPreset::Custom,
+            routing_key: None,
+            api_key: None,
+            headers: std::collections::HashMap::new(),
+            template: None,
+            min_severity: WebhookSeverityFilter::Info,
+            source: default_webhook_source(),
+        }
+    }
+}
+
+/// Configuration for all notification channels.
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct NotificationsConfig {
+    /// Discord webhook configuration.
+    #[serde(default)]
+    pub discord: DiscordConfig,
+    /// Slack webhook configuration.
+    #[serde(default)]
+    pub slack: SlackConfig,
+    /// Generic webhooks (PagerDuty, Datadog, custom).
+    #[serde(default)]
+    pub webhooks: Vec<WebhookConfig>,
+}
+
+/// Configuration for centralized exchange (CEX) connections.
+///
+/// Used for grid trading strategies that execute on centralized exchanges.
+/// Currently supports Crypto.com Exchange API.
+///
+/// ## Parameters
+/// - `api_key`: Exchange API key. Required.
+/// - `secret_key`: Exchange API secret. Required.
+/// - `testnet`: Use testnet/sandbox environment. Default: false.
+/// - `recv_window`: Request validity window in milliseconds. Default: 5000.
+/// - `base_url`: REST API base URL. Default: Crypto.com production.
+/// - `ws_url`: WebSocket URL for market data. Default: Crypto.com production.
+///
+/// ## Security
+/// - Store credentials in .env file and use interpolation: "${CEX_API_KEY}"
+/// - Never commit API keys to version control
+///
+/// ## Example TOML
+/// ```toml
+/// [cex]
+/// api_key = "${CEX_API_KEY}"
+/// secret_key = "${CEX_SECRET_KEY}"
+/// testnet = false
+/// recv_window = 5000
+/// ```
 #[derive(Debug, Clone, Deserialize)]
 pub struct CexConfig {
+    /// Exchange API key for authentication.
+    /// Use environment variable interpolation: "${CEX_API_KEY}".
     pub api_key: String,
+    /// Exchange API secret for request signing.
+    /// Use environment variable interpolation: "${CEX_SECRET_KEY}".
     pub secret_key: String,
+    /// Whether to use testnet/sandbox environment.
+    /// Default: false (production).
     #[serde(default)]
     pub testnet: bool,
+    /// Request validity window in milliseconds.
+    /// Requests older than this are rejected. Default: 5000ms.
     #[serde(default = "default_recv_window")]
     pub recv_window: u64,
+    /// REST API base URL.
+    /// Default: "https://api.crypto.com/exchange/v1".
     #[serde(default = "default_base_url")]
     pub base_url: String,
+    /// WebSocket URL for real-time market data.
+    /// Default: "wss://stream.crypto.com/exchange/v1/market".
     #[serde(default = "default_ws_url")]
     pub ws_url: String,
 }
@@ -211,13 +849,125 @@ fn default_ws_url() -> String {
     "wss://stream.crypto.com/exchange/v1/market".into()
 }
 
+/// Configuration for the web server (REST API + WebSocket).
+///
+/// Enables HTTP API and real-time WebSocket connections for external integrations.
+///
+/// ## Parameters
+/// - `host`: Host address to bind to. Default: "127.0.0.1".
+/// - `port`: Port to listen on. Default: 8080.
+/// - `jwt_secret`: Secret key for JWT token signing/verification. Required for auth.
+/// - `token_expiry_secs`: JWT token expiry duration in seconds. Default: 3600.
+/// - `cors_enabled`: Enable CORS for cross-origin requests. Default: true.
+///
+/// ## Security
+/// - Use a strong, random jwt_secret in production
+/// - Store jwt_secret in .env and use interpolation: "${JWT_SECRET}"
+/// - Consider binding to 127.0.0.1 and using a reverse proxy for production
+///
+/// ## Example TOML
+/// ```toml
+/// [web]
+/// host = "127.0.0.1"
+/// port = 8080
+/// jwt_secret = "${JWT_SECRET}"
+/// token_expiry_secs = 3600
+/// cors_enabled = true
+/// ```
+#[derive(Debug, Clone, Deserialize)]
+pub struct WebConfig {
+    /// Host address to bind to.
+    /// Default: "127.0.0.1" (localhost only).
+    #[serde(default = "default_web_host")]
+    pub host: String,
+    /// Port to listen on.
+    /// Default: 8080.
+    #[serde(default = "default_web_port")]
+    pub port: u16,
+    /// JWT secret for token signing/verification.
+    /// Use a strong, random string in production.
+    pub jwt_secret: Option<String>,
+    /// Token expiry duration in seconds.
+    /// Default: 3600 (1 hour).
+    #[serde(default = "default_token_expiry")]
+    pub token_expiry_secs: u64,
+    /// Enable CORS for cross-origin requests.
+    /// Default: true (for development convenience).
+    #[serde(default = "default_cors_enabled")]
+    pub cors_enabled: bool,
+}
+
+fn default_web_host() -> String {
+    "127.0.0.1".into()
+}
+
+fn default_web_port() -> u16 {
+    8080
+}
+
+fn default_token_expiry() -> u64 {
+    3600
+}
+
+fn default_cors_enabled() -> bool {
+    true
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self {
+            host: default_web_host(),
+            port: default_web_port(),
+            jwt_secret: None,
+            token_expiry_secs: default_token_expiry(),
+            cors_enabled: default_cors_enabled(),
+        }
+    }
+}
+
+/// Configuration for Solana blockchain connection.
+///
+/// Required for arbitrage and LP strategies that operate on Solana DEXes.
+/// Includes RPC endpoints, wallet keypair, and Jito integration.
+///
+/// ## Parameters
+/// - `rpc_url`: Solana RPC endpoint URL. Required.
+/// - `ws_url`: WebSocket URL for subscriptions. Optional; derived from rpc_url if omitted.
+/// - `keypair_path`: Path to wallet keypair JSON file. Required.
+/// - `jito_block_engine_url`: Jito block engine URL. Default: mainnet.
+/// - `commitment`: Transaction commitment level. Default: "confirmed".
+///
+/// ## Security
+/// - Never commit keypair files to version control
+/// - Use appropriate file permissions (chmod 600) on keypair files
+///
+/// ## Example TOML
+/// ```toml
+/// [solana]
+/// rpc_url = "https://api.mainnet-beta.solana.com"
+/// ws_url = "wss://api.mainnet-beta.solana.com"
+/// keypair_path = "/path/to/keypair.json"
+/// commitment = "confirmed"
+/// jito_block_engine_url = "https://mainnet.block-engine.jito.wtf"
+/// ```
 #[derive(Debug, Deserialize)]
 pub struct SolanaConfig {
+    /// Solana RPC endpoint URL.
+    /// Use a reliable RPC provider for production (Helius, Triton, etc.).
     pub rpc_url: String,
+    /// WebSocket URL for real-time subscriptions.
+    /// If omitted, derived from rpc_url by replacing https with wss.
     pub ws_url: Option<String>,
+    /// Path to the wallet keypair JSON file.
+    /// This wallet will sign and pay for all transactions.
     pub keypair_path: String,
+    /// Jito block engine URL for MEV-protected transactions.
+    /// Default: "https://mainnet.block-engine.jito.wtf".
     #[serde(default = "default_jito_url")]
     pub jito_block_engine_url: String,
+    /// Transaction commitment level.
+    /// Options: "processed", "confirmed", "finalized".
+    /// Default: "confirmed" (good balance of speed and reliability).
     #[serde(default = "default_commitment")]
     pub commitment: String,
 }
@@ -292,7 +1042,9 @@ impl AppConfig {
                 ));
             }
             if grid.grid_count < 2 {
-                return Err(FlowpilotError::Config("grid_count must be at least 2".into()));
+                return Err(FlowpilotError::Config(
+                    "grid_count must be at least 2".into(),
+                ));
             }
             if grid.total_investment <= Decimal::ZERO {
                 return Err(FlowpilotError::Config(
@@ -314,9 +1066,7 @@ impl AppConfig {
             && lp.enabled
         {
             if lp.pool_address.is_empty() {
-                return Err(FlowpilotError::Config(
-                    "lp requires a pool_address".into(),
-                ));
+                return Err(FlowpilotError::Config("lp requires a pool_address".into()));
             }
             if lp.token_a_mint.is_empty() || lp.token_b_mint.is_empty() {
                 return Err(FlowpilotError::Config(
@@ -336,6 +1086,33 @@ impl AppConfig {
             if lp.max_slippage_bps > 1000 {
                 return Err(FlowpilotError::Config(
                     "lp max_slippage_bps cannot exceed 1000 (10%)".into(),
+                ));
+            }
+        }
+
+        if let Some(dca) = &self.dca
+            && dca.enabled
+        {
+            if dca.purchase_amount <= Decimal::ZERO {
+                return Err(FlowpilotError::Config(
+                    "dca purchase_amount must be positive".into(),
+                ));
+            }
+            if dca.interval_secs < 60 {
+                return Err(FlowpilotError::Config(
+                    "dca interval_secs must be at least 60".into(),
+                ));
+            }
+            if dca.total_budget < dca.purchase_amount {
+                return Err(FlowpilotError::Config(
+                    "dca total_budget must be >= purchase_amount".into(),
+                ));
+            }
+            if let (Some(min), Some(max)) = (dca.min_price, dca.max_price)
+                && min >= max
+            {
+                return Err(FlowpilotError::Config(
+                    "dca min_price must be less than max_price".into(),
                 ));
             }
         }
