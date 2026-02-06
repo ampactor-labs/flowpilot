@@ -1,0 +1,49 @@
+[package]
+name = "flowpilot-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Axum web server with REST API and WebSocket for flowpilot"
+
+[dependencies]
+# Internal crates
+flowpilot-core = { workspace = true }
+flowpilot-api = { workspace = true }
+
+# Web framework
+axum = { version = "0.8", features = ["ws", "macros"] }
+axum-extra = { version = "0.10", features = ["typed-header"] }
+tower = { version = "0.5", features = ["util", "timeout"] }
+tower-http = { version = "0.6", features = ["cors", "trace", "request-id", "util"] }
+
+# Async runtime
+tokio = { workspace = true }
+async-trait = { workspace = true }
+futures = { workspace = true }
+
+# Serialization
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# JWT authentication
+jsonwebtoken = "9"
+
+# Decimal math
+rust_decimal = { workspace = true }
+
+# Error handling
+thiserror = { workspace = true }
+
+# Logging
+tracing = { workspace = true }
+
+# Time
+chrono = { workspace = true }
+
+# UUID
+uuid = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+rust_decimal_macros = { workspace = true }
+mockall = { workspace = true }
