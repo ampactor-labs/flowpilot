@@ -1,0 +1,22 @@
+[package]
+name = "flowpilot-dca"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+flowpilot-core = { workspace = true }
+flowpilot-solana = { workspace = true }
+tokio = { workspace = true }
+async-trait = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rust_decimal = { workspace = true }
+rust_decimal_macros = { workspace = true }
+tracing = { workspace = true }
+chrono = { workspace = true }
+thiserror = { workspace = true }
+solana-sdk = { workspace = true }
+
+[dev-dependencies]
+mockall = { workspace = true }
