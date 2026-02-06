@@ -3,7 +3,7 @@ set -uo pipefail
 # NOTE: no `set -e` — we handle errors explicitly to avoid issues with
 # arithmetic increments, grep no-match exit codes, and expected failures.
 
-# arbgrid soak test — run paper trading on testnet for an extended period
+# flowpilot soak test — run paper trading on testnet for an extended period
 # Captures periodic status snapshots so you can review performance later.
 #
 # Usage:
@@ -106,7 +106,7 @@ generate_summary() {
     actual_hours=$(echo "scale=1; ($end_time - $START_TIME) / 3600" | bc 2>/dev/null || echo "?")
 
     {
-        echo "arbgrid soak test results"
+        echo "flowpilot soak test results"
         echo "========================="
         echo "Run ID:     $RUN_ID"
         echo "Started:    $(date -d "@$START_TIME" 2>/dev/null || date -r "$START_TIME" 2>/dev/null || echo "$START_TIME")"
@@ -117,7 +117,7 @@ generate_summary() {
         echo "Snapshots:  $SNAPSHOT_COUNT"
         echo ""
         echo "── Final Status ──"
-        cargo run --release -p arbgrid-bot -- status --db "$DB_PATH" 2>&1 || echo "(status query failed — no trades recorded?)"
+        cargo run --release -p flowpilot -- status --db "$DB_PATH" 2>&1 || echo "(status query failed — no trades recorded?)"
         echo ""
         echo "── Bot Log Stats ──"
         echo "Log file:    $BOT_LOG"
@@ -198,7 +198,7 @@ fi
 
 # Quick build check
 info "Building (release)..."
-if ! cargo build --release -p arbgrid-bot 2>&1; then
+if ! cargo build --release -p flowpilot 2>&1; then
     error "Build failed, aborting."
     exit 1
 fi
@@ -214,7 +214,7 @@ info "Start:  $(date)"
 info "End:    $(date -d "@$END_TIME" 2>/dev/null || date -r "$END_TIME" 2>/dev/null || echo "~$(date -d "+${HOURS} hours" '+%H:%M' 2>/dev/null || echo "in ${HOURS}h")")"
 
 # Launch bot in background, logging to file
-cargo run --release -p arbgrid-bot -- run \
+cargo run --release -p flowpilot -- run \
     --config "$CONFIG" \
     --paper \
     --strategy "$STRATEGY" \
@@ -268,7 +268,7 @@ while true; do
 
     {
         echo "──── Snapshot #${SNAPSHOT_COUNT} at $(date) (${ELAPSED_H}h elapsed) ────"
-        cargo run --release -p arbgrid-bot -- status --db "$DB_PATH" 2>&1 || echo "(status query failed)"
+        cargo run --release -p flowpilot -- status --db "$DB_PATH" 2>&1 || echo "(status query failed)"
         echo ""
     } | tee -a "$SNAPSHOTS"
 

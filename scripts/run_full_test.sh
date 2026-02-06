@@ -2,7 +2,7 @@
 set -uo pipefail
 # NOTE: no `set -e` — we handle errors explicitly per-test.
 
-# Automated validation test suite for arbgrid
+# Automated validation test suite for flowpilot
 # Runs every deterministic test from the TESTING_WALKTHROUGH.md
 # Usage: ./scripts/run_full_test.sh 2>&1 | tee test_results.log
 
@@ -134,7 +134,7 @@ heading "3. CLI Help & Discovery"
 
 for subcmd in "" "run" "status" "backtest"; do
     label="${subcmd:-top-level}"
-    args=(cargo run -p arbgrid-bot --)
+    args=(cargo run -p flowpilot --)
     [ -n "$subcmd" ] && args+=("$subcmd")
     args+=(--help)
 
@@ -150,7 +150,7 @@ done
 heading "4. Config Validation & Error Cases"
 
 # 4.1 Missing config file
-expect_fail cargo run -p arbgrid-bot -- run --config nonexistent.toml
+expect_fail cargo run -p flowpilot -- run --config nonexistent.toml
 if echo "$REPLY" | grep -q "failed to read config file"; then
     pass "4.1 Missing config file error"
 else
@@ -161,7 +161,7 @@ fi
 # 4.2 Invalid TOML
 BAD_TOML=$(mktemp "$PROJECT_DIR/config/bad_XXXXXX.toml")
 echo 'this is not valid [toml' > "$BAD_TOML"
-expect_fail cargo run -p arbgrid-bot -- run --config "$BAD_TOML"
+expect_fail cargo run -p flowpilot -- run --config "$BAD_TOML"
 rm -f "$BAD_TOML"
 if echo "$REPLY" | grep -qi "toml\|parse\|expected"; then
     pass "4.2 Invalid TOML error"
@@ -174,7 +174,7 @@ fi
 if [ -f "$PROJECT_DIR/.env" ]; then
     mv "$PROJECT_DIR/.env" "$PROJECT_DIR/.env.test_bak"
     REPLY=$(env -u CEX_API_KEY -u CEX_SECRET_KEY -u TELEGRAM_BOT_TOKEN -u TELEGRAM_CHAT_ID -u SOLANA_KEYPAIR_PATH \
-        cargo run -p arbgrid-bot -- run --config config/default.toml 2>&1) || true
+        cargo run -p flowpilot -- run --config config/default.toml 2>&1) || true
     mv "$PROJECT_DIR/.env.test_bak" "$PROJECT_DIR/.env"
     if echo "$REPLY" | grep -q "missing environment variable"; then
         pass "4.3 Missing .env error"
@@ -189,7 +189,7 @@ fi
 # 4.4 grid_count < 2
 TEST_CFG=$(mktemp "$PROJECT_DIR/config/test_XXXXXX.toml")
 sed 's/grid_count = 10/grid_count = 1/' config/paper.toml > "$TEST_CFG"
-expect_fail cargo run -p arbgrid-bot -- run --config "$TEST_CFG" --paper
+expect_fail cargo run -p flowpilot -- run --config "$TEST_CFG" --paper
 rm -f "$TEST_CFG"
 if echo "$REPLY" | grep -q "grid_count must be at least 2"; then
     pass "4.4 grid_count < 2 rejected"
@@ -201,7 +201,7 @@ fi
 # 4.5 upper_price < lower_price
 TEST_CFG=$(mktemp "$PROJECT_DIR/config/test_XXXXXX.toml")
 sed 's/upper_price = "52000"/upper_price = "40000"/' config/paper.toml > "$TEST_CFG"
-expect_fail cargo run -p arbgrid-bot -- run --config "$TEST_CFG" --paper
+expect_fail cargo run -p flowpilot -- run --config "$TEST_CFG" --paper
 rm -f "$TEST_CFG"
 if echo "$REPLY" | grep -q "lower_price must be less than upper_price"; then
     pass "4.5 upper < lower rejected"
@@ -213,7 +213,7 @@ fi
 # 4.6 max_drawdown_pct > 100
 TEST_CFG=$(mktemp "$PROJECT_DIR/config/test_XXXXXX.toml")
 sed 's/max_drawdown_pct = "20"/max_drawdown_pct = "150"/' config/paper.toml > "$TEST_CFG"
-expect_fail cargo run -p arbgrid-bot -- run --config "$TEST_CFG" --paper
+expect_fail cargo run -p flowpilot -- run --config "$TEST_CFG" --paper
 rm -f "$TEST_CFG"
 if echo "$REPLY" | grep -q "max_drawdown_pct must be between 0 and 100"; then
     pass "4.6 max_drawdown_pct > 100 rejected"
@@ -225,7 +225,7 @@ fi
 # 4.7 max_drawdown_pct = 0
 TEST_CFG=$(mktemp "$PROJECT_DIR/config/test_XXXXXX.toml")
 sed 's/max_drawdown_pct = "20"/max_drawdown_pct = "0"/' config/paper.toml > "$TEST_CFG"
-expect_fail cargo run -p arbgrid-bot -- run --config "$TEST_CFG" --paper
+expect_fail cargo run -p flowpilot -- run --config "$TEST_CFG" --paper
 rm -f "$TEST_CFG"
 if echo "$REPLY" | grep -q "max_drawdown_pct must be between 0 and 100"; then
     pass "4.7 max_drawdown_pct = 0 rejected"
@@ -239,7 +239,7 @@ TEST_CFG=$(mktemp "$PROJECT_DIR/config/test_XXXXXX.toml")
 sed 's/grid_count = 10/grid_count = 3/' config/paper.toml > "$TEST_CFG"
 # Run bot in background, capture output, kill after a few seconds
 BOT_OUT=$(mktemp)
-cargo run -p arbgrid-bot -- run --config "$TEST_CFG" --paper --strategy grid \
+cargo run -p flowpilot -- run --config "$TEST_CFG" --paper --strategy grid \
     >"$BOT_OUT" 2>&1 &
 BOT_PID=$!
 sleep 4
@@ -290,7 +290,7 @@ timestamp,price
 2024-01-01T23:00:00Z,50000
 CSV
 
-output=$(cargo run -p arbgrid-bot -- backtest --config config/default.toml --prices "$PRICES_CSV" 2>&1) || true
+output=$(cargo run -p flowpilot -- backtest --config config/default.toml --prices "$PRICES_CSV" 2>&1) || true
 if echo "$output" | grep -q "=== backtest results ==="; then
     pass "9.1 Backtest valid CSV"
     echo "$output" | grep -E "(Total P&L|Round trips|Buy fills|Sell fills|Max unrealized|Final holdings)" | while read -r line; do
@@ -305,7 +305,7 @@ rm -f "$PRICES_CSV"
 # 9.3 Empty CSV
 EMPTY_CSV=$(mktemp "$PROJECT_DIR/empty_XXXXXX.csv")
 echo "timestamp,price" > "$EMPTY_CSV"
-expect_fail cargo run -p arbgrid-bot -- backtest --config config/default.toml --prices "$EMPTY_CSV"
+expect_fail cargo run -p flowpilot -- backtest --config config/default.toml --prices "$EMPTY_CSV"
 rm -f "$EMPTY_CSV"
 if echo "$REPLY" | grep -q "no price data found"; then
     pass "9.3 Backtest empty CSV"
@@ -320,7 +320,7 @@ cat > "$BAD_CSV" <<'CSV'
 timestamp,price
 2024-01-01T00:00:00Z
 CSV
-expect_fail cargo run -p arbgrid-bot -- backtest --config config/default.toml --prices "$BAD_CSV"
+expect_fail cargo run -p flowpilot -- backtest --config config/default.toml --prices "$BAD_CSV"
 rm -f "$BAD_CSV"
 if echo "$REPLY" | grep -q "expected 'timestamp,price'"; then
     pass "9.4 Backtest malformed CSV"
@@ -330,7 +330,7 @@ else
 fi
 
 # 9.5 Missing file
-expect_fail cargo run -p arbgrid-bot -- backtest --config config/default.toml --prices nonexistent.csv
+expect_fail cargo run -p flowpilot -- backtest --config config/default.toml --prices nonexistent.csv
 if echo "$REPLY" | grep -q "failed to read prices CSV"; then
     pass "9.5 Backtest missing file"
 else
@@ -346,7 +346,7 @@ heading "13. Environment Variable Overrides"
 TEST_CFG=$(mktemp "$PROJECT_DIR/config/test_XXXXXX.toml")
 sed 's/mode = "paper"/mode = "live"/' config/paper.toml > "$TEST_CFG"
 BOT_OUT=$(mktemp)
-cargo run -p arbgrid-bot -- run --config "$TEST_CFG" --paper --strategy grid \
+cargo run -p flowpilot -- run --config "$TEST_CFG" --paper --strategy grid \
     >"$BOT_OUT" 2>&1 &
 BOT_PID=$!
 sleep 4

@@ -1,4 +1,4 @@
-# arbgrid Manual Testing Walkthrough
+# flowpilot Manual Testing Walkthrough
 
 Step-by-step guide for manually verifying every CLI command, feature, and config option.
 
@@ -40,7 +40,7 @@ Minimum required: stable Rust (edition 2021). The setup script will abort if `ca
 cargo build --workspace
 ```
 
-**Expected:** compiles with zero errors. All crates (`arbgrid-core`, `arbgrid-grid`, `arbgrid-arb`, `arbgrid-exchange`, `arbgrid-paper`, `arbgrid-pnl`, `arbgrid-risk`, `arbgrid-notify`, `arbgrid-solana`, `arbgrid-bot`) build successfully.
+**Expected:** compiles with zero errors. All crates (`flowpilot-core`, `flowpilot-grid`, `flowpilot-arb`, `flowpilot-exchange`, `flowpilot-paper`, `flowpilot-pnl`, `flowpilot-risk`, `flowpilot-notify`, `flowpilot-solana`, `flowpilot`) build successfully.
 
 ### 1.3 Run tests
 
@@ -92,7 +92,7 @@ The script walks through these steps:
 | Check | How to verify |
 |---|---|
 | `.env` file created | `cat .env` — should contain `CEX_API_KEY`, `CEX_SECRET_KEY`, `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `SOLANA_KEYPAIR_PATH` |
-| Release binary built | `ls target/release/arbgrid-bot` |
+| Release binary built | `ls target/release/flowpilot` |
 | Tests passed | Script output shows `[+] All tests passed.` |
 
 ### 2.3 Re-running setup
@@ -111,7 +111,7 @@ If `.env` already exists the script prints:
 ### 3.1 Top-level help
 
 ```bash
-cargo run -p arbgrid-bot -- --help
+cargo run -p flowpilot -- --help
 ```
 
 **Expected output (structure):**
@@ -119,7 +119,7 @@ cargo run -p arbgrid-bot -- --help
 ```
 Automated grid & arbitrage crypto trading bot
 
-Usage: arbgrid-bot <COMMAND>
+Usage: flowpilot <COMMAND>
 
 Commands:
   run       Run the trading bot
@@ -134,7 +134,7 @@ Options:
 ### 3.2 Run subcommand help
 
 ```bash
-cargo run -p arbgrid-bot -- run --help
+cargo run -p flowpilot -- run --help
 ```
 
 **Expected flags:**
@@ -148,19 +148,19 @@ cargo run -p arbgrid-bot -- run --help
 ### 3.3 Status subcommand help
 
 ```bash
-cargo run -p arbgrid-bot -- status --help
+cargo run -p flowpilot -- status --help
 ```
 
 **Expected flags:**
 
 | Flag | Default | Description |
 |---|---|---|
-| `--db <DB>` | `data/arbgrid.db` | Path to SQLite database file |
+| `--db <DB>` | `data/flowpilot.db` | Path to SQLite database file |
 
 ### 3.4 Backtest subcommand help
 
 ```bash
-cargo run -p arbgrid-bot -- backtest --help
+cargo run -p flowpilot -- backtest --help
 ```
 
 **Expected flags:**
@@ -181,7 +181,7 @@ Each test uses a deliberately broken config. Create a temporary test config and 
 ### 4.1 Missing config file
 
 ```bash
-cargo run -p arbgrid-bot -- run --config nonexistent.toml
+cargo run -p flowpilot -- run --config nonexistent.toml
 ```
 
 **Expected error:**
@@ -199,7 +199,7 @@ this is not valid [toml
 ```
 
 ```bash
-cargo run -p arbgrid-bot -- run --config config/bad.toml
+cargo run -p flowpilot -- run --config config/bad.toml
 ```
 
 **Expected:** TOML parse error with line/column information.
@@ -211,7 +211,7 @@ Remove or rename `.env`, then run with the default config that references `${CEX
 ```bash
 mv .env .env.bak
 env -u CEX_API_KEY -u CEX_SECRET_KEY -u TELEGRAM_BOT_TOKEN -u TELEGRAM_CHAT_ID -u SOLANA_KEYPAIR_PATH \
-    cargo run -p arbgrid-bot -- run --config config/default.toml
+    cargo run -p flowpilot -- run --config config/default.toml
 mv .env.bak .env
 ```
 
@@ -238,7 +238,7 @@ Create `config/test_grid_count.toml` (copy of paper.toml with `grid_count = 1`):
 
 ```bash
 sed 's/grid_count = 10/grid_count = 1/' config/paper.toml > config/test_grid_count.toml
-cargo run -p arbgrid-bot -- run --config config/test_grid_count.toml --paper
+cargo run -p flowpilot -- run --config config/test_grid_count.toml --paper
 rm config/test_grid_count.toml
 ```
 
@@ -254,7 +254,7 @@ Create a config with `upper_price = "40000"` and `lower_price = "48000"`:
 
 ```bash
 sed 's/upper_price = "52000"/upper_price = "40000"/' config/paper.toml > config/test_prices.toml
-cargo run -p arbgrid-bot -- run --config config/test_prices.toml --paper
+cargo run -p flowpilot -- run --config config/test_prices.toml --paper
 rm config/test_prices.toml
 ```
 
@@ -270,7 +270,7 @@ Create a config with `max_drawdown_pct = "150"`:
 
 ```bash
 sed 's/max_drawdown_pct = "20"/max_drawdown_pct = "150"/' config/paper.toml > config/test_drawdown.toml
-cargo run -p arbgrid-bot -- run --config config/test_drawdown.toml --paper
+cargo run -p flowpilot -- run --config config/test_drawdown.toml --paper
 rm config/test_drawdown.toml
 ```
 
@@ -286,7 +286,7 @@ The validation uses `<=` (strictly greater than 0 is required), so 0 is rejected
 
 ```bash
 sed 's/max_drawdown_pct = "20"/max_drawdown_pct = "0"/' config/paper.toml > config/test_dd_zero.toml
-cargo run -p arbgrid-bot -- run --config config/test_dd_zero.toml --paper
+cargo run -p flowpilot -- run --config config/test_dd_zero.toml --paper
 rm config/test_dd_zero.toml
 ```
 
@@ -302,7 +302,7 @@ max_drawdown_pct must be between 0 and 100
 
 ```bash
 sed 's/grid_count = 10/grid_count = 3/' config/paper.toml > config/test_low_grid.toml
-cargo run -p arbgrid-bot -- run --config config/test_low_grid.toml --paper
+cargo run -p flowpilot -- run --config config/test_low_grid.toml --paper
 ```
 
 **Expected stderr warning (non-fatal — bot still starts):**
@@ -320,7 +320,7 @@ Clean up: `rm config/test_low_grid.toml`
 ### 5.1 Start grid-only paper trading
 
 ```bash
-cargo run -p arbgrid-bot -- run --config config/paper.toml --paper --strategy grid
+cargo run -p flowpilot -- run --config config/paper.toml --paper --strategy grid
 ```
 
 ### 5.2 Verify startup log sequence
@@ -330,18 +330,18 @@ cargo run -p arbgrid-bot -- run --config config/paper.toml --paper --strategy gr
 The following log lines should appear in order:
 
 ```
-INFO  arbgrid_bot: arbgrid-bot starting  mode=Paper config_path="config/paper.toml"
-INFO  arbgrid_bot: --- startup summary ---
-INFO  arbgrid_bot: strategy enabled: grid  pair="BTC/USDT" range="48000..52000" levels=10 investment=200
-INFO  arbgrid_bot: risk limits  max_drawdown_pct=20 daily_loss_limit=100 max_open_orders=50
-INFO  arbgrid_bot: telegram notifications: disabled
-INFO  arbgrid_bot: --- end summary ---
-INFO  arbgrid_bot::orchestrator: starting orchestrator  mode=Paper
-WARN  arbgrid_bot::orchestrator: no telegram config - notifications disabled
-INFO  arbgrid_bot::orchestrator: trade store initialized  db_path="data/paper.db"
-INFO  arbgrid_bot::orchestrator: grid strategy enabled  pair="BTC/USDT"
-INFO  arbgrid_bot::orchestrator: initializing strategy  name=<strategy_name>
-INFO  arbgrid_bot::orchestrator: starting strategy  strategy=<strategy_name>
+INFO  flowpilot_bot: flowpilot starting  mode=Paper config_path="config/paper.toml"
+INFO  flowpilot_bot: --- startup summary ---
+INFO  flowpilot_bot: strategy enabled: grid  pair="BTC/USDT" range="48000..52000" levels=10 investment=200
+INFO  flowpilot_bot: risk limits  max_drawdown_pct=20 daily_loss_limit=100 max_open_orders=50
+INFO  flowpilot_bot: telegram notifications: disabled
+INFO  flowpilot_bot: --- end summary ---
+INFO  flowpilot_bot::orchestrator: starting orchestrator  mode=Paper
+WARN  flowpilot_bot::orchestrator: no telegram config - notifications disabled
+INFO  flowpilot_bot::orchestrator: trade store initialized  db_path="data/paper.db"
+INFO  flowpilot_bot::orchestrator: grid strategy enabled  pair="BTC/USDT"
+INFO  flowpilot_bot::orchestrator: initializing strategy  name=<strategy_name>
+INFO  flowpilot_bot::orchestrator: starting strategy  strategy=<strategy_name>
 ```
 
 ### 5.3 Verify graceful shutdown
@@ -349,10 +349,10 @@ INFO  arbgrid_bot::orchestrator: starting strategy  strategy=<strategy_name>
 Press **Ctrl+C** (sends SIGINT). Expected log lines:
 
 ```
-INFO  arbgrid_bot::orchestrator: received SIGINT, initiating graceful shutdown
-INFO  arbgrid_bot::orchestrator: strategy exited normally  strategy=<name>
-INFO  arbgrid_bot::orchestrator: tearing down strategy  strategy=<name>
-INFO  arbgrid_bot::orchestrator: all strategies stopped, orchestrator exiting
+INFO  flowpilot_bot::orchestrator: received SIGINT, initiating graceful shutdown
+INFO  flowpilot_bot::orchestrator: strategy exited normally  strategy=<name>
+INFO  flowpilot_bot::orchestrator: tearing down strategy  strategy=<name>
+INFO  flowpilot_bot::orchestrator: all strategies stopped, orchestrator exiting
 ```
 
 Process should exit with code 0.
@@ -366,13 +366,13 @@ Process should exit with code 0.
 Using the default `paper.toml` where arb is disabled:
 
 ```bash
-cargo run -p arbgrid-bot -- run --config config/paper.toml --paper --strategy arb
+cargo run -p flowpilot -- run --config config/paper.toml --paper --strategy arb
 ```
 
 **Expected:** since arb `enabled = false` in paper.toml, the bot logs:
 
 ```
-WARN  arbgrid_bot::orchestrator: no strategies enabled, nothing to do
+WARN  flowpilot_bot::orchestrator: no strategies enabled, nothing to do
 ```
 
 And exits cleanly.
@@ -388,14 +388,14 @@ cp config/paper.toml config/test_arb.toml
 Edit `config/test_arb.toml` — set `[arb]` section to `enabled = true` and add at least one token pair. Leave `[solana]` commented out.
 
 ```bash
-cargo run -p arbgrid-bot -- run --config config/test_arb.toml --paper --strategy arb
+cargo run -p flowpilot -- run --config config/test_arb.toml --paper --strategy arb
 ```
 
 **Expected warning:**
 
 ```
-WARN  arbgrid_bot::orchestrator: arb strategy enabled but no solana config
-WARN  arbgrid_bot::orchestrator: no strategies enabled, nothing to do
+WARN  flowpilot_bot::orchestrator: arb strategy enabled but no solana config
+WARN  flowpilot_bot::orchestrator: no strategies enabled, nothing to do
 ```
 
 Clean up: `rm config/test_arb.toml`
@@ -405,13 +405,13 @@ Clean up: `rm config/test_arb.toml`
 ## 7. Paper Trading — Both Strategies
 
 ```bash
-cargo run -p arbgrid-bot -- run --config config/paper.toml --paper --strategy both
+cargo run -p flowpilot -- run --config config/paper.toml --paper --strategy both
 ```
 
 **Expected:** with the default paper.toml (grid enabled, arb disabled), only the grid strategy starts. The startup summary shows:
 
 ```
-INFO  arbgrid_bot: strategy enabled: grid  pair="BTC/USDT" ...
+INFO  flowpilot_bot: strategy enabled: grid  pair="BTC/USDT" ...
 ```
 
 No arb strategy line appears because `arb.enabled = false`.
@@ -427,13 +427,13 @@ To test *both* strategies actually running, you need a config with both `[grid]`
 Run the bot in paper mode for a while to generate trades in `data/paper.db`, then:
 
 ```bash
-cargo run -p arbgrid-bot -- status --db data/paper.db
+cargo run -p flowpilot -- status --db data/paper.db
 ```
 
 **Expected output format:**
 
 ```
-=== arbgrid status ===
+=== flowpilot status ===
 Database:      data/paper.db
 Total trades:  <number>
 Realized P&L:  <decimal>
@@ -446,15 +446,15 @@ Win rate:      <percentage>%
 ### 8.2 Default database path
 
 ```bash
-cargo run -p arbgrid-bot -- status
+cargo run -p flowpilot -- status
 ```
 
-Uses the default path `data/arbgrid.db`.
+Uses the default path `data/flowpilot.db`.
 
 ### 8.3 Non-existent database
 
 ```bash
-cargo run -p arbgrid-bot -- status --db data/nonexistent.db
+cargo run -p flowpilot -- status --db data/nonexistent.db
 ```
 
 **Expected error:**
@@ -502,7 +502,7 @@ timestamp,price
 ### 9.2 Run backtest
 
 ```bash
-cargo run -p arbgrid-bot -- backtest --config config/default.toml --prices test_prices.csv
+cargo run -p flowpilot -- backtest --config config/default.toml --prices test_prices.csv
 ```
 
 **Expected output:**
@@ -527,7 +527,7 @@ timestamp,price
 ```
 
 ```bash
-cargo run -p arbgrid-bot -- backtest --config config/default.toml --prices empty.csv
+cargo run -p flowpilot -- backtest --config config/default.toml --prices empty.csv
 ```
 
 **Expected error:**
@@ -547,7 +547,7 @@ timestamp,price
 ```
 
 ```bash
-cargo run -p arbgrid-bot -- backtest --config config/default.toml --prices bad.csv
+cargo run -p flowpilot -- backtest --config config/default.toml --prices bad.csv
 ```
 
 **Expected errors (one of):**
@@ -558,7 +558,7 @@ cargo run -p arbgrid-bot -- backtest --config config/default.toml --prices bad.c
 ### 9.5 Missing prices file
 
 ```bash
-cargo run -p arbgrid-bot -- backtest --config config/default.toml --prices nonexistent.csv
+cargo run -p flowpilot -- backtest --config config/default.toml --prices nonexistent.csv
 ```
 
 **Expected error:**
@@ -622,15 +622,15 @@ daily_report_hour_utc = 0
 ### 10.4 Verify startup alert
 
 ```bash
-cargo run -p arbgrid-bot -- run --config config/default.toml --paper
+cargo run -p flowpilot -- run --config config/default.toml --paper
 ```
 
-**Expected in Telegram:** message with title **"Bot Starting"** and body `arbgrid-bot starting in Paper mode`.
+**Expected in Telegram:** message with title **"Bot Starting"** and body `flowpilot starting in Paper mode`.
 
 **Expected in logs:**
 
 ```
-INFO  arbgrid_bot: telegram notifications: enabled
+INFO  flowpilot_bot: telegram notifications: enabled
 ```
 
 ### 10.5 Verify shutdown alert
@@ -646,7 +646,7 @@ Press **Ctrl+C**.
 ### 11.1 Start any paper trading mode
 
 ```bash
-cargo run -p arbgrid-bot -- run --paper --strategy grid
+cargo run -p flowpilot -- run --paper --strategy grid
 ```
 
 ### 11.2 Send SIGINT
@@ -658,10 +658,10 @@ Press **Ctrl+C** once.
 The following log lines must appear in order:
 
 ```
-INFO  arbgrid_bot::orchestrator: received SIGINT, initiating graceful shutdown
-INFO  arbgrid_bot::orchestrator: strategy exited normally  strategy=<name>
-INFO  arbgrid_bot::orchestrator: tearing down strategy  strategy=<name>
-INFO  arbgrid_bot::orchestrator: all strategies stopped, orchestrator exiting
+INFO  flowpilot_bot::orchestrator: received SIGINT, initiating graceful shutdown
+INFO  flowpilot_bot::orchestrator: strategy exited normally  strategy=<name>
+INFO  flowpilot_bot::orchestrator: tearing down strategy  strategy=<name>
+INFO  flowpilot_bot::orchestrator: all strategies stopped, orchestrator exiting
 ```
 
 ### 11.4 Verify clean exit
@@ -680,17 +680,17 @@ echo $?
 ### 12.1 Prepare installation directory
 
 ```bash
-sudo mkdir -p /opt/arbgrid/data
-sudo useradd -r -s /usr/sbin/nologin arbgrid || true
-sudo chown -R arbgrid:arbgrid /opt/arbgrid
+sudo mkdir -p /opt/flowpilot/data
+sudo useradd -r -s /usr/sbin/nologin flowpilot || true
+sudo chown -R flowpilot:flowpilot /opt/flowpilot
 ```
 
-Copy the release binary, config, and .env to `/opt/arbgrid/`.
+Copy the release binary, config, and .env to `/opt/flowpilot/`.
 
 ### 12.2 Install the service
 
 ```bash
-sudo cp scripts/arbgrid.service /etc/systemd/system/
+sudo cp scripts/flowpilot.service /etc/systemd/system/
 sudo systemctl daemon-reload
 ```
 
@@ -698,19 +698,19 @@ Review the service file paths — key settings:
 
 | Directive | Value |
 |---|---|
-| `WorkingDirectory` | `/opt/arbgrid` |
-| `ExecStart` | `/opt/arbgrid/target/release/arbgrid-bot run --config /opt/arbgrid/config/default.toml` |
-| `EnvironmentFile` | `/opt/arbgrid/.env` |
-| `User` | `arbgrid` |
+| `WorkingDirectory` | `/opt/flowpilot` |
+| `ExecStart` | `/opt/flowpilot/target/release/flowpilot run --config /opt/flowpilot/config/default.toml` |
+| `EnvironmentFile` | `/opt/flowpilot/.env` |
+| `User` | `flowpilot` |
 | `KillSignal` | `SIGTERM` |
 | `TimeoutStopSec` | `30` |
-| `ReadWritePaths` | `/opt/arbgrid/data` |
+| `ReadWritePaths` | `/opt/flowpilot/data` |
 
 ### 12.3 Start and verify
 
 ```bash
-sudo systemctl start arbgrid-bot
-sudo systemctl status arbgrid-bot
+sudo systemctl start flowpilot
+sudo systemctl status flowpilot
 ```
 
 **Expected:** `Active: active (running)`.
@@ -718,14 +718,14 @@ sudo systemctl status arbgrid-bot
 Check logs:
 
 ```bash
-journalctl -u arbgrid-bot -f
+journalctl -u flowpilot -f
 ```
 
 ### 12.4 Stop and verify graceful shutdown
 
 ```bash
-sudo systemctl stop arbgrid-bot
-journalctl -u arbgrid-bot --since "1 minute ago"
+sudo systemctl stop flowpilot
+journalctl -u flowpilot --since "1 minute ago"
 ```
 
 **Expected:** the same graceful shutdown log sequence as in [Section 11](#11-graceful-shutdown).
@@ -733,7 +733,7 @@ journalctl -u arbgrid-bot --since "1 minute ago"
 ### 12.5 Enable on boot
 
 ```bash
-sudo systemctl enable arbgrid-bot
+sudo systemctl enable flowpilot
 ```
 
 ---
@@ -743,7 +743,7 @@ sudo systemctl enable arbgrid-bot
 ### 13.1 Override log level
 
 ```bash
-RUST_LOG=debug cargo run -p arbgrid-bot -- run --paper --strategy grid
+RUST_LOG=debug cargo run -p flowpilot -- run --paper --strategy grid
 ```
 
 **Expected:** significantly more verbose output. Debug-level log lines appear with module paths and detailed internal state.
@@ -754,13 +754,13 @@ Even if `config/default.toml` has `mode = "paper"`, explicitly test that the `--
 
 ```bash
 sed 's/mode = "paper"/mode = "live"/' config/paper.toml > config/test_override.toml
-cargo run -p arbgrid-bot -- run --config config/test_override.toml --paper --strategy grid
+cargo run -p flowpilot -- run --config config/test_override.toml --paper --strategy grid
 ```
 
 **Expected startup log:**
 
 ```
-INFO  arbgrid_bot: arbgrid-bot starting  mode=Paper ...
+INFO  flowpilot_bot: flowpilot starting  mode=Paper ...
 ```
 
 The mode should show `Paper`, not `Live`, confirming the `--paper` flag overrides the config.
@@ -781,10 +781,10 @@ Copy this table for manual tracking during a test run.
 | 1.4 | Clippy clean | `cargo clippy --workspace -- -D warnings` | |
 | 1.5 | Format check | `cargo fmt --all -- --check` | |
 | 2.1 | Setup script | `./scripts/setup.sh` | |
-| 3.1 | Top-level help | `cargo run -p arbgrid-bot -- --help` | |
-| 3.2 | Run help | `cargo run -p arbgrid-bot -- run --help` | |
-| 3.3 | Status help | `cargo run -p arbgrid-bot -- status --help` | |
-| 3.4 | Backtest help | `cargo run -p arbgrid-bot -- backtest --help` | |
+| 3.1 | Top-level help | `cargo run -p flowpilot -- --help` | |
+| 3.2 | Run help | `cargo run -p flowpilot -- run --help` | |
+| 3.3 | Status help | `cargo run -p flowpilot -- status --help` | |
+| 3.4 | Backtest help | `cargo run -p flowpilot -- backtest --help` | |
 | 4.1 | Missing config | `--config nonexistent.toml` | |
 | 4.2 | Invalid TOML | `--config config/bad.toml` | |
 | 4.3 | Missing .env | Remove `.env`, run default config | |
@@ -809,8 +809,8 @@ Copy this table for manual tracking during a test run.
 | 10.4 | Telegram start alert | Check Telegram | |
 | 10.5 | Telegram shutdown alert | Check Telegram after Ctrl+C | |
 | 11 | Graceful shutdown | Full shutdown log sequence | |
-| 12.3 | Systemd start | `systemctl start arbgrid-bot` | |
-| 12.4 | Systemd stop | `systemctl stop arbgrid-bot` | |
+| 12.3 | Systemd start | `systemctl start flowpilot` | |
+| 12.4 | Systemd stop | `systemctl stop flowpilot` | |
 | 13.1 | RUST_LOG override | `RUST_LOG=debug` | |
 | 13.2 | --paper overrides config | Config `mode="live"` + `--paper` | |
 
@@ -820,12 +820,12 @@ Copy this table for manual tracking during a test run.
 
 | File | Purpose |
 |---|---|
-| `bins/arbgrid-bot/src/cli.rs` | CLI definitions (commands, flags, defaults) |
-| `bins/arbgrid-bot/src/main.rs` | Startup banner, status, backtest implementations |
-| `bins/arbgrid-bot/src/orchestrator.rs` | Exchange creation, strategy spawning, shutdown |
-| `crates/arbgrid-core/src/config.rs` | Config validation rules |
+| `bins/flowpilot/src/cli.rs` | CLI definitions (commands, flags, defaults) |
+| `bins/flowpilot/src/main.rs` | Startup banner, status, backtest implementations |
+| `bins/flowpilot/src/orchestrator.rs` | Exchange creation, strategy spawning, shutdown |
+| `crates/flowpilot-core/src/config.rs` | Config validation rules |
 | `config/default.toml` | Default config values |
 | `config/paper.toml` | Paper trading config |
 | `scripts/setup.sh` | Interactive setup |
-| `scripts/arbgrid.service` | Systemd unit file |
+| `scripts/flowpilot.service` | Systemd unit file |
 | `.env.example` | Environment variable template |
