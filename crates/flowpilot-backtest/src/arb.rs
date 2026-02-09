@@ -393,6 +393,7 @@ mod tests {
             })
     }
 
+    #[allow(dead_code)]
     fn make_quotes(data: &[(&str, Decimal)]) -> Vec<DexQuote> {
         let base_time = Utc::now();
         data.iter()

@@ -271,7 +271,11 @@ impl MeteoraAdapter {
     /// Get the bin arrays needed for a swap based on the active bin and expected price movement.
     ///
     /// Returns a vector of bin array indices that need to be included in the swap instruction.
-    fn get_required_bin_array_indices(active_id: i32, is_x_to_y: bool, max_arrays: usize) -> Vec<i32> {
+    fn get_required_bin_array_indices(
+        active_id: i32,
+        is_x_to_y: bool,
+        max_arrays: usize,
+    ) -> Vec<i32> {
         let active_array_idx = Self::bin_id_to_array_index(active_id);
 
         let mut arrays = Vec::with_capacity(max_arrays);
@@ -314,19 +318,19 @@ impl MeteoraAdapter {
 
         // Build accounts vector according to Meteora DLMM swap instruction layout
         let mut accounts = vec![
-            AccountMeta::new(*lb_pair, false),             // lb_pair (writable)
-            AccountMeta::new_readonly(program_id, false),  // bin_array_bitmap_extension (optional, use program as placeholder)
-            AccountMeta::new(*reserve_x, false),           // reserve_x (writable)
-            AccountMeta::new(*reserve_y, false),           // reserve_y (writable)
-            AccountMeta::new(*user_token_in, false),       // user_token_in (writable)
-            AccountMeta::new(*user_token_out, false),      // user_token_out (writable)
+            AccountMeta::new(*lb_pair, false),            // lb_pair (writable)
+            AccountMeta::new_readonly(program_id, false), // bin_array_bitmap_extension (optional, use program as placeholder)
+            AccountMeta::new(*reserve_x, false),          // reserve_x (writable)
+            AccountMeta::new(*reserve_y, false),          // reserve_y (writable)
+            AccountMeta::new(*user_token_in, false),      // user_token_in (writable)
+            AccountMeta::new(*user_token_out, false),     // user_token_out (writable)
             AccountMeta::new_readonly(token_program, false), // token_x_program
             AccountMeta::new_readonly(token_program, false), // token_y_program
             AccountMeta::new_readonly(*user_pubkey, true), // user (signer)
-            AccountMeta::new_readonly(oracle, false),      // oracle
-            AccountMeta::new_readonly(program_id, false),  // host_fee_in (not used, pass program)
+            AccountMeta::new_readonly(oracle, false),     // oracle
+            AccountMeta::new_readonly(program_id, false), // host_fee_in (not used, pass program)
             AccountMeta::new_readonly(event_authority, false), // event_authority
-            AccountMeta::new_readonly(program_id, false),  // program
+            AccountMeta::new_readonly(program_id, false), // program
         ];
 
         // Add bin array accounts (writable) - these are traversed during the swap
@@ -494,9 +498,9 @@ impl DexAdapter for MeteoraAdapter {
         user_pubkey: &Pubkey,
     ) -> Result<Vec<Instruction>, FlowpilotError> {
         // Get pool address from quote
-        let pool_address = quote
-            .pool_address
-            .ok_or_else(|| FlowpilotError::TransactionFailed("quote missing pool address".into()))?;
+        let pool_address = quote.pool_address.ok_or_else(|| {
+            FlowpilotError::TransactionFailed("quote missing pool address".into())
+        })?;
 
         // Fetch current pool state
         let pool_state = self.get_dlmm_state(&pool_address).await?;

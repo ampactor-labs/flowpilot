@@ -63,10 +63,8 @@ fn derive_tick_array_pda(whirlpool: &Pubkey, start_tick_index: i32) -> Pubkey {
 
 /// Derive the oracle PDA for a given whirlpool.
 fn derive_oracle_pda(whirlpool: &Pubkey) -> Pubkey {
-    let (pda, _) = Pubkey::find_program_address(
-        &[b"oracle", whirlpool.as_ref()],
-        &whirlpool_program_id(),
-    );
+    let (pda, _) =
+        Pubkey::find_program_address(&[b"oracle", whirlpool.as_ref()], &whirlpool_program_id());
     pda
 }
 
@@ -207,9 +205,9 @@ impl DexAdapter for OrcaAdapter {
         quote: &DexQuote,
         user_pubkey: &Pubkey,
     ) -> Result<Vec<Instruction>, FlowpilotError> {
-        let pool_address = quote
-            .pool_address
-            .ok_or_else(|| FlowpilotError::TransactionFailed("quote missing pool address".into()))?;
+        let pool_address = quote.pool_address.ok_or_else(|| {
+            FlowpilotError::TransactionFailed("quote missing pool address".into())
+        })?;
 
         // Fetch pool state for account addresses
         let pool_state = self.client.get_pool_state(&pool_address).await?;
@@ -257,8 +255,9 @@ impl DexAdapter for OrcaAdapter {
 
         // Get program IDs
         let program_id = whirlpool_program_id();
-        let token_program = Pubkey::from_str(TOKEN_PROGRAM_ID)
-            .map_err(|e| FlowpilotError::TransactionFailed(format!("invalid token program: {e}")))?;
+        let token_program = Pubkey::from_str(TOKEN_PROGRAM_ID).map_err(|e| {
+            FlowpilotError::TransactionFailed(format!("invalid token program: {e}"))
+        })?;
 
         // Build instruction data
         // Format: discriminator (8) + amount (8) + other_amount_threshold (8) + sqrt_price_limit (16) + amount_specified_is_input (1) + a_to_b (1)

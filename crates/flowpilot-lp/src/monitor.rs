@@ -861,7 +861,7 @@ mod tests {
         let config = MonitorConfig::new("owner123");
         let mut monitor = PositionMonitor::new(config, reader);
 
-        let (tx, mut rx) = mpsc::channel(10);
+        let (tx, _rx) = mpsc::channel(10);
         let (checked, out_of_range) = monitor.check_once(&tx).await.unwrap();
 
         assert_eq!(checked, 1);

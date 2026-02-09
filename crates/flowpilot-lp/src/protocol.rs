@@ -4,7 +4,7 @@
 //! concentrated liquidity protocols (Orca Whirlpools, Raydium CLMM).
 
 use crate::orca::{OrcaClient, OrcaError, OrcaResult, PositionReader};
-use crate::raydium::{RaydiumClient, RAYDIUM_CLMM_PROGRAM_ID};
+use crate::raydium::{RAYDIUM_CLMM_PROGRAM_ID, RaydiumClient};
 use crate::types::{LPPosition, PoolInfo, Protocol};
 use async_trait::async_trait;
 use chrono::Utc;
@@ -771,10 +771,9 @@ impl LPProtocol for OrcaClient {
             )));
         }
 
-        let api_response: OrcaWhirlpoolListResponse = response
-            .json()
-            .await
-            .map_err(|e| OrcaError::Deserialization(format!("failed to parse Orca API response: {e}")))?;
+        let api_response: OrcaWhirlpoolListResponse = response.json().await.map_err(|e| {
+            OrcaError::Deserialization(format!("failed to parse Orca API response: {e}"))
+        })?;
 
         let now = Utc::now();
         let pools: Vec<PoolInfo> = api_response

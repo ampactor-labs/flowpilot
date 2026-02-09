@@ -130,8 +130,7 @@ async fn main() -> anyhow::Result<()> {
             ));
 
             // Create handlers
-            let lp_handler =
-                flowpilot_api::LiveLpHandler::new(protocol_client, wallet_address);
+            let lp_handler = flowpilot_api::LiveLpHandler::new(protocol_client, wallet_address);
 
             let grid_handler = flowpilot_api::LiveGridHandler::with_defaults();
 
@@ -156,9 +155,7 @@ async fn main() -> anyhow::Result<()> {
             let jwt_secret = web_config
                 .and_then(|c| c.jwt_secret.clone())
                 .unwrap_or_else(|| "change-me-in-production".to_string());
-            let token_expiry = web_config
-                .map(|c| c.token_expiry_secs)
-                .unwrap_or(3600);
+            let token_expiry = web_config.map(|c| c.token_expiry_secs).unwrap_or(3600);
             // CLI cors flag takes precedence
             let cors_enabled = cors;
 
@@ -659,10 +656,22 @@ fn run_tax_report(
     println!("Method:              {:?}", tax_method);
     println!("Disposals:           {}", report.disposals.len());
     println!();
-    println!("Short-Term Gains:    {}", report.short_term_gains.round_dp(2));
-    println!("Short-Term Losses:   {}", report.short_term_losses.round_dp(2));
-    println!("Long-Term Gains:     {}", report.long_term_gains.round_dp(2));
-    println!("Long-Term Losses:    {}", report.long_term_losses.round_dp(2));
+    println!(
+        "Short-Term Gains:    {}",
+        report.short_term_gains.round_dp(2)
+    );
+    println!(
+        "Short-Term Losses:   {}",
+        report.short_term_losses.round_dp(2)
+    );
+    println!(
+        "Long-Term Gains:     {}",
+        report.long_term_gains.round_dp(2)
+    );
+    println!(
+        "Long-Term Losses:    {}",
+        report.long_term_losses.round_dp(2)
+    );
     println!();
     println!("Net Gain/Loss:       {}", report.net_gain.round_dp(2));
     println!();

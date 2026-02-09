@@ -171,6 +171,7 @@ impl TestPoolBuilder {
         self
     }
 
+    #[allow(dead_code)]
     fn with_tick(mut self, tick: i32) -> Self {
         self.pool.current_tick = tick;
         self.pool.current_price = tick_to_price(tick);

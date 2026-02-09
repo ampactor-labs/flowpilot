@@ -17,7 +17,7 @@ use flowpilot_core::FlowpilotError;
 use flowpilot_solana::SolanaClient;
 
 use super::{DexAdapter, DexProtocol, DexQuote, PoolInfo, PoolState};
-use crate::raydium::{RaydiumClient, RAYDIUM_AMM_PROGRAM_ID, SERUM_PROGRAM_ID};
+use crate::raydium::{RAYDIUM_AMM_PROGRAM_ID, RaydiumClient, SERUM_PROGRAM_ID};
 
 /// Raydium AMM adapter.
 ///
@@ -374,8 +374,7 @@ mod tests {
         let out_amount: u64 = 100_000_000; // 100 USDC
         let slippage_bps: u32 = 50; // 0.5%
 
-        let slippage_multiplier =
-            Decimal::ONE - Decimal::from(slippage_bps) / Decimal::from(10000);
+        let slippage_multiplier = Decimal::ONE - Decimal::from(slippage_bps) / Decimal::from(10000);
         let min_amount_out: u64 = (Decimal::from(out_amount) * slippage_multiplier)
             .try_into()
             .unwrap();

@@ -2132,16 +2132,14 @@ mod tests {
     #[test]
     fn test_derive_position_pda() {
         let mint = Pubkey::new_unique();
-        let (pda, bump) = OrcaClient::derive_position_pda(&mint);
-        assert!(bump <= 255);
+        let (pda, _bump) = OrcaClient::derive_position_pda(&mint);
         assert!(!pda.is_on_curve());
     }
 
     #[test]
     fn test_derive_tick_array_pda() {
         let whirlpool = Pubkey::new_unique();
-        let (pda, bump) = OrcaClient::derive_tick_array_pda(&whirlpool, 0);
-        assert!(bump <= 255);
+        let (pda, _bump) = OrcaClient::derive_tick_array_pda(&whirlpool, 0);
         assert!(!pda.is_on_curve());
     }
 

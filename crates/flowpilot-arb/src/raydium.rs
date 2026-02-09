@@ -167,10 +167,7 @@ pub const SERUM_PROGRAM_ID: Pubkey =
 
 /// Derive the AMM authority PDA for a given pool.
 fn derive_amm_authority(pool_id: &Pubkey) -> Pubkey {
-    let seeds: &[&[u8]] = &[
-        b"amm authority",
-        pool_id.as_ref(),
-    ];
+    let seeds: &[&[u8]] = &[b"amm authority", pool_id.as_ref()];
     let (authority, _bump) = Pubkey::find_program_address(seeds, &RAYDIUM_AMM_PROGRAM_ID);
     authority
 }
@@ -222,11 +219,9 @@ fn derive_serum_vault_signer(market: &Pubkey, data: &[u8]) -> Result<Pubkey, Flo
     );
 
     // Create vault signer PDA using market address and nonce
-    let vault_signer = Pubkey::create_program_address(
-        &[market.as_ref(), &nonce.to_le_bytes()],
-        &SERUM_PROGRAM_ID,
-    )
-    .map_err(|_| FlowpilotError::SolanaRpc("failed to derive serum vault signer".into()))?;
+    let vault_signer =
+        Pubkey::create_program_address(&[market.as_ref(), &nonce.to_le_bytes()], &SERUM_PROGRAM_ID)
+            .map_err(|_| FlowpilotError::SolanaRpc("failed to derive serum vault signer".into()))?;
 
     Ok(vault_signer)
 }

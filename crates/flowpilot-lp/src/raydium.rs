@@ -11,7 +11,7 @@ use solana_client::rpc_filter::{Memcmp, MemcmpEncodedBytes, RpcFilterType};
 use solana_sdk::{
     instruction::{AccountMeta, Instruction},
     pubkey::Pubkey,
-    signer::{keypair::Keypair, Signer},
+    signer::{Signer, keypair::Keypair},
     sysvar,
     transaction::Transaction,
 };
@@ -1027,18 +1027,18 @@ impl RaydiumClient {
         data.extend_from_slice(&tick_upper.to_le_bytes());
 
         let accounts = vec![
-            AccountMeta::new(*payer, true),                             // payer (signer, writable)
-            AccountMeta::new_readonly(*payer, false),                   // positionNftOwner
-            AccountMeta::new(*nft_mint, true),                          // positionNftMint (signer, writable)
-            AccountMeta::new(*nft_token_account, false),                // positionNftAccount (writable)
-            AccountMeta::new(metadata_account, false),                  // metadataAccount (writable)
-            AccountMeta::new_readonly(*pool_id, false),                 // poolState
-            AccountMeta::new(*personal_position, false),                // personalPosition (writable)
-            AccountMeta::new_readonly(token_program, false),            // tokenProgram
-            AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),        // systemProgram
-            AccountMeta::new_readonly(sysvar::rent::ID, false),         // rent
+            AccountMeta::new(*payer, true),           // payer (signer, writable)
+            AccountMeta::new_readonly(*payer, false), // positionNftOwner
+            AccountMeta::new(*nft_mint, true),        // positionNftMint (signer, writable)
+            AccountMeta::new(*nft_token_account, false), // positionNftAccount (writable)
+            AccountMeta::new(metadata_account, false), // metadataAccount (writable)
+            AccountMeta::new_readonly(*pool_id, false), // poolState
+            AccountMeta::new(*personal_position, false), // personalPosition (writable)
+            AccountMeta::new_readonly(token_program, false), // tokenProgram
+            AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false), // systemProgram
+            AccountMeta::new_readonly(sysvar::rent::ID, false), // rent
             AccountMeta::new_readonly(associated_token_program, false), // associatedTokenProgram
-            AccountMeta::new_readonly(metadata_program, false),         // metadataProgram
+            AccountMeta::new_readonly(metadata_program, false), // metadataProgram
         ];
 
         Ok(Instruction {
@@ -1153,12 +1153,12 @@ impl RaydiumClient {
             AccountMeta::new(*token_vault_1, false),              // tokenVault1 (writable)
             AccountMeta::new(*tick_array_lower, false),           // tickArrayLower (writable)
             AccountMeta::new(*tick_array_upper, false),           // tickArrayUpper (writable)
-            AccountMeta::new(*token_account_0, false),            // recipientTokenAccount0 (writable)
-            AccountMeta::new(*token_account_1, false),            // recipientTokenAccount1 (writable)
-            AccountMeta::new_readonly(token_program, false),      // tokenProgram
+            AccountMeta::new(*token_account_0, false), // recipientTokenAccount0 (writable)
+            AccountMeta::new(*token_account_1, false), // recipientTokenAccount1 (writable)
+            AccountMeta::new_readonly(token_program, false), // tokenProgram
             AccountMeta::new_readonly(token_2022_program, false), // tokenProgram2022
-            AccountMeta::new_readonly(*token_mint_0, false),      // vault0Mint
-            AccountMeta::new_readonly(*token_mint_1, false),      // vault1Mint
+            AccountMeta::new_readonly(*token_mint_0, false), // vault0Mint
+            AccountMeta::new_readonly(*token_mint_1, false), // vault1Mint
         ];
 
         Ok(Instruction {
@@ -1199,12 +1199,12 @@ impl RaydiumClient {
             AccountMeta::new_readonly(*pool_id, false),           // poolState
             AccountMeta::new(*token_vault_0, false),              // tokenVault0 (writable)
             AccountMeta::new(*token_vault_1, false),              // tokenVault1 (writable)
-            AccountMeta::new(*recipient_token_account_0, false),  // recipientTokenAccount0 (writable)
-            AccountMeta::new(*recipient_token_account_1, false),  // recipientTokenAccount1 (writable)
-            AccountMeta::new_readonly(token_program, false),      // tokenProgram
+            AccountMeta::new(*recipient_token_account_0, false), // recipientTokenAccount0 (writable)
+            AccountMeta::new(*recipient_token_account_1, false), // recipientTokenAccount1 (writable)
+            AccountMeta::new_readonly(token_program, false),     // tokenProgram
             AccountMeta::new_readonly(token_2022_program, false), // tokenProgram2022
-            AccountMeta::new_readonly(*token_mint_0, false),      // vault0Mint
-            AccountMeta::new_readonly(*token_mint_1, false),      // vault1Mint
+            AccountMeta::new_readonly(*token_mint_0, false),     // vault0Mint
+            AccountMeta::new_readonly(*token_mint_1, false),     // vault1Mint
         ];
 
         Ok(Instruction {
