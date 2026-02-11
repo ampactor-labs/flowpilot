@@ -110,3 +110,6 @@ flowpilot-backtest = { path = "crates/flowpilot-backtest" }
 flowpilot-analytics = { path = "crates/flowpilot-analytics" }
 flowpilot-api = { path = "crates/flowpilot-api" }
 flowpilot-web = { path = "crates/flowpilot-web" }
+
+[workspace.lints.rust]
+missing_docs = "warn"

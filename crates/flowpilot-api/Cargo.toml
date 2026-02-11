@@ -44,3 +44,6 @@ chrono = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 rust_decimal_macros = { workspace = true }
 mockall = { workspace = true }
+
+[lints]
+workspace = true

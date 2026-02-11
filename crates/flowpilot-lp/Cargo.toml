@@ -27,3 +27,6 @@ orca_whirlpools_core = "2.0"
 
 [dev-dependencies]
 rust_decimal_macros = { workspace = true }
+
+[lints]
+workspace = true

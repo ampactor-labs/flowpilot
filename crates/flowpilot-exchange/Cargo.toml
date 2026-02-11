@@ -22,3 +22,6 @@ chrono = { workspace = true }
 [dev-dependencies]
 mockall = { workspace = true }
 rust_decimal_macros = { workspace = true }
+
+[lints]
+workspace = true
