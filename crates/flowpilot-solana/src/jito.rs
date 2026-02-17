@@ -36,15 +36,21 @@ struct BundleStatusResponse {
     error: Option<JitoError>,
 }
 
+/// Response wrapper for Jito bundle status queries.
 #[derive(Debug, Clone, Deserialize)]
 pub struct BundleStatusResult {
+    /// Status entries for queried bundles.
     pub value: Vec<BundleStatus>,
 }
 
+/// Status of a single submitted Jito bundle.
 #[derive(Debug, Clone, Deserialize)]
 pub struct BundleStatus {
+    /// Unique bundle identifier.
     pub bundle_id: String,
+    /// Current status (e.g., "Landed", "Invalid", "Failed").
     pub status: String,
+    /// Slot number where bundle landed, if successful.
     pub landed_slot: Option<u64>,
 }
 

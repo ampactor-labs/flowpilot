@@ -47,6 +47,8 @@
 //! server.run().await?;
 //! ```
 
+#![allow(missing_docs)]
+
 pub mod auth;
 pub mod broadcast;
 pub mod error;

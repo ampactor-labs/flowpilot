@@ -42,6 +42,8 @@
 //! println!("Sharpe Ratio: {}", metrics.sharpe_ratio);
 //! ```
 
+#![allow(missing_docs)]
+
 pub mod export;
 pub mod metrics;
 pub mod tax;

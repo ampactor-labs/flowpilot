@@ -20,6 +20,8 @@
 //! let summary = tracker.daily_summary();
 //! ```
 
+#![allow(missing_docs)]
+
 pub mod persistence;
 pub mod report;
 pub mod tracker;

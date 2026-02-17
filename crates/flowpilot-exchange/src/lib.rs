@@ -23,10 +23,15 @@
 //! let ticker = client.get_ticker(&TradePair::new("BTC", "USDT")).await?;
 //! ```
 
+/// Account balance queries and asset tracking.
 pub mod account;
+/// HMAC-SHA256 request signing for CEX API authentication.
 pub mod auth;
+/// CEX REST and WebSocket client implementation.
 pub mod client;
+/// Order book data structures and snapshots.
 pub mod orderbook;
+/// Real-time WebSocket price and user data streams.
 pub mod stream;
 
 pub use client::CexClient;

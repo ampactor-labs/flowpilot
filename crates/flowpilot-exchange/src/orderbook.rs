@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 /// A single price level in the order book.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PriceLevel {
+    /// Price at this level.
     pub price: Decimal,
+    /// Total quantity at this price level.
     pub quantity: Decimal,
 }
 
@@ -19,6 +21,7 @@ pub struct OrderBook {
 }
 
 impl OrderBook {
+    /// Create an empty order book.
     pub fn new() -> Self {
         Self {
             bids: BTreeMap::new(),

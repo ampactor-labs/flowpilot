@@ -39,19 +39,31 @@ use crate::error::FlowpilotError;
 /// ```
 #[derive(Debug, Deserialize)]
 pub struct AppConfig {
+    /// Trading mode (paper simulation or live trading).
     pub mode: TradingMode,
+    /// Logging level for application output.
     #[serde(default = "default_log_level")]
     pub log_level: String,
+    /// SQLite database file path.
     #[serde(default = "default_db_path")]
     pub db_path: String,
+    /// Grid trading strategy configuration.
     pub grid: Option<GridConfig>,
+    /// Arbitrage strategy configuration.
     pub arb: Option<ArbConfig>,
+    /// Liquidity provider strategy configuration.
     pub lp: Option<LpConfig>,
+    /// Dollar-cost averaging strategy configuration.
     pub dca: Option<DcaConfig>,
+    /// Risk management settings.
     pub risk: RiskConfig,
+    /// Telegram notification configuration.
     pub telegram: Option<TelegramConfig>,
+    /// CEX exchange adapter configuration.
     pub cex: Option<CexConfig>,
+    /// Solana RPC and wallet configuration.
     pub solana: Option<SolanaConfig>,
+    /// REST API and WebSocket server configuration.
     pub web: Option<WebConfig>,
 }
 
@@ -718,9 +730,12 @@ pub enum WebhookPreset {
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq, PartialOrd, Ord, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum WebhookSeverityFilter {
+    /// Info level and above (default).
     #[default]
     Info,
+    /// Warning level and critical severity.
     Warning,
+    /// Critical severity only.
     Critical,
 }
 
@@ -828,7 +843,7 @@ pub struct CexConfig {
     #[serde(default = "default_recv_window")]
     pub recv_window: u64,
     /// REST API base URL.
-    /// Default: "https://api.crypto.com/exchange/v1".
+    /// Default: `https://api.crypto.com/exchange/v1`.
     #[serde(default = "default_base_url")]
     pub base_url: String,
     /// WebSocket URL for real-time market data.
@@ -962,7 +977,7 @@ pub struct SolanaConfig {
     /// This wallet will sign and pay for all transactions.
     pub keypair_path: String,
     /// Jito block engine URL for MEV-protected transactions.
-    /// Default: "https://mainnet.block-engine.jito.wtf".
+    /// Default: `https://mainnet.block-engine.jito.wtf`.
     #[serde(default = "default_jito_url")]
     pub jito_block_engine_url: String,
     /// Transaction commitment level.

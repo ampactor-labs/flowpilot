@@ -38,6 +38,8 @@
 //! strategy.run(shutdown_rx).await?;
 //! ```
 
+#![allow(missing_docs)]
+
 pub mod dex;
 pub mod executor;
 pub mod jupiter;

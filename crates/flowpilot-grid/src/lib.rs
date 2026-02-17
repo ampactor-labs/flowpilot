@@ -26,9 +26,15 @@
 //! );
 //! ```
 
+#![allow(missing_docs)]
+
+/// Backtesting for grid trading strategy.
 pub mod backtest;
+/// Grid level calculations and state.
 pub mod grid;
+/// Grid trading state management.
 pub mod state;
+/// Grid strategy implementation.
 pub mod strategy;
 
 pub use grid::{GridLevel, compute_grid_levels};

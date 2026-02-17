@@ -5,12 +5,16 @@ use std::collections::HashMap;
 /// Balance details for a single asset.
 #[derive(Debug, Clone, Deserialize)]
 pub struct AssetBalance {
+    /// Asset symbol (e.g., "BTC", "USDT").
     pub asset: String,
+    /// Available (unlocked) balance.
     pub free: Decimal,
+    /// Balance locked in open orders.
     pub locked: Decimal,
 }
 
 impl AssetBalance {
+    /// Total balance (free + locked).
     pub fn total(&self) -> Decimal {
         self.free + self.locked
     }
@@ -23,6 +27,7 @@ pub struct AccountBalances {
 }
 
 impl AccountBalances {
+    /// Create an empty balance snapshot.
     pub fn new() -> Self {
         Self::default()
     }

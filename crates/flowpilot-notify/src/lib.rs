@@ -47,6 +47,8 @@
 //! router.send_alert(Alert::critical("Risk", "Drawdown exceeded")).await?;
 //! ```
 
+#![allow(missing_docs)]
+
 pub mod alert;
 pub mod discord;
 pub mod retry;

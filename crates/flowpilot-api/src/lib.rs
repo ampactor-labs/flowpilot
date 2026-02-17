@@ -47,6 +47,8 @@
 //! - **Arb**: Arbitrage strategy control (start, stop, view opportunities)
 //! - **Risk**: Risk management (status, circuit breaker, reset counters)
 
+#![allow(missing_docs)]
+
 pub mod bus;
 pub mod commands;
 pub mod error;

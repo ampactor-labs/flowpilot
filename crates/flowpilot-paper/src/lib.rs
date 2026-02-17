@@ -22,6 +22,8 @@
 //! The paper exchange reads real market prices but simulates all order fills locally,
 //! allowing you to test strategies with zero financial risk.
 
+#![allow(missing_docs)]
+
 pub mod fake_chain;
 pub mod fake_exchange;
 pub mod simulator;

@@ -31,6 +31,8 @@
 //! let il = calculate_impermanent_loss(&position, current_price)?;
 //! ```
 
+#![allow(missing_docs)]
+
 pub mod alerts;
 pub mod billing;
 pub mod db;

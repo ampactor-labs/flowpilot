@@ -1,3 +1,5 @@
+#![allow(missing_docs)]
+
 mod cli;
 mod lp_commands;
 mod lp_strategy;

@@ -20,6 +20,11 @@ pub struct TradePair {
 }
 
 impl TradePair {
+    /// Create a new trading pair from base and quote assets.
+    ///
+    /// # Arguments
+    /// * `base` - Base asset symbol (e.g., "BTC", "SOL")
+    /// * `quote` - Quote asset symbol (e.g., "USDT", "USDC")
     pub fn new(base: impl Into<String>, quote: impl Into<String>) -> Self {
         Self {
             base: base.into(),
@@ -120,10 +125,12 @@ pub struct Order {
 }
 
 impl Order {
+    /// Check if order is still active (not filled or cancelled).
     pub fn is_active(&self) -> bool {
         matches!(self.status, OrderStatus::New | OrderStatus::PartiallyFilled)
     }
 
+    /// Calculate unfilled quantity.
     pub fn remaining_quantity(&self) -> Decimal {
         self.quantity - self.filled_quantity
     }
@@ -200,14 +207,17 @@ pub struct TickerPrice {
 }
 
 impl TickerPrice {
+    /// Calculate mid-price between bid and ask.
     pub fn mid_price(&self) -> Decimal {
         (self.bid + self.ask) / Decimal::TWO
     }
 
+    /// Calculate bid-ask spread in absolute terms.
     pub fn spread(&self) -> Decimal {
         self.ask - self.bid
     }
 
+    /// Calculate bid-ask spread in basis points.
     pub fn spread_bps(&self) -> Decimal {
         if self.mid_price().is_zero() {
             return Decimal::ZERO;
@@ -301,6 +311,7 @@ pub struct Portfolio {
 }
 
 impl Portfolio {
+    /// Create new empty portfolio.
     pub fn new() -> Self {
         Self {
             balances: HashMap::new(),
@@ -350,6 +361,7 @@ pub struct Alert {
 }
 
 impl Alert {
+    /// Create an info-level alert.
     pub fn info(title: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             severity: AlertSeverity::Info,
@@ -360,6 +372,7 @@ impl Alert {
         }
     }
 
+    /// Create a warning-level alert.
     pub fn warning(title: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             severity: AlertSeverity::Warning,
@@ -370,6 +383,7 @@ impl Alert {
         }
     }
 
+    /// Create a critical-level alert.
     pub fn critical(title: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             severity: AlertSeverity::Critical,
@@ -380,6 +394,7 @@ impl Alert {
         }
     }
 
+    /// Attach a strategy name to this alert.
     pub fn with_strategy(mut self, strategy: impl Into<String>) -> Self {
         self.strategy = Some(strategy.into());
         self

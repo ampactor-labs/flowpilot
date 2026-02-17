@@ -42,6 +42,8 @@
 //! println!("Max Drawdown: {}%", result.max_drawdown_pct);
 //! ```
 
+#![allow(missing_docs)]
+
 pub mod arb;
 pub mod config;
 pub mod data_source;

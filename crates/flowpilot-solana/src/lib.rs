@@ -22,10 +22,15 @@
 //! let jito = JitoClient::new(&block_engine_url);
 //! ```
 
+/// Solana RPC client for mainnet and devnet.
 pub mod client;
+/// Jito block engine client for MEV-protected bundles.
 pub mod jito;
+/// SPL token utilities (mint info, ATAs).
 pub mod token;
+/// Transaction building, signing, and submission.
 pub mod tx;
+/// Keypair loading and wallet management.
 pub mod wallet;
 
 pub use client::SolanaClient;

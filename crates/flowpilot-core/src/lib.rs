@@ -30,6 +30,7 @@
 //! ```
 
 pub mod config;
+/// Decimal math utilities and conversions.
 pub mod decimal;
 pub mod error;
 pub mod modifiers;

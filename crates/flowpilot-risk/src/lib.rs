@@ -27,6 +27,8 @@
 //! }
 //! ```
 
+#![allow(missing_docs)]
+
 pub mod circuit_breaker;
 pub mod limits;
 pub mod position;

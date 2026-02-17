@@ -33,6 +33,7 @@ pub struct CexClient {
 }
 
 impl CexClient {
+    /// Create a new CEX client from configuration.
     pub fn new(config: CexConfig) -> Self {
         let http = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
