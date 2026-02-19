@@ -217,6 +217,29 @@ impl Strategy for LpStrategy {
                             ).with_strategy("lp")).await;
                         }
 
+                        MonitorEvent::CompoundFees { position_id, fees_a, fees_b, liquidity_added } => {
+                            info!(
+                                position = %position_id,
+                                fees_a = %fees_a,
+                                fees_b = %fees_b,
+                                liquidity_added = %liquidity_added,
+                                "fees compounded into position"
+                            );
+                            self.send_alert(Alert::info(
+                                "Fees Compounded",
+                                format!(
+                                    "Position {} compounded fees:\n\
+                                     Token A: {:.4}\n\
+                                     Token B: {:.4}\n\
+                                     Liquidity added: {:.4}",
+                                    truncate_id(&position_id),
+                                    fees_a,
+                                    fees_b,
+                                    liquidity_added
+                                ),
+                            ).with_strategy("lp")).await;
+                        }
+
                         MonitorEvent::TickComplete { positions_checked, out_of_range_count, duration_ms } => {
                             debug!(
                                 positions_checked,
@@ -343,6 +366,7 @@ mod tests {
             compound_threshold: Decimal::new(10, 0),
             monitor_interval_secs: 60,
             auto_exit: None,
+            performance_fee: None,
         }
     }
 

@@ -372,6 +372,36 @@ pub struct LpConfig {
     /// Optional; disabled if not specified.
     #[serde(default)]
     pub auto_exit: Option<LpAutoExitConfig>,
+    /// Performance fee configuration for LP-as-a-Service.
+    #[serde(default)]
+    pub performance_fee: Option<PerformanceFeeConfig>,
+}
+
+/// Configuration for performance-based fees.
+///
+/// Instead of SaaS subscription tiers, charges a percentage of net yield
+/// (fees earned minus IL) during fee collection events.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PerformanceFeeConfig {
+    /// Fee rate (e.g., 0.10 = 10%).
+    pub fee_rate: Decimal,
+    /// Service wallet public key (base58) to receive fees.
+    pub service_wallet: String,
+    /// Skip fee transfer if calculated amount is below this dust threshold.
+    pub min_fee_amount: Decimal,
+    /// If false, only charge when net yield > 0 (fees > IL).
+    pub charge_during_il: bool,
+}
+
+impl Default for PerformanceFeeConfig {
+    fn default() -> Self {
+        Self {
+            fee_rate: rust_decimal_macros::dec!(0.10),
+            service_wallet: String::new(),
+            min_fee_amount: rust_decimal_macros::dec!(0.001),
+            charge_during_il: false,
+        }
+    }
 }
 
 /// Configuration for automatic LP position exit on IL threshold breach.

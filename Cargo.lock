@@ -1763,6 +1763,7 @@ dependencies = [
  "flowpilot-api",
  "flowpilot-core",
  "futures",
+ "http-body-util",
  "jsonwebtoken",
  "mockall",
  "rust_decimal",

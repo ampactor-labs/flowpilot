@@ -6,12 +6,12 @@
 //!
 //! # Main Types
 //!
-//! - [`LPPosition`](types::LPPosition): A tracked LP position with current metrics
-//! - [`ILMetrics`](types::ILMetrics): Impermanent loss calculations for a position
-//! - [`PositionMonitor`](monitor::PositionMonitor): Background position monitoring
-//! - [`RebalanceStrategy`](rebalance::RebalanceStrategy): Rebalancing decision logic
-//! - [`MultiProtocolClient`](protocol::MultiProtocolClient): Unified interface for Orca/Raydium
-//! - [`ILAutoExitMonitor`](alerts::ILAutoExitMonitor): Automatic position exit on IL threshold
+//! - [`LPPosition`]: A tracked LP position with current metrics
+//! - [`ILMetrics`]: Impermanent loss calculations for a position
+//! - [`PositionMonitor`]: Background position monitoring
+//! - [`RebalanceStrategy`]: Rebalancing decision logic
+//! - [`MultiProtocolClient`]: Unified interface for Orca/Raydium
+//! - [`ILAutoExitMonitor`]: Automatic position exit on IL threshold
 //!
 //! # CLI Commands
 //!
@@ -45,7 +45,10 @@ pub mod rebalance;
 pub mod telegram;
 pub mod types;
 
-pub use billing::{SubscriptionManager, SubscriptionTier, UsageRecord, UsageTracker, UsageType};
+pub use billing::{
+    PerformanceFeeConfig, PositionFeeTracker, SubscriptionManager, SubscriptionTier, UsageRecord,
+    UsageTracker, UsageType,
+};
 
 pub use il::{
     ConcentratedPosition, ILError, ILResult, calculate_amounts_from_liquidity,
@@ -55,10 +58,11 @@ pub use il::{
 };
 
 pub use rebalance::{
-    AsymmetricStrategy, CenteredStrategy, HoldStrategy, MAX_TICK, MIN_TICK, PriceRange,
-    RebalanceAction, RebalanceContext, RebalanceError, RebalanceExecutor, RebalanceExecutorConfig,
-    RebalanceOutcome, RebalancePlan, RebalanceResult, RebalanceStrategy, create_strategy,
-    offset_tick, price_to_tick, tick_spacing_for_fee, tick_to_price, ticks_in_range,
+    AsymmetricStrategy, CenteredStrategy, CompoundOutcome, HoldStrategy, MAX_TICK, MIN_TICK,
+    PriceRange, RebalanceAction, RebalanceContext, RebalanceError, RebalanceExecutor,
+    RebalanceExecutorConfig, RebalanceOutcome, RebalancePlan, RebalanceResult, RebalanceStrategy,
+    create_strategy, offset_tick, price_to_tick, tick_spacing_for_fee, tick_to_price,
+    ticks_in_range,
 };
 
 pub use orca::{OrcaClient, OrcaError, OrcaResult, PositionReader};
@@ -96,7 +100,7 @@ pub use raydium::{
     RaydiumClient,
 };
 
-pub use monitor::{MonitorConfig, MonitorEvent, PositionMonitor, spawn_monitor};
+pub use monitor::{MonitorConfig, MonitorEvent, PositionMonitor, PriceRingBuffer, spawn_monitor};
 
 pub use protocol::{
     ClosePositionParams, CollectFeesParams, DecreaseLiquidityParams, IncreaseLiquidityParams,

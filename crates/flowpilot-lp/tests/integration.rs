@@ -456,6 +456,16 @@ mod rebalance_strategies {
             position_upper_tick: price_to_tick(dec!(105), 64),
             tick_spacing: 64,
             rebalance_threshold_pct: dec!(5),
+            unclaimed_fees_a: Decimal::ZERO,
+            unclaimed_fees_b: Decimal::ZERO,
+            position_liquidity: dec!(1000),
+            position_age_secs: 3600,
+            pool_fee_rate_bps: 30,
+            pool_tvl_usd: None,
+            pool_volume_24h_usd: None,
+            estimated_rebalance_cost_usd: dec!(0.50),
+            realized_vol_24h: None,
+            time_out_of_range_secs: 0,
         };
 
         // Price is centered, should hold
@@ -473,6 +483,16 @@ mod rebalance_strategies {
             position_upper_tick: price_to_tick(dec!(105), 64),
             tick_spacing: 64,
             rebalance_threshold_pct: dec!(5),
+            unclaimed_fees_a: Decimal::ZERO,
+            unclaimed_fees_b: Decimal::ZERO,
+            position_liquidity: dec!(1000),
+            position_age_secs: 3600,
+            pool_fee_rate_bps: 30,
+            pool_tvl_usd: None,
+            pool_volume_24h_usd: None,
+            estimated_rebalance_cost_usd: dec!(0.50),
+            realized_vol_24h: None,
+            time_out_of_range_secs: 0,
         };
 
         let action = strategy.evaluate(&ctx);
@@ -502,6 +522,16 @@ mod rebalance_strategies {
             position_upper_tick: price_to_tick(dec!(105), 64),
             tick_spacing: 64,
             rebalance_threshold_pct: dec!(5),
+            unclaimed_fees_a: Decimal::ZERO,
+            unclaimed_fees_b: Decimal::ZERO,
+            position_liquidity: dec!(1000),
+            position_age_secs: 3600,
+            pool_fee_rate_bps: 30,
+            pool_tvl_usd: None,
+            pool_volume_24h_usd: None,
+            estimated_rebalance_cost_usd: dec!(0.50),
+            realized_vol_24h: None,
+            time_out_of_range_secs: 0,
         };
 
         let action = strategy.evaluate(&ctx);
@@ -539,6 +569,16 @@ mod rebalance_strategies {
             position_upper_tick: 1000,
             tick_spacing: 64,
             rebalance_threshold_pct: dec!(5),
+            unclaimed_fees_a: Decimal::ZERO,
+            unclaimed_fees_b: Decimal::ZERO,
+            position_liquidity: dec!(1000),
+            position_age_secs: 3600,
+            pool_fee_rate_bps: 30,
+            pool_tvl_usd: None,
+            pool_volume_24h_usd: None,
+            estimated_rebalance_cost_usd: dec!(0.50),
+            realized_vol_24h: None,
+            time_out_of_range_secs: 0,
         };
 
         assert!(ctx.is_in_range());
@@ -549,6 +589,16 @@ mod rebalance_strategies {
             position_upper_tick: 1000,
             tick_spacing: 64,
             rebalance_threshold_pct: dec!(5),
+            unclaimed_fees_a: Decimal::ZERO,
+            unclaimed_fees_b: Decimal::ZERO,
+            position_liquidity: dec!(1000),
+            position_age_secs: 3600,
+            pool_fee_rate_bps: 30,
+            pool_tvl_usd: None,
+            pool_volume_24h_usd: None,
+            estimated_rebalance_cost_usd: dec!(0.50),
+            realized_vol_24h: None,
+            time_out_of_range_secs: 0,
         };
 
         // Price 150 is definitely out of range [-1000, 1000]
@@ -960,6 +1010,16 @@ mod full_workflow {
             position_upper_tick: position.tick_upper,
             tick_spacing: pool.tick_spacing,
             rebalance_threshold_pct: dec!(5),
+            unclaimed_fees_a: Decimal::ZERO,
+            unclaimed_fees_b: Decimal::ZERO,
+            position_liquidity: dec!(1000),
+            position_age_secs: 3600,
+            pool_fee_rate_bps: 30,
+            pool_tvl_usd: None,
+            pool_volume_24h_usd: None,
+            estimated_rebalance_cost_usd: dec!(0.50),
+            realized_vol_24h: None,
+            time_out_of_range_secs: 0,
         };
 
         let action = strategy.evaluate(&ctx);
@@ -973,6 +1033,16 @@ mod full_workflow {
             position_upper_tick: position.tick_upper,
             tick_spacing: pool.tick_spacing,
             rebalance_threshold_pct: dec!(5),
+            unclaimed_fees_a: Decimal::ZERO,
+            unclaimed_fees_b: Decimal::ZERO,
+            position_liquidity: dec!(1000),
+            position_age_secs: 3600,
+            pool_fee_rate_bps: 30,
+            pool_tvl_usd: None,
+            pool_volume_24h_usd: None,
+            estimated_rebalance_cost_usd: dec!(0.50),
+            realized_vol_24h: None,
+            time_out_of_range_secs: 0,
         };
 
         let action = strategy.evaluate(&ctx_out);
@@ -1250,6 +1320,16 @@ mod complete_workflow {
             position_upper_tick: position.tick_upper,
             tick_spacing: initial_pool.tick_spacing,
             rebalance_threshold_pct: dec!(5),
+            unclaimed_fees_a: Decimal::ZERO,
+            unclaimed_fees_b: Decimal::ZERO,
+            position_liquidity: dec!(1000),
+            position_age_secs: 3600,
+            pool_fee_rate_bps: 30,
+            pool_tvl_usd: None,
+            pool_volume_24h_usd: None,
+            estimated_rebalance_cost_usd: dec!(0.50),
+            realized_vol_24h: None,
+            time_out_of_range_secs: 0,
         };
         let action_in_range = strategy.evaluate(&ctx_in_range);
         assert_eq!(action_in_range, RebalanceAction::Hold);
@@ -1261,6 +1341,16 @@ mod complete_workflow {
             position_upper_tick: position.tick_upper,
             tick_spacing: 64,
             rebalance_threshold_pct: dec!(5),
+            unclaimed_fees_a: Decimal::ZERO,
+            unclaimed_fees_b: Decimal::ZERO,
+            position_liquidity: dec!(1000),
+            position_age_secs: 3600,
+            pool_fee_rate_bps: 30,
+            pool_tvl_usd: None,
+            pool_volume_24h_usd: None,
+            estimated_rebalance_cost_usd: dec!(0.50),
+            realized_vol_24h: None,
+            time_out_of_range_secs: 0,
         };
 
         let action_out_of_range = strategy.evaluate(&ctx_out_of_range);
@@ -1355,6 +1445,16 @@ mod complete_workflow {
             position_upper_tick: orca_position.tick_upper,
             tick_spacing: 64,
             rebalance_threshold_pct: dec!(5),
+            unclaimed_fees_a: Decimal::ZERO,
+            unclaimed_fees_b: Decimal::ZERO,
+            position_liquidity: dec!(1000),
+            position_age_secs: 3600,
+            pool_fee_rate_bps: 30,
+            pool_tvl_usd: None,
+            pool_volume_24h_usd: None,
+            estimated_rebalance_cost_usd: dec!(0.50),
+            realized_vol_24h: None,
+            time_out_of_range_secs: 0,
         };
 
         let orca_action = conservative.evaluate(&orca_ctx);
@@ -1427,6 +1527,16 @@ mod complete_workflow {
             position_upper_tick: position.tick_upper,
             tick_spacing: pool.tick_spacing,
             rebalance_threshold_pct: dec!(5),
+            unclaimed_fees_a: Decimal::ZERO,
+            unclaimed_fees_b: Decimal::ZERO,
+            position_liquidity: dec!(1000),
+            position_age_secs: 3600,
+            pool_fee_rate_bps: 30,
+            pool_tvl_usd: None,
+            pool_volume_24h_usd: None,
+            estimated_rebalance_cost_usd: dec!(0.50),
+            realized_vol_24h: None,
+            time_out_of_range_secs: 0,
         };
 
         let hold = HoldStrategy;

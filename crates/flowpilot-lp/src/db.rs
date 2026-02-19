@@ -6,6 +6,7 @@ use tracing::{debug, info};
 
 use flowpilot_core::error::FlowpilotError;
 
+use crate::billing::PositionFeeTracker;
 use crate::types::{LPPosition, PositionStatus, Protocol};
 
 /// A position record as stored in the database.
@@ -148,6 +149,15 @@ impl PositionDb {
                 CREATE INDEX IF NOT EXISTS idx_positions_status ON lp_positions(status);
                 CREATE INDEX IF NOT EXISTS idx_positions_pool ON lp_positions(pool);
                 CREATE INDEX IF NOT EXISTS idx_positions_protocol ON lp_positions(protocol);
+
+                CREATE TABLE IF NOT EXISTS performance_fees (
+                    position_id TEXT PRIMARY KEY,
+                    total_fees_collected_a TEXT NOT NULL,
+                    total_fees_collected_b TEXT NOT NULL,
+                    total_performance_fees_a TEXT NOT NULL,
+                    total_performance_fees_b TEXT NOT NULL,
+                    last_collection_at TEXT
+                );
                 ",
             )
             .map_err(|e| FlowpilotError::Database(e.to_string()))?;
@@ -396,6 +406,94 @@ impl PositionDb {
             )
             .map_err(|e| FlowpilotError::Database(e.to_string()))?;
         Ok(count)
+    }
+
+    /// Upsert a performance fee tracker record.
+    pub fn upsert_fee_tracker(&self, tracker: &PositionFeeTracker) -> Result<(), FlowpilotError> {
+        self.conn
+            .execute(
+                "INSERT INTO performance_fees
+                 (position_id, total_fees_collected_a, total_fees_collected_b,
+                  total_performance_fees_a, total_performance_fees_b, last_collection_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(position_id) DO UPDATE SET
+                    total_fees_collected_a = excluded.total_fees_collected_a,
+                    total_fees_collected_b = excluded.total_fees_collected_b,
+                    total_performance_fees_a = excluded.total_performance_fees_a,
+                    total_performance_fees_b = excluded.total_performance_fees_b,
+                    last_collection_at = excluded.last_collection_at",
+                params![
+                    tracker.position_id,
+                    tracker.total_fees_collected_a.to_string(),
+                    tracker.total_fees_collected_b.to_string(),
+                    tracker.total_performance_fees_a.to_string(),
+                    tracker.total_performance_fees_b.to_string(),
+                    tracker.last_collection_at.map(|dt| dt.to_rfc3339()),
+                ],
+            )
+            .map_err(|e| FlowpilotError::Database(e.to_string()))?;
+
+        debug!(
+            position_id = %tracker.position_id,
+            "performance fee tracker upserted"
+        );
+        Ok(())
+    }
+
+    /// Get performance fee tracker for a position.
+    pub fn get_fee_tracker(
+        &self,
+        position_id: &str,
+    ) -> Result<Option<PositionFeeTracker>, FlowpilotError> {
+        let result = self
+            .conn
+            .query_row(
+                "SELECT position_id, total_fees_collected_a, total_fees_collected_b,
+                        total_performance_fees_a, total_performance_fees_b, last_collection_at
+                 FROM performance_fees WHERE position_id = ?1",
+                params![position_id],
+                |row| {
+                    let position_id: String = row.get(0)?;
+                    let fees_a: String = row.get(1)?;
+                    let fees_b: String = row.get(2)?;
+                    let perf_a: String = row.get(3)?;
+                    let perf_b: String = row.get(4)?;
+                    let last_at: Option<String> = row.get(5)?;
+                    Ok((position_id, fees_a, fees_b, perf_a, perf_b, last_at))
+                },
+            )
+            .optional()
+            .map_err(|e| FlowpilotError::Database(e.to_string()))?;
+
+        match result {
+            Some((position_id, fees_a, fees_b, perf_a, perf_b, last_at)) => {
+                let parse_dec = |s: &str, field: &str| -> Result<Decimal, FlowpilotError> {
+                    s.parse()
+                        .map_err(|e| FlowpilotError::Database(format!("invalid {field}: {e}")))
+                };
+
+                let last_collection_at = match last_at {
+                    Some(ref s) => Some(
+                        chrono::DateTime::parse_from_rfc3339(s)
+                            .map_err(|e| {
+                                FlowpilotError::Database(format!("invalid timestamp: {e}"))
+                            })?
+                            .with_timezone(&Utc),
+                    ),
+                    None => None,
+                };
+
+                Ok(Some(PositionFeeTracker {
+                    position_id,
+                    total_fees_collected_a: parse_dec(&fees_a, "total_fees_collected_a")?,
+                    total_fees_collected_b: parse_dec(&fees_b, "total_fees_collected_b")?,
+                    total_performance_fees_a: parse_dec(&perf_a, "total_performance_fees_a")?,
+                    total_performance_fees_b: parse_dec(&perf_b, "total_performance_fees_b")?,
+                    last_collection_at,
+                }))
+            }
+            None => Ok(None),
+        }
     }
 
     /// Mark a position as liquidated.
@@ -761,5 +859,38 @@ mod tests {
         // Try to insert same ID again
         let result = db.record_position_opened(&position);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_fee_tracker_roundtrip() {
+        let db = PositionDb::in_memory().unwrap();
+
+        // Not found initially
+        assert!(db.get_fee_tracker("pos_fee_1").unwrap().is_none());
+
+        // Insert
+        let mut tracker = PositionFeeTracker::new("pos_fee_1");
+        tracker.record_collection(dec!(10), dec!(20), dec!(1), dec!(2));
+
+        db.upsert_fee_tracker(&tracker).unwrap();
+
+        let loaded = db.get_fee_tracker("pos_fee_1").unwrap().unwrap();
+        assert_eq!(loaded.position_id, "pos_fee_1");
+        assert_eq!(loaded.total_fees_collected_a, dec!(10));
+        assert_eq!(loaded.total_fees_collected_b, dec!(20));
+        assert_eq!(loaded.total_performance_fees_a, dec!(1));
+        assert_eq!(loaded.total_performance_fees_b, dec!(2));
+        assert!(loaded.last_collection_at.is_some());
+
+        // Update
+        let mut tracker2 = loaded;
+        tracker2.record_collection(dec!(5), dec!(15), dec!(0.5), dec!(1.5));
+        db.upsert_fee_tracker(&tracker2).unwrap();
+
+        let reloaded = db.get_fee_tracker("pos_fee_1").unwrap().unwrap();
+        assert_eq!(reloaded.total_fees_collected_a, dec!(15));
+        assert_eq!(reloaded.total_fees_collected_b, dec!(35));
+        assert_eq!(reloaded.total_performance_fees_a, dec!(1.5));
+        assert_eq!(reloaded.total_performance_fees_b, dec!(3.5));
     }
 }

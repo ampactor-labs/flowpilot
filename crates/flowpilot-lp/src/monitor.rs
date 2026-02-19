@@ -11,9 +11,11 @@
 //! - Providing a protocol client for executing transactions
 //! - A wallet for signing transactions
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
 use tokio::sync::mpsc;
 use tokio::time::interval;
@@ -49,6 +51,13 @@ pub enum MonitorEvent {
         position_id: String,
         old_status: PositionStatus,
         new_status: PositionStatus,
+    },
+    /// Fees were compounded back into the position.
+    CompoundFees {
+        position_id: String,
+        fees_a: Decimal,
+        fees_b: Decimal,
+        liquidity_added: Decimal,
     },
     /// Monitor encountered an error for a position.
     PositionError { position_id: String, error: String },
@@ -128,12 +137,166 @@ impl MonitorConfig {
     }
 }
 
+/// Rolling buffer of timestamped prices for volatility estimation.
+///
+/// Maintains a fixed-duration window of price observations.
+/// Computes realized volatility as the standard deviation of hourly log-returns.
+#[derive(Debug, Clone)]
+pub struct PriceRingBuffer {
+    entries: VecDeque<(DateTime<Utc>, Decimal)>,
+    max_hours: u32,
+}
+
+impl PriceRingBuffer {
+    /// Create a new buffer that retains `max_hours` of price history.
+    pub fn new(max_hours: u32) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            max_hours,
+        }
+    }
+
+    /// Record a price observation.
+    pub fn push(&mut self, ts: DateTime<Utc>, price: Decimal) {
+        self.entries.push_back((ts, price));
+        self.evict_old(ts);
+    }
+
+    /// Compute realized daily volatility (annualised-to-daily stddev of hourly returns).
+    ///
+    /// Returns `None` if fewer than 2 hourly samples are available.
+    pub fn realized_vol(&self) -> Option<Decimal> {
+        // Build hourly return series by bucketing observations
+        if self.entries.len() < 2 {
+            return None;
+        }
+
+        let first_ts = self.entries.front()?.0;
+        let last_ts = self.entries.back()?.0;
+        let span_hours = (last_ts - first_ts).num_minutes() as f64 / 60.0;
+        if span_hours < 1.0 {
+            return None;
+        }
+
+        // Sample one price per hour-boundary by taking the last observation in each hour
+        let mut hourly_prices: Vec<Decimal> = Vec::new();
+        let mut current_hour = first_ts;
+        let one_hour = chrono::Duration::hours(1);
+
+        for &(ts, price) in &self.entries {
+            while ts >= current_hour + one_hour {
+                // We've passed an hour boundary — record the last known price
+                if let Some(&last_price) = hourly_prices.last().or(Some(&price)) {
+                    let _ = last_price; // placeholder; actual push below
+                }
+                current_hour += one_hour;
+            }
+            // Replace or set the current hour's price (last observation wins)
+            if (hourly_prices.is_empty() || ts >= current_hour) && ts < current_hour + one_hour {
+                if hourly_prices.is_empty() {
+                    hourly_prices.push(price);
+                } else {
+                    *hourly_prices.last_mut().unwrap() = price;
+                }
+            }
+            // If we just crossed into a new hour bucket, start a new entry
+            if ts >= current_hour + one_hour {
+                hourly_prices.push(price);
+                current_hour += one_hour;
+            }
+        }
+
+        if hourly_prices.len() < 2 {
+            return None;
+        }
+
+        // Compute log-returns and their variance
+        let mut returns: Vec<f64> = Vec::with_capacity(hourly_prices.len() - 1);
+        for window in hourly_prices.windows(2) {
+            let p0: f64 = window[0].to_string().parse().ok()?;
+            let p1: f64 = window[1].to_string().parse().ok()?;
+            if p0 <= 0.0 {
+                continue;
+            }
+            returns.push((p1 / p0).ln());
+        }
+
+        if returns.len() < 2 {
+            return None;
+        }
+
+        let n = returns.len() as f64;
+        let mean = returns.iter().sum::<f64>() / n;
+        let variance = returns.iter().map(|r| (r - mean).powi(2)).sum::<f64>() / (n - 1.0);
+        let hourly_vol = variance.sqrt();
+
+        // Scale hourly vol to daily: * sqrt(24)
+        let daily_vol = hourly_vol * 24.0_f64.sqrt();
+
+        Decimal::from_str_exact(&format!("{daily_vol:.8}")).ok()
+    }
+
+    /// Number of observations currently stored.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether the buffer is empty.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    fn evict_old(&mut self, now: DateTime<Utc>) {
+        let cutoff = now - chrono::Duration::hours(self.max_hours as i64);
+        while let Some(&(ts, _)) = self.entries.front() {
+            if ts < cutoff {
+                self.entries.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// Tracks when a position first went out of range.
+#[derive(Debug, Clone, Default)]
+struct OutOfRangeTracker {
+    /// Maps position_id -> timestamp when it first went OOR (None if in range).
+    since: std::collections::HashMap<String, Option<DateTime<Utc>>>,
+}
+
+impl OutOfRangeTracker {
+    fn update(&mut self, position_id: &str, in_range: bool) {
+        let entry = self.since.entry(position_id.to_string()).or_insert(None);
+        if in_range {
+            *entry = None;
+        } else if entry.is_none() {
+            *entry = Some(Utc::now());
+        }
+    }
+
+    fn duration_secs(&self, position_id: &str) -> u64 {
+        self.since
+            .get(position_id)
+            .and_then(|opt| opt.map(|since| (Utc::now() - since).num_seconds().max(0) as u64))
+            .unwrap_or(0)
+    }
+
+    fn clear(&mut self, position_id: &str) {
+        self.since.remove(position_id);
+    }
+}
+
 /// Position monitor state tracking.
 struct MonitorState {
     /// Last known in-range status per position.
     last_in_range: std::collections::HashMap<String, bool>,
     /// Last known status per position.
     last_status: std::collections::HashMap<String, PositionStatus>,
+    /// Price history for volatility computation.
+    price_buffer: PriceRingBuffer,
+    /// Out-of-range duration tracking per position.
+    oor_tracker: OutOfRangeTracker,
 }
 
 impl MonitorState {
@@ -141,6 +304,8 @@ impl MonitorState {
         Self {
             last_in_range: std::collections::HashMap::new(),
             last_status: std::collections::HashMap::new(),
+            price_buffer: PriceRingBuffer::new(24),
+            oor_tracker: OutOfRangeTracker::default(),
         }
     }
 
@@ -176,6 +341,7 @@ impl MonitorState {
     fn clear_position(&mut self, position_id: &str) {
         self.last_in_range.remove(position_id);
         self.last_status.remove(position_id);
+        self.oor_tracker.clear(position_id);
     }
 }
 
@@ -347,8 +513,14 @@ impl<R: PositionReader + 'static> PositionMonitor<R> {
             .await
             .map_err(|e| format!("failed to fetch pool state: {e}"))?;
 
+        // Record price observation for volatility computation
+        self.state.price_buffer.push(Utc::now(), pool.current_price);
+
         // Check if position is in range
         let in_range = position.is_in_range(pool.current_tick);
+
+        // Track out-of-range duration
+        self.state.oor_tracker.update(position_id, in_range);
 
         // Check for range status change
         if let Some(now_in_range) = self.state.check_range_change(position_id, in_range) {
@@ -608,6 +780,21 @@ impl<R: PositionReader + 'static> PositionMonitor<R> {
     /// Get the current configuration.
     pub fn config(&self) -> &MonitorConfig {
         &self.config
+    }
+
+    /// Get the realized 24h volatility from accumulated price observations.
+    pub fn realized_vol_24h(&self) -> Option<Decimal> {
+        self.state.price_buffer.realized_vol()
+    }
+
+    /// Get how long a position has been continuously out of range (seconds).
+    pub fn time_out_of_range_secs(&self, position_id: &str) -> u64 {
+        self.state.oor_tracker.duration_secs(position_id)
+    }
+
+    /// Get a reference to the price ring buffer.
+    pub fn price_buffer(&self) -> &PriceRingBuffer {
+        &self.state.price_buffer
     }
 
     /// Get a mutable reference to the auto-exit monitor (if enabled).

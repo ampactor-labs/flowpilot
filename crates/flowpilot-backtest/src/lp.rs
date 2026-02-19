@@ -536,6 +536,7 @@ mod tests {
             compound_threshold: dec!(10),
             monitor_interval_secs: 60,
             auto_exit: None,
+            performance_fee: None,
         }
     }
 

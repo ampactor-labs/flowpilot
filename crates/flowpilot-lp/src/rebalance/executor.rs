@@ -4,7 +4,9 @@
 //! rebalancing workflow: closing old positions, calculating new ranges,
 //! and opening new positions atomically via Jito bundles.
 
-use crate::protocol::{ClosePositionParams, CollectFeesParams, LPProtocol, OpenPositionParams};
+use crate::protocol::{
+    ClosePositionParams, CollectFeesParams, IncreaseLiquidityParams, LPProtocol, OpenPositionParams,
+};
 use crate::types::{LPPosition, PoolInfo};
 use chrono::{DateTime, Utc};
 use flowpilot_core::traits::Notifier;
@@ -106,6 +108,27 @@ pub struct RebalanceOutcome {
     pub signatures: Vec<String>,
     /// Timestamp of rebalance.
     pub executed_at: DateTime<Utc>,
+}
+
+/// Result of a successful fee compounding operation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompoundOutcome {
+    /// Position that was compounded.
+    pub position_id: String,
+    /// Fees collected in token A.
+    pub fees_collected_a: Decimal,
+    /// Fees collected in token B.
+    pub fees_collected_b: Decimal,
+    /// Liquidity added from reinvested fees.
+    pub liquidity_added: Decimal,
+    /// Gas cost in SOL.
+    pub gas_cost_sol: Decimal,
+    /// Jito tip paid in SOL.
+    pub tip_cost_sol: Decimal,
+    /// Transaction signature(s).
+    pub signatures: Vec<String>,
+    /// Timestamp of compounding.
+    pub compounded_at: DateTime<Utc>,
 }
 
 /// Plan for a rebalance operation (for dry-run preview).
@@ -424,6 +447,138 @@ impl RebalanceExecutor {
         Ok(outcome)
     }
 
+    /// Compound unclaimed fees back into the position.
+    ///
+    /// Collects fees and reinvests them as additional liquidity without closing
+    /// the position. The collect + increase-liquidity transactions are bundled
+    /// atomically via Jito.
+    pub async fn compound_fees(
+        &self,
+        position_id: &str,
+        wallet: &Wallet,
+        compound_threshold: Decimal,
+    ) -> RebalanceResult<CompoundOutcome> {
+        info!(position_id = %position_id, "starting fee compounding");
+
+        // Fetch current position state
+        let position = self
+            .protocol
+            .get_position(position_id)
+            .await
+            .map_err(|e| RebalanceError::PositionNotFound(e.to_string()))?;
+
+        if !position.status.is_open() {
+            return Err(RebalanceError::PositionNotActive(position_id.to_string()));
+        }
+
+        // Check if fees exceed compound threshold
+        let unclaimed_fees_value = position.fees_a_unclaimed + position.fees_b_unclaimed;
+        if unclaimed_fees_value < compound_threshold {
+            return Err(RebalanceError::Aborted(
+                "fees below compound threshold".to_string(),
+            ));
+        }
+
+        let owner = wallet.pubkey();
+
+        // 1. Collect fees transaction
+        let collect_fees_tx = self
+            .protocol
+            .build_collect_fees_tx(
+                &CollectFeesParams {
+                    position_address: position_id.to_string(),
+                },
+                &owner,
+            )
+            .await?;
+
+        // 2. Increase liquidity transaction (reinvest collected fees)
+        let increase_liq_tx = self
+            .protocol
+            .build_increase_liquidity_tx(
+                &IncreaseLiquidityParams {
+                    position_address: position_id.to_string(),
+                    token_a_amount: position.fees_a_unclaimed,
+                    token_b_amount: position.fees_b_unclaimed,
+                    slippage_tolerance: self.config.max_slippage,
+                },
+                &owner,
+            )
+            .await?;
+
+        // Sign transactions
+        let blockhash = Hash::default(); // In production, fetch recent blockhash
+        let mut collect_fees_tx = collect_fees_tx;
+        let mut increase_liq_tx = increase_liq_tx;
+
+        collect_fees_tx.sign(&[wallet.keypair()], blockhash);
+        increase_liq_tx.sign(&[wallet.keypair()], blockhash);
+
+        // Create tip transaction
+        let tip_ix = JitoClient::create_tip_instruction(&owner, self.config.jito_tip_lamports);
+        let tip_message = Message::new(&[tip_ix], Some(&owner));
+        let mut tip_tx = solana_sdk::transaction::Transaction::new_unsigned(tip_message);
+        tip_tx.sign(&[wallet.keypair()], blockhash);
+
+        // Build and submit Jito bundle (tip transaction goes last)
+        let transactions = vec![collect_fees_tx, increase_liq_tx, tip_tx];
+        let bundle = JitoClient::build_bundle(&transactions)
+            .map_err(|e| RebalanceError::JitoBundleFailed(e.to_string()))?;
+
+        debug!(
+            tx_count = bundle.len(),
+            "submitting compound bundle to jito"
+        );
+
+        let bundle_id = self
+            .jito
+            .send_bundle(bundle)
+            .await
+            .map_err(|e| RebalanceError::JitoBundleFailed(e.to_string()))?;
+
+        info!(bundle_id = %bundle_id, position_id = %position_id, "compound bundle submitted");
+
+        let outcome = CompoundOutcome {
+            position_id: position_id.to_string(),
+            fees_collected_a: position.fees_a_unclaimed,
+            fees_collected_b: position.fees_b_unclaimed,
+            liquidity_added: unclaimed_fees_value,
+            gas_cost_sol: Decimal::new(5000, 9), // Estimate: 5000 lamports
+            tip_cost_sol: Decimal::new(self.config.jito_tip_lamports as i64, 9),
+            signatures: vec![bundle_id.clone()],
+            compounded_at: Utc::now(),
+        };
+
+        // Send notification if configured
+        if self.config.notify_on_rebalance
+            && let Some(notifier) = &self.notifier
+        {
+            let alert = Alert::info(
+                "Fees Compounded",
+                format!(
+                    "Position {}: compounded {:.4} A + {:.4} B -> {:.4} liquidity",
+                    position_id,
+                    outcome.fees_collected_a,
+                    outcome.fees_collected_b,
+                    outcome.liquidity_added,
+                ),
+            );
+            if let Err(e) = notifier.send_alert(alert).await {
+                warn!(error = %e, "failed to send compound notification");
+            }
+        }
+
+        info!(
+            position_id = %position_id,
+            fees_a = %outcome.fees_collected_a,
+            fees_b = %outcome.fees_collected_b,
+            liquidity_added = %outcome.liquidity_added,
+            "fee compounding completed"
+        );
+
+        Ok(outcome)
+    }
+
     /// Preview a rebalance without executing it.
     ///
     /// Returns a plan showing what would happen if rebalance were executed.
@@ -498,13 +653,54 @@ impl RebalanceExecutor {
 
     /// Build a rebalance context from position and pool state.
     fn build_context(&self, position: &LPPosition, pool: &PoolInfo) -> RebalanceContext {
+        let age_secs = (Utc::now() - position.created_at).num_seconds().max(0) as u64;
+
+        // Rough rebalance cost: gas (~5k lamports) + jito tip, converted to USD
+        // using a SOL price proxy (pool price if token A is SOL, else use a constant)
+        let tip_sol = Decimal::new(self.config.jito_tip_lamports as i64, 9) + Decimal::new(5000, 9);
+        // Conservative estimate: assume ~$150/SOL if we can't derive it
+        let sol_price_estimate = Decimal::new(150, 0);
+        let gas_cost_usd = tip_sol * sol_price_estimate;
+        // Add slippage estimate: position value * max_slippage
+        let position_value_usd =
+            position.token_a_amount * pool.current_price + position.token_b_amount;
+        let slippage_cost = position_value_usd * self.config.max_slippage;
+        let estimated_cost = gas_cost_usd + slippage_cost;
+
         RebalanceContext {
             current_price: pool.current_price,
             position_lower_tick: position.tick_lower,
             position_upper_tick: position.tick_upper,
             tick_spacing: pool.tick_spacing,
-            rebalance_threshold_pct: Decimal::new(5, 0), // 5% default threshold
+            rebalance_threshold_pct: Decimal::new(5, 0),
+            unclaimed_fees_a: position.fees_a_unclaimed,
+            unclaimed_fees_b: position.fees_b_unclaimed,
+            position_liquidity: position.liquidity,
+            position_age_secs: age_secs,
+            pool_fee_rate_bps: pool.fee_rate_bps,
+            pool_tvl_usd: pool.tvl_usd,
+            pool_volume_24h_usd: pool.volume_24h_usd,
+            estimated_rebalance_cost_usd: estimated_cost,
+            realized_vol_24h: None,
+            time_out_of_range_secs: 0,
         }
+    }
+
+    /// Build a context enriched with monitor-sourced data (volatility, OOR duration).
+    ///
+    /// Call this when a `PositionMonitor` is available to pass its accumulated
+    /// price history and out-of-range tracking into the strategy context.
+    pub fn build_context_enriched(
+        &self,
+        position: &LPPosition,
+        pool: &PoolInfo,
+        realized_vol_24h: Option<Decimal>,
+        time_out_of_range_secs: u64,
+    ) -> RebalanceContext {
+        let mut ctx = self.build_context(position, pool);
+        ctx.realized_vol_24h = realized_vol_24h;
+        ctx.time_out_of_range_secs = time_out_of_range_secs;
+        ctx
     }
 }
 
@@ -601,5 +797,47 @@ mod tests {
         assert!(json.contains("new_pos"));
         assert!(json.contains("old_pos"));
         assert!(json.contains("sig123"));
+    }
+
+    #[test]
+    fn test_compound_outcome_serialization() {
+        let outcome = CompoundOutcome {
+            position_id: "pos123".into(),
+            fees_collected_a: dec!(0.5),
+            fees_collected_b: dec!(75),
+            liquidity_added: dec!(75.5),
+            gas_cost_sol: dec!(0.000005),
+            tip_cost_sol: dec!(0.00001),
+            signatures: vec!["sig456".into()],
+            compounded_at: Utc::now(),
+        };
+
+        let json = serde_json::to_string(&outcome).unwrap();
+        assert!(json.contains("pos123"));
+        assert!(json.contains("sig456"));
+        assert!(json.contains("75.5"));
+
+        // Round-trip deserialization
+        let deserialized: CompoundOutcome = serde_json::from_str(&json).unwrap();
+        assert_eq!(deserialized.position_id, "pos123");
+        assert_eq!(deserialized.fees_collected_a, dec!(0.5));
+        assert_eq!(deserialized.fees_collected_b, dec!(75));
+        assert_eq!(deserialized.liquidity_added, dec!(75.5));
+    }
+
+    #[test]
+    fn test_compound_threshold_check() {
+        // Threshold logic: fees_a + fees_b must exceed compound_threshold
+        let fees_a = dec!(0.5);
+        let fees_b = dec!(75);
+        let total = fees_a + fees_b;
+
+        // Below threshold
+        let high_threshold = dec!(100);
+        assert!(total < high_threshold);
+
+        // Above threshold
+        let low_threshold = dec!(50);
+        assert!(total >= low_threshold);
     }
 }

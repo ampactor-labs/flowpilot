@@ -1,9 +1,13 @@
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use flowpilot_core::error::FlowpilotError;
+
+// Re-export so consumers can import from billing.
+pub use flowpilot_core::config::PerformanceFeeConfig;
 
 /// Types of billable usage events.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -776,6 +780,89 @@ fn uuid_v4() -> String {
     )
 }
 
+/// Tracks cumulative performance fees per position.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PositionFeeTracker {
+    pub position_id: String,
+    pub total_fees_collected_a: Decimal,
+    pub total_fees_collected_b: Decimal,
+    pub total_performance_fees_a: Decimal,
+    pub total_performance_fees_b: Decimal,
+    pub last_collection_at: Option<DateTime<Utc>>,
+}
+
+impl PositionFeeTracker {
+    /// Create a new tracker for a position.
+    pub fn new(position_id: impl Into<String>) -> Self {
+        Self {
+            position_id: position_id.into(),
+            total_fees_collected_a: Decimal::ZERO,
+            total_fees_collected_b: Decimal::ZERO,
+            total_performance_fees_a: Decimal::ZERO,
+            total_performance_fees_b: Decimal::ZERO,
+            last_collection_at: None,
+        }
+    }
+
+    /// Calculate performance fees to deduct from collected fees.
+    ///
+    /// Returns `(fee_a, fee_b)` — the amounts to send to the service wallet.
+    /// If `charge_during_il` is false and net yield is negative, returns zero.
+    /// Amounts below `min_fee_amount` are zeroed (dust filtering).
+    pub fn calculate_performance_fee(
+        &self,
+        fees_a: Decimal,
+        fees_b: Decimal,
+        il_ratio: Decimal,
+        config: &PerformanceFeeConfig,
+    ) -> (Decimal, Decimal) {
+        if !config.charge_during_il && !Self::net_yield_positive(fees_a + fees_b, il_ratio) {
+            return (Decimal::ZERO, Decimal::ZERO);
+        }
+
+        let mut fee_a = fees_a * config.fee_rate;
+        let mut fee_b = fees_b * config.fee_rate;
+
+        if fee_a < config.min_fee_amount {
+            fee_a = Decimal::ZERO;
+        }
+        if fee_b < config.min_fee_amount {
+            fee_b = Decimal::ZERO;
+        }
+
+        (fee_a, fee_b)
+    }
+
+    /// Record a fee collection event, updating cumulative totals.
+    pub fn record_collection(
+        &mut self,
+        fees_a: Decimal,
+        fees_b: Decimal,
+        perf_fee_a: Decimal,
+        perf_fee_b: Decimal,
+    ) {
+        self.total_fees_collected_a += fees_a;
+        self.total_fees_collected_b += fees_b;
+        self.total_performance_fees_a += perf_fee_a;
+        self.total_performance_fees_b += perf_fee_b;
+        self.last_collection_at = Some(Utc::now());
+    }
+
+    /// Returns true if net yield is positive (total fees value exceeds IL).
+    ///
+    /// `fees_value` is the total fees in a common unit; `il_ratio` is the IL
+    /// as a ratio (e.g., -0.05 for 5% IL). Net yield is positive when
+    /// fees_value > 0 and IL does not entirely consume them.
+    pub fn net_yield_positive(fees_value: Decimal, il_ratio: Decimal) -> bool {
+        // il_ratio is typically negative (loss). If >= 0, yield is positive.
+        // Otherwise, yield is positive when fee value offsets IL.
+        if il_ratio >= Decimal::ZERO {
+            return true;
+        }
+        fees_value > Decimal::ZERO
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1083,5 +1170,134 @@ mod tests {
         assert_eq!(summary.api_calls, 10);
         assert_eq!(summary.position_closes, 0);
         assert_eq!(summary.fee_collects, 0);
+    }
+
+    // --- Performance fee tests ---
+
+    use rust_decimal_macros::dec;
+
+    #[test]
+    fn test_performance_fee_config_default() {
+        let config = PerformanceFeeConfig::default();
+        assert_eq!(config.fee_rate, dec!(0.10));
+        assert!(config.service_wallet.is_empty());
+        assert_eq!(config.min_fee_amount, dec!(0.001));
+        assert!(!config.charge_during_il);
+    }
+
+    #[test]
+    fn test_calculate_performance_fee_positive_yield() {
+        let tracker = PositionFeeTracker::new("pos1");
+        let config = PerformanceFeeConfig {
+            fee_rate: dec!(0.10),
+            service_wallet: "wallet123".to_string(),
+            min_fee_amount: dec!(0.001),
+            charge_during_il: false,
+        };
+
+        // Fees of 10 A and 20 B, no IL
+        let (fee_a, fee_b) =
+            tracker.calculate_performance_fee(dec!(10), dec!(20), Decimal::ZERO, &config);
+        assert_eq!(fee_a, dec!(1.0));
+        assert_eq!(fee_b, dec!(2.0));
+    }
+
+    #[test]
+    fn test_calculate_performance_fee_with_il_no_charge() {
+        let tracker = PositionFeeTracker::new("pos2");
+        let config = PerformanceFeeConfig {
+            fee_rate: dec!(0.10),
+            service_wallet: "wallet123".to_string(),
+            min_fee_amount: dec!(0.001),
+            charge_during_il: false,
+        };
+
+        // IL is negative, charge_during_il is false, but fees > 0 so net yield is positive
+        let (fee_a, fee_b) =
+            tracker.calculate_performance_fee(dec!(10), dec!(20), dec!(-0.05), &config);
+        assert_eq!(fee_a, dec!(1.0));
+        assert_eq!(fee_b, dec!(2.0));
+
+        // Zero fees with negative IL -> net yield not positive -> zero fees
+        let (fee_a, fee_b) =
+            tracker.calculate_performance_fee(Decimal::ZERO, Decimal::ZERO, dec!(-0.10), &config);
+        assert_eq!(fee_a, Decimal::ZERO);
+        assert_eq!(fee_b, Decimal::ZERO);
+    }
+
+    #[test]
+    fn test_calculate_performance_fee_with_il_charge_enabled() {
+        let tracker = PositionFeeTracker::new("pos3");
+        let config = PerformanceFeeConfig {
+            fee_rate: dec!(0.10),
+            service_wallet: "wallet123".to_string(),
+            min_fee_amount: dec!(0.001),
+            charge_during_il: true,
+        };
+
+        // Even with IL, should charge because charge_during_il = true
+        let (fee_a, fee_b) =
+            tracker.calculate_performance_fee(dec!(5), dec!(10), dec!(-0.20), &config);
+        assert_eq!(fee_a, dec!(0.5));
+        assert_eq!(fee_b, dec!(1.0));
+    }
+
+    #[test]
+    fn test_calculate_performance_fee_dust_filtering() {
+        let tracker = PositionFeeTracker::new("pos4");
+        let config = PerformanceFeeConfig {
+            fee_rate: dec!(0.10),
+            service_wallet: "wallet123".to_string(),
+            min_fee_amount: dec!(0.001),
+            charge_during_il: false,
+        };
+
+        // fee_a = 0.001 * 0.10 = 0.0001 < 0.001 min -> zeroed
+        // fee_b = 0.01 * 0.10 = 0.001 >= 0.001 min -> kept
+        let (fee_a, fee_b) =
+            tracker.calculate_performance_fee(dec!(0.001), dec!(0.01), Decimal::ZERO, &config);
+        assert_eq!(fee_a, Decimal::ZERO);
+        assert_eq!(fee_b, dec!(0.001));
+    }
+
+    #[test]
+    fn test_record_collection() {
+        let mut tracker = PositionFeeTracker::new("pos5");
+        assert!(tracker.last_collection_at.is_none());
+
+        tracker.record_collection(dec!(10), dec!(20), dec!(1), dec!(2));
+        assert_eq!(tracker.total_fees_collected_a, dec!(10));
+        assert_eq!(tracker.total_fees_collected_b, dec!(20));
+        assert_eq!(tracker.total_performance_fees_a, dec!(1));
+        assert_eq!(tracker.total_performance_fees_b, dec!(2));
+        assert!(tracker.last_collection_at.is_some());
+
+        // Second collection accumulates
+        tracker.record_collection(dec!(5), dec!(15), dec!(0.5), dec!(1.5));
+        assert_eq!(tracker.total_fees_collected_a, dec!(15));
+        assert_eq!(tracker.total_fees_collected_b, dec!(35));
+        assert_eq!(tracker.total_performance_fees_a, dec!(1.5));
+        assert_eq!(tracker.total_performance_fees_b, dec!(3.5));
+    }
+
+    #[test]
+    fn test_net_yield_positive() {
+        // No IL -> positive
+        assert!(PositionFeeTracker::net_yield_positive(
+            dec!(10),
+            Decimal::ZERO
+        ));
+        // Positive IL (gain) -> positive
+        assert!(PositionFeeTracker::net_yield_positive(dec!(0), dec!(0.05)));
+        // Negative IL but fees > 0 -> positive
+        assert!(PositionFeeTracker::net_yield_positive(
+            dec!(10),
+            dec!(-0.05)
+        ));
+        // Negative IL and no fees -> not positive
+        assert!(!PositionFeeTracker::net_yield_positive(
+            Decimal::ZERO,
+            dec!(-0.10)
+        ));
     }
 }
