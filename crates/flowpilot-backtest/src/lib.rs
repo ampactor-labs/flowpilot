@@ -6,14 +6,14 @@
 //!
 //! # Main Types
 //!
-//! - [`HistoricalDataSource`](data_source::HistoricalDataSource): Trait for loading historical market data
-//! - [`CsvDataSource`](data_source::CsvDataSource): CSV file implementation of data source
-//! - [`JitoBundleSimulator`](jito_sim::JitoBundleSimulator): Simulates Jito bundle success/failure
-//! - [`GridBacktester`](grid::GridBacktester): Grid strategy backtester
-//! - [`ArbBacktester`](arb::ArbBacktester): Arbitrage strategy backtester with Jito simulation
-//! - [`LpBacktester`](lp::LpBacktester): LP position backtester with IL tracking
-//! - [`BacktestResult`](result::BacktestResult): Unified backtest results with performance metrics
-//! - [`BacktestConfig`](config::BacktestConfig): Configuration for backtest runs
+//! - [`HistoricalDataSource`]: Trait for loading historical market data
+//! - [`CsvDataSource`]: CSV file implementation of data source
+//! - [`JitoBundleSimulator`]: Simulates Jito bundle success/failure
+//! - [`GridBacktester`]: Grid strategy backtester
+//! - [`ArbBacktester`]: Arbitrage strategy backtester with Jito simulation
+//! - [`LpBacktester`]: LP position backtester with IL tracking
+//! - [`BacktestResult`]: Unified backtest results with performance metrics
+//! - [`BacktestConfig`]: Configuration for backtest runs
 //!
 //! # Architecture
 //!

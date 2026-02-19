@@ -47,6 +47,7 @@ uuid = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 rust_decimal_macros = { workspace = true }
 mockall = { workspace = true }
+http-body-util = "0.1"
 
 [lints]
 workspace = true

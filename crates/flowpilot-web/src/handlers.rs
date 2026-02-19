@@ -1,6 +1,6 @@
 //! HTTP request handlers.
 //!
-//! Each handler delegates to the [`CommandBus`] and converts responses to HTTP.
+//! Each handler delegates to the `CommandBus` and converts responses to HTTP.
 
 use axum::{
     Json,
@@ -26,7 +26,7 @@ use crate::auth::AuthenticatedUser;
 /// `GET /api/v1/status`
 ///
 /// # Response
-/// Returns [`SystemStatusData`] with running strategies, uptime, and connection status.
+/// Returns `SystemStatusData` with running strategies, uptime, and connection status.
 pub async fn get_status(State(state): State<AppState>) -> impl IntoResponse {
     let response = state.bus.execute(Command::GetStatus).await;
     Json(response)
@@ -38,7 +38,7 @@ pub async fn get_status(State(state): State<AppState>) -> impl IntoResponse {
 /// `GET /api/v1/portfolio`
 ///
 /// # Response
-/// Returns [`PortfolioSummaryData`] with total value, positions, and daily P&L.
+/// Returns `PortfolioSummaryData` with total value, positions, and daily P&L.
 pub async fn get_portfolio(State(state): State<AppState>) -> impl IntoResponse {
     let response = state.bus.execute(Command::GetPortfolioSummary).await;
     Json(response)
@@ -54,7 +54,7 @@ pub async fn get_portfolio(State(state): State<AppState>) -> impl IntoResponse {
 /// `GET /api/v1/lp/status`
 ///
 /// # Response
-/// Returns [`LpStatusData`] with aggregate metrics across all LP positions.
+/// Returns `LpStatusData` with aggregate metrics across all LP positions.
 pub async fn lp_status(State(state): State<AppState>) -> impl IntoResponse {
     let response = state.bus.execute(Command::LpStatus).await;
     Json(response)
@@ -66,7 +66,7 @@ pub async fn lp_status(State(state): State<AppState>) -> impl IntoResponse {
 /// `GET /api/v1/lp/positions`
 ///
 /// # Response
-/// Returns [`LpPositionsData`] containing a list of all position summaries.
+/// Returns `LpPositionsData` containing a list of all position summaries.
 pub async fn lp_positions(State(state): State<AppState>) -> impl IntoResponse {
     let response = state.bus.execute(Command::LpPositions).await;
     Json(response)
@@ -81,7 +81,7 @@ pub async fn lp_positions(State(state): State<AppState>) -> impl IntoResponse {
 /// - `id`: The position address (Solana public key)
 ///
 /// # Response
-/// Returns [`LpPositionData`] with full position details including IL and fees.
+/// Returns `LpPositionData` with full position details including IL and fees.
 pub async fn lp_position(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -99,7 +99,7 @@ pub async fn lp_position(
 /// `GET /api/v1/lp/pools`
 ///
 /// # Response
-/// Returns [`LpPoolsData`] with pool addresses, pairs, and current prices.
+/// Returns `LpPoolsData` with pool addresses, pairs, and current prices.
 pub async fn lp_pools(State(state): State<AppState>) -> impl IntoResponse {
     let response = state.bus.execute(Command::LpPools).await;
     Json(response)
@@ -141,7 +141,7 @@ fn default_slippage() -> u32 {
 /// [`LpOpenRequest`] with pool address, amounts, and price range.
 ///
 /// # Response
-/// Returns [`LpOpenedData`] with the new position address and details.
+/// Returns `LpOpenedData` with the new position address and details.
 pub async fn lp_open(
     State(state): State<AppState>,
     _user: AuthenticatedUser,
@@ -176,7 +176,7 @@ pub async fn lp_open(
 /// Requires valid JWT token.
 ///
 /// # Response
-/// Returns [`LpClosedData`] with withdrawn amounts and final P&L.
+/// Returns `LpClosedData` with withdrawn amounts and final P&L.
 pub async fn lp_close(
     State(state): State<AppState>,
     _user: AuthenticatedUser,
@@ -212,7 +212,7 @@ pub struct SlippageParams {
 /// Requires valid JWT token.
 ///
 /// # Response
-/// Returns [`LpFeesCollectedData`] with collected amounts.
+/// Returns `LpFeesCollectedData` with collected amounts.
 pub async fn lp_collect_fees(
     State(state): State<AppState>,
     _user: AuthenticatedUser,
@@ -234,7 +234,7 @@ pub async fn lp_collect_fees(
 /// Requires valid JWT token.
 ///
 /// # Response
-/// Returns aggregate [`LpFeesCollectedData`] for all positions.
+/// Returns aggregate `LpFeesCollectedData` for all positions.
 pub async fn lp_collect_all_fees(
     State(state): State<AppState>,
     _user: AuthenticatedUser,
@@ -273,7 +273,7 @@ pub struct LpRebalanceRequest {
 /// Requires valid JWT token.
 ///
 /// # Response
-/// Returns [`LpRebalancedData`] with old and new position details.
+/// Returns `LpRebalancedData` with old and new position details.
 pub async fn lp_rebalance(
     State(state): State<AppState>,
     _user: AuthenticatedUser,
@@ -313,7 +313,7 @@ pub struct LpAutoRequest {
 /// Requires valid JWT token.
 ///
 /// # Response
-/// Returns [`LpAutoToggledData`] confirming the new setting.
+/// Returns `LpAutoToggledData` confirming the new setting.
 pub async fn lp_auto_rebalance(
     State(state): State<AppState>,
     _user: AuthenticatedUser,
@@ -342,7 +342,7 @@ pub async fn lp_auto_rebalance(
 /// Requires valid JWT token.
 ///
 /// # Response
-/// Returns [`LpAutoToggledData`] confirming the new setting.
+/// Returns `LpAutoToggledData` confirming the new setting.
 pub async fn lp_auto_exit(
     State(state): State<AppState>,
     _user: AuthenticatedUser,
@@ -370,7 +370,7 @@ pub async fn lp_auto_exit(
 /// `GET /api/v1/grid/status`
 ///
 /// # Response
-/// Returns [`GridStatusData`] with running state, P&L, and fill counts.
+/// Returns `GridStatusData` with running state, P&L, and fill counts.
 pub async fn grid_status(State(state): State<AppState>) -> impl IntoResponse {
     let response = state.bus.execute(Command::GridStatus).await;
     Json(response)
@@ -382,7 +382,7 @@ pub async fn grid_status(State(state): State<AppState>) -> impl IntoResponse {
 /// `GET /api/v1/grid/levels`
 ///
 /// # Response
-/// Returns [`GridLevelsData`] with price levels and order fill status.
+/// Returns `GridLevelsData` with price levels and order fill status.
 pub async fn grid_levels(State(state): State<AppState>) -> impl IntoResponse {
     let response = state.bus.execute(Command::GridLevels).await;
     Json(response)
@@ -399,7 +399,7 @@ pub async fn grid_levels(State(state): State<AppState>) -> impl IntoResponse {
 /// Requires valid JWT token.
 ///
 /// # Response
-/// Returns [`GridStateChangedData`] confirming strategy started.
+/// Returns `GridStateChangedData` confirming strategy started.
 pub async fn grid_start(
     State(state): State<AppState>,
     _user: AuthenticatedUser,
@@ -419,7 +419,7 @@ pub async fn grid_start(
 /// Requires valid JWT token.
 ///
 /// # Response
-/// Returns [`GridStateChangedData`] confirming strategy stopped.
+/// Returns `GridStateChangedData` confirming strategy stopped.
 pub async fn grid_stop(
     State(state): State<AppState>,
     _user: AuthenticatedUser,
@@ -458,7 +458,7 @@ pub struct GridUpdateRequest {
 /// [`GridUpdateRequest`] with optional parameter updates.
 ///
 /// # Response
-/// Returns [`GridUpdatedData`] with the new configuration.
+/// Returns `GridUpdatedData` with the new configuration.
 pub async fn grid_update(
     State(state): State<AppState>,
     _user: AuthenticatedUser,
@@ -486,7 +486,7 @@ pub async fn grid_update(
 /// `GET /api/v1/arb/status`
 ///
 /// # Response
-/// Returns [`ArbStatusData`] with scanning state, stats, and recent activity.
+/// Returns `ArbStatusData` with scanning state, stats, and recent activity.
 pub async fn arb_status(State(state): State<AppState>) -> impl IntoResponse {
     let response = state.bus.execute(Command::ArbStatus).await;
     Json(response)
@@ -498,7 +498,7 @@ pub async fn arb_status(State(state): State<AppState>) -> impl IntoResponse {
 /// `GET /api/v1/arb/opportunities`
 ///
 /// # Response
-/// Returns [`ArbOpportunitiesData`] with profitable cross-DEX spreads.
+/// Returns `ArbOpportunitiesData` with profitable cross-DEX spreads.
 pub async fn arb_opportunities(State(state): State<AppState>) -> impl IntoResponse {
     let response = state.bus.execute(Command::ArbGetOpportunities).await;
     Json(response)
@@ -525,7 +525,7 @@ fn default_limit() -> u32 {
 /// - `limit`: Maximum records to return (default: 50)
 ///
 /// # Response
-/// Returns [`ArbHistoryData`] with recent arb trades and their outcomes.
+/// Returns `ArbHistoryData` with recent arb trades and their outcomes.
 pub async fn arb_history(
     State(state): State<AppState>,
     Query(params): Query<ArbHistoryParams>,
@@ -550,7 +550,7 @@ pub async fn arb_history(
 /// Requires valid JWT token.
 ///
 /// # Response
-/// Returns [`ArbStateChangedData`] confirming scanning started.
+/// Returns `ArbStateChangedData` confirming scanning started.
 pub async fn arb_start(
     State(state): State<AppState>,
     _user: AuthenticatedUser,
@@ -568,7 +568,7 @@ pub async fn arb_start(
 /// Requires valid JWT token.
 ///
 /// # Response
-/// Returns [`ArbStateChangedData`] confirming scanning stopped.
+/// Returns `ArbStateChangedData` confirming scanning stopped.
 pub async fn arb_stop(
     State(state): State<AppState>,
     _user: AuthenticatedUser,
@@ -600,7 +600,7 @@ pub struct StrategyRequest {
 /// Requires valid JWT token.
 ///
 /// # Response
-/// Returns [`StrategyChangedData`] confirming the strategy started.
+/// Returns `StrategyChangedData` confirming the strategy started.
 pub async fn strategy_start(
     State(state): State<AppState>,
     _user: AuthenticatedUser,
@@ -627,7 +627,7 @@ pub async fn strategy_start(
 /// Requires valid JWT token.
 ///
 /// # Response
-/// Returns [`StrategyChangedData`] confirming the strategy stopped.
+/// Returns `StrategyChangedData` confirming the strategy stopped.
 pub async fn strategy_stop(
     State(state): State<AppState>,
     _user: AuthenticatedUser,
@@ -652,7 +652,7 @@ pub async fn strategy_stop(
 /// `GET /api/v1/risk/status`
 ///
 /// # Response
-/// Returns [`RiskStatusData`] with limits, current usage, and circuit breaker state.
+/// Returns `RiskStatusData` with limits, current usage, and circuit breaker state.
 pub async fn risk_status(State(state): State<AppState>) -> impl IntoResponse {
     let response = state.bus.execute(Command::GetRiskStatus).await;
     Json(response)
@@ -698,7 +698,7 @@ pub struct CircuitBreakerRequest {
 /// Requires valid JWT token.
 ///
 /// # Response
-/// Returns [`CircuitBreakerData`] confirming the breaker was triggered.
+/// Returns `CircuitBreakerData` confirming the breaker was triggered.
 pub async fn risk_trigger_circuit_breaker(
     State(state): State<AppState>,
     _user: AuthenticatedUser,
@@ -720,7 +720,7 @@ pub async fn risk_trigger_circuit_breaker(
 /// Requires valid JWT token.
 ///
 /// # Response
-/// Returns [`CircuitBreakerData`] confirming the breaker was reset.
+/// Returns `CircuitBreakerData` confirming the breaker was reset.
 pub async fn risk_reset_circuit_breaker(
     State(state): State<AppState>,
     _user: AuthenticatedUser,
@@ -748,7 +748,7 @@ pub async fn risk_reset_circuit_breaker(
 /// Requires valid JWT token.
 ///
 /// # Response
-/// Returns [`CommandResponse`] with the command result.
+/// Returns `CommandResponse` with the command result.
 pub async fn execute_command(
     State(state): State<AppState>,
     _user: AuthenticatedUser,
@@ -772,4 +772,248 @@ pub async fn execute_command(
 /// Returns HTTP 200 with `{"status": "ok"}` if the server is running.
 pub async fn health_check() -> impl IntoResponse {
     (StatusCode::OK, Json(serde_json::json!({"status": "ok"})))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::auth::{AuthConfig, JwtAuth};
+    use crate::router::create_router;
+    use crate::{AppState, BroadcastHub};
+    use async_trait::async_trait;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use flowpilot_api::{Command, CommandBus, CommandResponse};
+    use http_body_util::BodyExt;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    const TEST_SECRET: &str = "test-secret-for-handler-integration-tests";
+
+    struct MockBus;
+
+    #[async_trait]
+    impl CommandBus for MockBus {
+        async fn execute(&self, _command: Command) -> CommandResponse {
+            CommandResponse::success_message("OK")
+        }
+    }
+
+    fn test_app() -> axum::Router {
+        let auth = AuthConfig {
+            secret: TEST_SECRET.into(),
+            expiry_secs: 3600,
+        };
+        let state = AppState {
+            bus: Arc::new(MockBus),
+            broadcast: BroadcastHub::new(16),
+            auth,
+        };
+        create_router(state, false)
+    }
+
+    fn bearer_value() -> String {
+        let config = AuthConfig {
+            secret: TEST_SECRET.into(),
+            expiry_secs: 3600,
+        };
+        let jwt = JwtAuth::new(config);
+        format!("Bearer {}", jwt.generate_for_subject("test-user").unwrap())
+    }
+
+    async fn get(uri: &str) -> (StatusCode, String) {
+        let resp = test_app()
+            .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    async fn post(uri: &str, auth: bool) -> (StatusCode, String) {
+        let mut builder = Request::post(uri);
+        if auth {
+            builder = builder.header("authorization", bearer_value());
+        }
+        let resp = test_app()
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    async fn post_json(uri: &str, body: &str, auth: bool) -> (StatusCode, String) {
+        let mut builder = Request::post(uri).header("content-type", "application/json");
+        if auth {
+            builder = builder.header("authorization", bearer_value());
+        }
+        let resp = test_app()
+            .oneshot(builder.body(Body::from(body.to_owned())).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn test_health_check() {
+        let (status, body) = get("/health").await;
+        assert_eq!(status, StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["status"], "ok");
+    }
+
+    #[tokio::test]
+    async fn test_get_status() {
+        let (status, body) = get("/api/v1/status").await;
+        assert_eq!(status, StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(json["success"].as_bool().unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_get_portfolio() {
+        let (status, body) = get("/api/v1/portfolio").await;
+        assert_eq!(status, StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(json["success"].as_bool().unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_lp_read_endpoints() {
+        for uri in [
+            "/api/v1/lp/status",
+            "/api/v1/lp/positions",
+            "/api/v1/lp/pools",
+        ] {
+            let (status, _) = get(uri).await;
+            assert_eq!(status, StatusCode::OK, "failed for {uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_lp_position_by_id() {
+        let (status, body) = get("/api/v1/lp/positions/abc123").await;
+        assert_eq!(status, StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(json["success"].as_bool().unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_lp_open_requires_auth() {
+        let body = r#"{"pool_address":"pool1","amount_a":"10","amount_b":"1500","price_lower":"100","price_upper":"200"}"#;
+        let (status, _) = post_json("/api/v1/lp/positions", body, false).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn test_lp_open_with_auth() {
+        let body = r#"{"pool_address":"pool1","amount_a":"10","amount_b":"1500","price_lower":"100","price_upper":"200"}"#;
+        let (status, resp) = post_json("/api/v1/lp/positions", body, true).await;
+        assert_eq!(status, StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        assert!(json["success"].as_bool().unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_lp_close_with_auth() {
+        let resp = test_app()
+            .oneshot(
+                Request::delete("/api/v1/lp/positions/pos123?slippage_bps=100")
+                    .header("authorization", bearer_value())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_lp_collect_fees() {
+        let (status, _) = post("/api/v1/lp/positions/pos123/collect", true).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = post("/api/v1/lp/collect-all", true).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_grid_read_endpoints() {
+        for uri in ["/api/v1/grid/status", "/api/v1/grid/levels"] {
+            let (status, _) = get(uri).await;
+            assert_eq!(status, StatusCode::OK, "failed for {uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_grid_mutations_require_auth() {
+        let (status, _) = post("/api/v1/grid/start", false).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, _) = post("/api/v1/grid/stop", false).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // grid_update is PUT
+        let resp = test_app()
+            .oneshot(
+                Request::put("/api/v1/grid")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"grid_count":25}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn test_arb_endpoints() {
+        let (status, _) = get("/api/v1/arb/status").await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = get("/api/v1/arb/opportunities").await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = get("/api/v1/arb/history?limit=10").await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_strategy_start_stop() {
+        let body = r#"{"strategy":"grid"}"#;
+        let (status, _) = post_json("/api/v1/strategies/start", body, true).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = post_json("/api/v1/strategies/stop", body, true).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_risk_endpoints() {
+        let (status, _) = get("/api/v1/risk/status").await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = post("/api/v1/risk/reset-counters", true).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let body = r#"{"reason":"manual halt"}"#;
+        let (status, _) = post_json("/api/v1/risk/circuit-breaker/trigger", body, true).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, _) = post("/api/v1/risk/circuit-breaker/reset", true).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn test_execute_command_generic() {
+        let body = r#"{"type":"get_status"}"#;
+        let (status, resp) = post_json("/api/v1/command", body, true).await;
+        assert_eq!(status, StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_str(&resp).unwrap();
+        assert!(json["success"].as_bool().unwrap());
+    }
 }

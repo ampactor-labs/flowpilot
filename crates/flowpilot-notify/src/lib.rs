@@ -8,7 +8,7 @@
 //! - **Slack**: Block Kit formatting with attachments
 //! - **Webhook**: Generic webhooks for PagerDuty, Datadog, and custom endpoints
 //!
-//! The [`AlertRouter`](router::AlertRouter) can aggregate multiple notifiers and
+//! The [`AlertRouter`] can aggregate multiple notifiers and
 //! dispatch to all of them simultaneously.
 //!
 //! # Main Modules
