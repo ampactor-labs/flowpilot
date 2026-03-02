@@ -173,7 +173,7 @@ pub struct StrategyStatusData {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PortfolioSummaryData {
-    pub total_value_usdt: Decimal,
+    pub total_value_usd: Decimal,
     pub realized_pnl: Decimal,
     pub unrealized_pnl: Decimal,
     pub current_drawdown_pct: Decimal,
@@ -418,7 +418,7 @@ pub struct RiskStatusData {
     pub circuit_breaker_active: bool,
     pub circuit_breaker_reason: Option<String>,
     pub daily_loss: Decimal,
-    pub daily_loss_limit: Decimal,
+    pub daily_loss_limit_usd: Decimal,
     pub daily_loss_pct: Decimal,
     pub current_drawdown_pct: Decimal,
     pub max_drawdown_pct: Decimal,
@@ -431,7 +431,7 @@ pub struct RiskStatusData {
 pub struct RiskPositionData {
     pub asset: String,
     pub quantity: Decimal,
-    pub value_usdt: Decimal,
+    pub value_usd: Decimal,
     pub pct_of_portfolio: Decimal,
 }
 

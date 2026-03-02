@@ -10,8 +10,8 @@ pub struct LimitChecker {
     pub max_position_pct: Decimal,
     /// Maximum number of open orders allowed.
     pub max_open_orders: u32,
-    /// Maximum daily loss allowed (absolute value in quote currency).
-    pub daily_loss_limit: Decimal,
+    /// Maximum daily loss allowed (absolute value in USD).
+    pub daily_loss_limit_usd: Decimal,
     /// Accumulated daily realized loss.
     daily_loss: Decimal,
 }
@@ -21,20 +21,19 @@ impl LimitChecker {
         Self {
             max_position_pct: config.max_position_pct,
             max_open_orders: config.max_open_orders,
-            daily_loss_limit: config.daily_loss_limit,
+            daily_loss_limit_usd: config.daily_loss_limit_usd,
             daily_loss: Decimal::ZERO,
         }
     }
 
     /// Check whether a new order would exceed position size limits.
     pub fn check_position_size(&self, order: &NewOrder, portfolio: &Portfolio) -> RiskDecision {
-        if portfolio.total_value_usdt.is_zero() {
+        if portfolio.total_value_usd.is_zero() {
             return RiskDecision::Approved;
         }
 
         let order_notional = order.price.unwrap_or(Decimal::ZERO) * order.quantity;
-        let max_notional =
-            portfolio.total_value_usdt * self.max_position_pct / Decimal::ONE_HUNDRED;
+        let max_notional = portfolio.total_value_usd * self.max_position_pct / Decimal::ONE_HUNDRED;
 
         if order_notional > max_notional {
             let max_qty = if let Some(price) = order.price {
@@ -69,7 +68,7 @@ impl LimitChecker {
 
     /// Check whether the daily loss limit has been exceeded.
     pub fn check_daily_loss(&self) -> RiskDecision {
-        if self.daily_loss >= self.daily_loss_limit {
+        if self.daily_loss >= self.daily_loss_limit_usd {
             return RiskDecision::Rejected {
                 reason: "daily loss limit exceeded",
             };
@@ -105,7 +104,7 @@ mod tests {
         RiskConfig {
             max_drawdown_pct: dec!(10),
             max_position_pct: dec!(20),
-            daily_loss_limit: dec!(50),
+            daily_loss_limit_usd: dec!(50),
             max_open_orders: 5,
             circuit_breaker_cooldown_secs: 300,
         }
@@ -113,7 +112,7 @@ mod tests {
 
     fn test_portfolio(value: Decimal, open_orders_count: usize) -> Portfolio {
         let mut p = Portfolio::new();
-        p.total_value_usdt = value;
+        p.total_value_usd = value;
         for i in 0..open_orders_count {
             p.open_orders.push(flowpilot_core::types::Order {
                 id: format!("o{i}"),

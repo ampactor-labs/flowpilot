@@ -69,7 +69,7 @@ impl RiskManager {
         info!(
             max_drawdown_pct = %config.max_drawdown_pct,
             max_position_pct = %config.max_position_pct,
-            daily_loss_limit = %config.daily_loss_limit,
+            daily_loss_limit = %config.daily_loss_limit_usd,
             max_open_orders = config.max_open_orders,
             "risk manager initialized"
         );
@@ -204,7 +204,7 @@ mod tests {
         RiskConfig {
             max_drawdown_pct: dec!(10),
             max_position_pct: dec!(50),
-            daily_loss_limit: dec!(100),
+            daily_loss_limit_usd: dec!(100),
             max_open_orders: 10,
             circuit_breaker_cooldown_secs: 300,
         }
@@ -212,7 +212,7 @@ mod tests {
 
     fn test_portfolio() -> Portfolio {
         let mut p = Portfolio::new();
-        p.total_value_usdt = dec!(1000);
+        p.total_value_usd = dec!(1000);
         p
     }
 

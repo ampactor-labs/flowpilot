@@ -39,7 +39,7 @@ pub struct RiskHandlerState {
     pub circuit_breaker_active: bool,
     pub circuit_breaker_reason: Option<String>,
     pub daily_loss: Decimal,
-    pub daily_loss_limit: Decimal,
+    pub daily_loss_limit_usd: Decimal,
     pub current_drawdown_pct: Decimal,
     pub max_drawdown_pct: Decimal,
     pub open_orders: u32,
@@ -48,12 +48,16 @@ pub struct RiskHandlerState {
 }
 
 impl RiskHandlerState {
-    pub fn new(daily_loss_limit: Decimal, max_drawdown_pct: Decimal, max_open_orders: u32) -> Self {
+    pub fn new(
+        daily_loss_limit_usd: Decimal,
+        max_drawdown_pct: Decimal,
+        max_open_orders: u32,
+    ) -> Self {
         Self {
             circuit_breaker_active: false,
             circuit_breaker_reason: None,
             daily_loss: Decimal::ZERO,
-            daily_loss_limit,
+            daily_loss_limit_usd,
             current_drawdown_pct: Decimal::ZERO,
             max_drawdown_pct,
             open_orders: 0,
@@ -95,9 +99,9 @@ impl RiskHandler for LiveRiskHandler {
             vec![RiskPositionData {
                 asset: "ALL".to_string(),
                 quantity: Decimal::ONE, // Aggregate
-                value_usdt: positions.total_exposure(),
-                pct_of_portfolio: if portfolio.total_value_usdt > Decimal::ZERO {
-                    positions.total_exposure() / portfolio.total_value_usdt * Decimal::from(100)
+                value_usd: positions.total_exposure(),
+                pct_of_portfolio: if portfolio.total_value_usd > Decimal::ZERO {
+                    positions.total_exposure() / portfolio.total_value_usd * Decimal::from(100)
                 } else {
                     Decimal::ZERO
                 },
@@ -106,8 +110,8 @@ impl RiskHandler for LiveRiskHandler {
             Vec::new()
         };
 
-        let daily_loss_pct = if limits.daily_loss_limit > Decimal::ZERO {
-            limits.daily_loss() / limits.daily_loss_limit * Decimal::from(100)
+        let daily_loss_pct = if limits.daily_loss_limit_usd > Decimal::ZERO {
+            limits.daily_loss() / limits.daily_loss_limit_usd * Decimal::from(100)
         } else {
             Decimal::ZERO
         };
@@ -120,7 +124,7 @@ impl RiskHandler for LiveRiskHandler {
                 None
             },
             daily_loss: limits.daily_loss(),
-            daily_loss_limit: limits.daily_loss_limit,
+            daily_loss_limit_usd: limits.daily_loss_limit_usd,
             daily_loss_pct,
             current_drawdown_pct: portfolio.current_drawdown_pct,
             max_drawdown_pct: portfolio.max_drawdown_pct,
@@ -199,8 +203,8 @@ impl RiskHandler for SimpleRiskHandler {
 
         let state = self.state.read().await;
 
-        let daily_loss_pct = if state.daily_loss_limit > Decimal::ZERO {
-            state.daily_loss / state.daily_loss_limit * Decimal::from(100)
+        let daily_loss_pct = if state.daily_loss_limit_usd > Decimal::ZERO {
+            state.daily_loss / state.daily_loss_limit_usd * Decimal::from(100)
         } else {
             Decimal::ZERO
         };
@@ -209,7 +213,7 @@ impl RiskHandler for SimpleRiskHandler {
             circuit_breaker_active: state.circuit_breaker_active,
             circuit_breaker_reason: state.circuit_breaker_reason.clone(),
             daily_loss: state.daily_loss,
-            daily_loss_limit: state.daily_loss_limit,
+            daily_loss_limit_usd: state.daily_loss_limit_usd,
             daily_loss_pct,
             current_drawdown_pct: state.current_drawdown_pct,
             max_drawdown_pct: state.max_drawdown_pct,
@@ -276,7 +280,7 @@ mod tests {
 
         if let Ok(ResponseData::RiskStatus(status)) = result {
             assert!(!status.circuit_breaker_active);
-            assert_eq!(status.daily_loss_limit, dec!(500));
+            assert_eq!(status.daily_loss_limit_usd, dec!(500));
             assert_eq!(status.max_drawdown_pct, dec!(10));
         } else {
             panic!("unexpected response type");
@@ -318,7 +322,7 @@ mod tests {
                 circuit_breaker_active: false,
                 circuit_breaker_reason: None,
                 daily_loss: dec!(50),
-                daily_loss_limit: dec!(500),
+                daily_loss_limit_usd: dec!(500),
                 daily_loss_pct: dec!(10),
                 current_drawdown_pct: dec!(2),
                 max_drawdown_pct: dec!(5),

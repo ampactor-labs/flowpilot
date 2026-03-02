@@ -122,7 +122,7 @@ impl StatusHandler for LiveStatusHandler {
             .collect();
 
         Ok(ResponseData::PortfolioSummary(PortfolioSummaryData {
-            total_value_usdt: portfolio.total_value_usdt,
+            total_value_usd: portfolio.total_value_usd,
             realized_pnl: portfolio.realized_pnl,
             unrealized_pnl: portfolio.unrealized_pnl,
             current_drawdown_pct: portfolio.current_drawdown_pct,
@@ -157,7 +157,7 @@ mod tests {
     #[tokio::test]
     async fn test_live_status_handler_portfolio() {
         let mut portfolio = Portfolio::new();
-        portfolio.total_value_usdt = dec!(10000);
+        portfolio.total_value_usd = dec!(10000);
         portfolio.realized_pnl = dec!(500);
         portfolio.balances.insert("USDT".into(), dec!(5000));
         portfolio.balances.insert("BTC".into(), dec!(0.1));
@@ -169,7 +169,7 @@ mod tests {
         assert!(result.is_ok());
 
         if let Ok(ResponseData::PortfolioSummary(summary)) = result {
-            assert_eq!(summary.total_value_usdt, dec!(10000));
+            assert_eq!(summary.total_value_usd, dec!(10000));
             assert_eq!(summary.realized_pnl, dec!(500));
             assert_eq!(summary.balances.len(), 2);
         } else {

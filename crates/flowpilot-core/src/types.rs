@@ -296,8 +296,8 @@ pub struct Portfolio {
     pub balances: HashMap<String, Decimal>,
     /// All open orders across strategies.
     pub open_orders: Vec<Order>,
-    /// Total portfolio value in USDT.
-    pub total_value_usdt: Decimal,
+    /// Total portfolio value in USD.
+    pub total_value_usd: Decimal,
     /// Unrealized P&L from open positions.
     pub unrealized_pnl: Decimal,
     /// Realized P&L from closed trades.
@@ -316,7 +316,7 @@ impl Portfolio {
         Self {
             balances: HashMap::new(),
             open_orders: Vec::new(),
-            total_value_usdt: Decimal::ZERO,
+            total_value_usd: Decimal::ZERO,
             unrealized_pnl: Decimal::ZERO,
             realized_pnl: Decimal::ZERO,
             peak_value: Decimal::ZERO,
@@ -512,7 +512,7 @@ mod tests {
     #[test]
     fn test_portfolio_default() {
         let p = Portfolio::default();
-        assert_eq!(p.total_value_usdt, Decimal::ZERO);
+        assert_eq!(p.total_value_usd, Decimal::ZERO);
         assert!(p.balances.is_empty());
     }
 }
