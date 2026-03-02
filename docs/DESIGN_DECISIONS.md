@@ -208,18 +208,18 @@ price range width.
 ### Decision
 
 Both modes are supported, selected via `grid_type = "arithmetic"` or
-`grid_type = "geometric"` in `[grid]` config. The `compute_grid_levels` function
+`grid_type = "geometric"` in `[grid]` config. The `calculate_grid_levels` function
 dispatches to the appropriate implementation.
 
 Implementation in `crates/flowpilot-grid/src/grid.rs:21-94`:
 
-**Arithmetic** (`compute_arithmetic_prices`):
+**Arithmetic** (`calculate_arithmetic_prices`):
 ```
 step = (upper - lower) / count
 level[i] = lower + i * step
 ```
 
-**Geometric** (`compute_geometric_prices`):
+**Geometric** (`calculate_geometric_prices`):
 ```
 ratio = (upper / lower) ^ (1 / count)
 level[i] = lower * ratio ^ i
