@@ -25,7 +25,7 @@ use serde::Deserialize;
 use tracing::warn;
 
 use crate::config::AlphaConfig;
-use crate::types::{SafetyCheck, SafetyGate};
+use crate::types::{SafetyGate, SafetyResult};
 
 /// Internal response type for the Tokensafe lite endpoint.
 #[derive(Debug, Deserialize)]
@@ -51,7 +51,7 @@ struct TokensafeLiteResponse {
 }
 
 /// Cache entry: safety check result and the unix timestamp it was cached.
-type CacheEntry = (SafetyCheck, i64);
+type CacheEntry = (SafetyResult, i64);
 
 /// Tokensafe API client for token safety verification.
 pub struct TokensafeClient {
@@ -71,7 +71,7 @@ impl TokensafeClient {
     }
 
     /// Return a cached check if it exists and is younger than 300 seconds.
-    fn get_cached(&self, mint: &str, now: i64) -> Option<SafetyCheck> {
+    fn get_cached(&self, mint: &str, now: i64) -> Option<SafetyResult> {
         let cache = self.cache.lock().ok()?;
         let (check, cached_at) = cache.get(mint)?;
         if now - cached_at < 300 {
@@ -82,7 +82,7 @@ impl TokensafeClient {
     }
 
     /// Insert a check into the cache.
-    fn insert_cache(&self, mint: &str, check: &SafetyCheck, now: i64) {
+    fn insert_cache(&self, mint: &str, check: &SafetyResult, now: i64) {
         if let Ok(mut cache) = self.cache.lock() {
             cache.insert(mint.to_string(), (check.clone(), now));
         }
@@ -91,14 +91,14 @@ impl TokensafeClient {
     /// Force-insert an entry into the cache at a given timestamp.
     /// Used only in tests to set up cache state without making HTTP calls.
     #[cfg(test)]
-    pub fn force_cache(&self, mint: &str, check: SafetyCheck, cached_at: i64) {
+    pub fn force_cache(&self, mint: &str, check: SafetyResult, cached_at: i64) {
         self.insert_cache(mint, &check, cached_at);
     }
 }
 
 #[async_trait::async_trait]
 impl SafetyGate for TokensafeClient {
-    async fn check_token(&self, mint: &str) -> anyhow::Result<SafetyCheck> {
+    async fn check(&self, mint: &str) -> anyhow::Result<SafetyResult> {
         let now = chrono::Utc::now().timestamp();
 
         // Check cache first.
@@ -113,7 +113,7 @@ impl SafetyGate for TokensafeClient {
             Ok(resp) => resp,
             Err(e) => {
                 warn!(mint, error = %e, "tokensafe request failed, marking unsafe");
-                let check = SafetyCheck {
+                let check = SafetyResult {
                     mint: mint.to_string(),
                     risk_score: 100,
                     risk_level: "UNKNOWN".to_string(),
@@ -132,7 +132,7 @@ impl SafetyGate for TokensafeClient {
             Ok(r) => r,
             Err(e) => {
                 warn!(mint, error = %e, "tokensafe response parse failed, marking unsafe");
-                let check = SafetyCheck {
+                let check = SafetyResult {
                     mint: mint.to_string(),
                     risk_score: 100,
                     risk_level: "UNKNOWN".to_string(),
@@ -151,7 +151,7 @@ impl SafetyGate for TokensafeClient {
             && resp.can_sell != Some(false)
             && resp.has_liquidity;
 
-        let check = SafetyCheck {
+        let check = SafetyResult {
             mint: resp.mint,
             risk_score: resp.risk_score,
             risk_level: resp.risk_level,
@@ -200,9 +200,9 @@ mod tests {
         can_sell: Option<bool>,
         has_liquidity: bool,
         max_risk_score: u32,
-    ) -> SafetyCheck {
+    ) -> SafetyResult {
         let is_safe = risk_score <= max_risk_score && can_sell != Some(false) && has_liquidity;
-        SafetyCheck {
+        SafetyResult {
             mint: mint.to_string(),
             risk_score,
             risk_level: if risk_score <= 30 {

@@ -84,7 +84,7 @@ impl AlphaStrategy {
             // 4. Safety gate: check top 5 candidates
             let mut safe_candidate = None;
             for candidate in filtered.iter().take(5) {
-                let check = self.safety.check_token(&candidate.mint).await?;
+                let check = self.safety.check(&candidate.mint).await?;
                 if check.is_safe {
                     safe_candidate = Some(candidate.clone());
                     break;
