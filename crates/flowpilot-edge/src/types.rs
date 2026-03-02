@@ -5,11 +5,7 @@ use mockall::automock;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
-/// USDC mint address on Solana mainnet.
-pub const USDC_MINT: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
-
-/// Wrapped SOL mint address.
-pub const WSOL_MINT: &str = "So11111111111111111111111111111111111111112";
+pub use flowpilot_solana::{USDC_MINT, WSOL_MINT};
 
 // ── Signal types ──
 
@@ -97,37 +93,7 @@ pub struct SafetyResult {
     pub checked_at: i64,
 }
 
-// ── Execution types ──
-
-/// A swap order to execute via Jupiter Ultra.
-#[derive(Debug, Clone)]
-pub struct SwapOrder {
-    /// Input token mint address.
-    pub input_mint: String,
-    /// Output token mint address.
-    pub output_mint: String,
-    /// Amount in the smallest unit of the input token.
-    pub amount_lamports: u64,
-    /// Slippage tolerance in basis points.
-    pub slippage_bps: Option<u16>,
-}
-
-/// Result of an executed swap.
-#[derive(Debug, Clone)]
-pub struct SwapResult {
-    /// On-chain transaction signature.
-    pub signature: String,
-    /// Input token mint.
-    pub input_mint: String,
-    /// Output token mint.
-    pub output_mint: String,
-    /// Amount of input token spent (raw string from Jupiter).
-    pub in_amount: String,
-    /// Amount of output token received (raw string from Jupiter).
-    pub out_amount: String,
-    /// Price impact percentage.
-    pub price_impact: Option<f64>,
-}
+pub use flowpilot_solana::swap::{SwapOrder, SwapResult};
 
 // ── Trigger order types ──
 
@@ -152,14 +118,7 @@ pub struct TriggerOrder {
     pub created_at: i64,
 }
 
-/// Order side.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub enum OrderSide {
-    /// Buying tokens.
-    Buy,
-    /// Selling tokens.
-    Sell,
-}
+pub use flowpilot_core::types::OrderSide;
 
 /// Status of a trigger order.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

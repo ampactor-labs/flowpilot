@@ -33,11 +33,20 @@ pub mod tx;
 /// Keypair loading and wallet management.
 pub mod wallet;
 
+/// Common swap types shared by alpha and edge strategies.
+pub mod swap;
+
 pub use client::SolanaClient;
 pub use jito::JitoClient;
 pub use token::TokenHelper;
 pub use tx::TransactionBuilder;
 pub use wallet::Wallet;
+
+/// USDC mint address on Solana mainnet.
+pub const USDC_MINT: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+
+/// Wrapped SOL mint address.
+pub const WSOL_MINT: &str = "So11111111111111111111111111111111111111112";
 
 #[cfg(test)]
 mod tests {
