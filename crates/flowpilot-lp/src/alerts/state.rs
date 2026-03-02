@@ -74,7 +74,7 @@ impl AutoExitState {
     }
 
     /// Get a pending confirmation.
-    pub fn get_pending(&self, position_id: &str) -> Option<&PendingAutoExit> {
+    pub fn pending(&self, position_id: &str) -> Option<&PendingAutoExit> {
         self.pending_confirmations.get(position_id)
     }
 
@@ -151,12 +151,12 @@ mod tests {
 
         state.add_pending(pending.clone());
 
-        assert!(state.get_pending("pos1").is_some());
-        assert!(state.get_pending("pos2").is_none());
+        assert!(state.pending("pos1").is_some());
+        assert!(state.pending("pos2").is_none());
 
         let removed = state.remove_pending("pos1");
         assert!(removed.is_some());
-        assert!(state.get_pending("pos1").is_none());
+        assert!(state.pending("pos1").is_none());
     }
 
     #[test]
@@ -190,12 +190,12 @@ mod tests {
         state.add_pending(expired);
         state.add_pending(valid);
 
-        assert!(state.get_pending("expired").is_some());
-        assert!(state.get_pending("valid").is_some());
+        assert!(state.pending("expired").is_some());
+        assert!(state.pending("valid").is_some());
 
         state.cleanup_expired();
 
-        assert!(state.get_pending("expired").is_none());
-        assert!(state.get_pending("valid").is_some());
+        assert!(state.pending("expired").is_none());
+        assert!(state.pending("valid").is_some());
     }
 }

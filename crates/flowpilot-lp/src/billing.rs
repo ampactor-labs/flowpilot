@@ -259,7 +259,7 @@ impl UsageTracker {
     }
 
     /// Get total usage for a user within a date range.
-    pub fn get_usage_count(
+    pub fn usage_count(
         &self,
         user_id: &str,
         usage_type: UsageType,
@@ -284,7 +284,7 @@ impl UsageTracker {
     }
 
     /// Get all usage records for a user within a date range.
-    pub fn get_usage_records(
+    pub fn usage_records(
         &self,
         user_id: &str,
         from: DateTime<Utc>,
@@ -322,21 +322,20 @@ impl UsageTracker {
     }
 
     /// Get usage summary for current billing period.
-    pub fn get_current_period_summary(
+    pub fn current_period_summary(
         &self,
         user_id: &str,
         period_start: DateTime<Utc>,
     ) -> Result<UsageSummary, FlowpilotError> {
         let now = Utc::now();
 
-        let rebalances = self.get_usage_count(user_id, UsageType::Rebalance, period_start, now)?;
+        let rebalances = self.usage_count(user_id, UsageType::Rebalance, period_start, now)?;
         let position_opens =
-            self.get_usage_count(user_id, UsageType::PositionOpen, period_start, now)?;
+            self.usage_count(user_id, UsageType::PositionOpen, period_start, now)?;
         let position_closes =
-            self.get_usage_count(user_id, UsageType::PositionClose, period_start, now)?;
-        let fee_collects =
-            self.get_usage_count(user_id, UsageType::FeeCollect, period_start, now)?;
-        let api_calls = self.get_usage_count(user_id, UsageType::ApiCall, period_start, now)?;
+            self.usage_count(user_id, UsageType::PositionClose, period_start, now)?;
+        let fee_collects = self.usage_count(user_id, UsageType::FeeCollect, period_start, now)?;
+        let api_calls = self.usage_count(user_id, UsageType::ApiCall, period_start, now)?;
 
         Ok(UsageSummary {
             user_id: user_id.to_string(),
@@ -513,7 +512,7 @@ impl SubscriptionManager {
     }
 
     /// Get subscription by Stripe customer ID.
-    pub fn get_by_stripe_customer(
+    pub fn by_stripe_customer(
         &self,
         stripe_customer_id: &str,
     ) -> Result<Option<Subscription>, FlowpilotError> {
@@ -688,7 +687,7 @@ impl SubscriptionManager {
     }
 
     /// Get all active subscriptions (for batch processing).
-    pub fn get_active_subscriptions(&self) -> Result<Vec<Subscription>, FlowpilotError> {
+    pub fn active_subscriptions(&self) -> Result<Vec<Subscription>, FlowpilotError> {
         let mut stmt = self
             .conn
             .prepare(
@@ -899,12 +898,12 @@ mod tests {
         let to = Utc::now() + chrono::Duration::hours(1);
 
         let count = tracker
-            .get_usage_count("user1", UsageType::Rebalance, from, to)
+            .usage_count("user1", UsageType::Rebalance, from, to)
             .unwrap();
         assert_eq!(count, 3);
 
         let count2 = tracker
-            .get_usage_count("user2", UsageType::Rebalance, from, to)
+            .usage_count("user2", UsageType::Rebalance, from, to)
             .unwrap();
         assert_eq!(count2, 1);
     }
@@ -922,7 +921,7 @@ mod tests {
         let from = Utc::now() - chrono::Duration::hours(1);
         let to = Utc::now() + chrono::Duration::hours(1);
 
-        let records = tracker.get_usage_records("user1", from, to).unwrap();
+        let records = tracker.usage_records("user1", from, to).unwrap();
         assert_eq!(records.len(), 2);
     }
 
@@ -1041,7 +1040,7 @@ mod tests {
             .update_status("user2", SubscriptionStatus::Canceled)
             .unwrap();
 
-        let active = manager.get_active_subscriptions().unwrap();
+        let active = manager.active_subscriptions().unwrap();
         assert_eq!(active.len(), 2);
         assert!(
             active
@@ -1141,7 +1140,7 @@ mod tests {
 
         manager.upsert(&sub).unwrap();
 
-        let loaded = manager.get_by_stripe_customer("cus_abc").unwrap();
+        let loaded = manager.by_stripe_customer("cus_abc").unwrap();
         assert!(loaded.is_some());
         let loaded = loaded.unwrap();
         assert_eq!(loaded.user_id, "user1");
@@ -1163,7 +1162,7 @@ mod tests {
             .unwrap();
 
         let summary = tracker
-            .get_current_period_summary("user1", period_start)
+            .current_period_summary("user1", period_start)
             .unwrap();
         assert_eq!(summary.rebalances, 3);
         assert_eq!(summary.position_opens, 1);

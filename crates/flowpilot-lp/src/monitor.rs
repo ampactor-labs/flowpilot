@@ -449,7 +449,7 @@ impl<R: PositionReader + 'static> PositionMonitor<R> {
         // Get active positions from chain via the reader
         let positions = self
             .reader
-            .get_positions_for_wallet(&self.config.owner)
+            .positions_for_wallet(&self.config.owner)
             .await
             .map_err(|e| format!("failed to get positions for wallet: {e}"))?;
 
@@ -502,14 +502,14 @@ impl<R: PositionReader + 'static> PositionMonitor<R> {
         // Fetch current position state from chain
         let position = self
             .reader
-            .get_position(position_id)
+            .position(position_id)
             .await
             .map_err(|e| format!("failed to fetch position: {e}"))?;
 
         // Fetch pool state
         let pool = self
             .reader
-            .get_pool_state(&position.pool_address)
+            .pool_state(&position.pool_address)
             .await
             .map_err(|e| format!("failed to fetch pool state: {e}"))?;
 
@@ -609,7 +609,7 @@ impl<R: PositionReader + 'static> PositionMonitor<R> {
 
         // First, clean up any expired pending confirmations
         let expired = auto_exit_monitor
-            .get_all_pending_confirmations()
+            .all_pending_confirmations()
             .iter()
             .filter(|p| chrono::Utc::now() > p.expires_at)
             .map(|p| (p.position_id.clone(), p.pool_name.clone()))
@@ -640,7 +640,7 @@ impl<R: PositionReader + 'static> PositionMonitor<R> {
                 reason,
             } => {
                 // Get the pending confirmation details
-                if let Some(pending) = auto_exit_monitor.get_pending_confirmation(&position_id) {
+                if let Some(pending) = auto_exit_monitor.pending_confirmation(&position_id) {
                     info!(
                         position_id = %position_id,
                         pool_name = %pool_name,
@@ -746,17 +746,17 @@ impl<R: PositionReader + 'static> PositionMonitor<R> {
     }
 
     /// Get a pending auto-exit confirmation by position ID.
-    pub fn get_pending_auto_exit(&self, position_id: &str) -> Option<&PendingAutoExit> {
+    pub fn pending_auto_exit(&self, position_id: &str) -> Option<&PendingAutoExit> {
         self.auto_exit_monitor
             .as_ref()
-            .and_then(|m| m.get_pending_confirmation(position_id))
+            .and_then(|m| m.pending_confirmation(position_id))
     }
 
     /// Get all pending auto-exit confirmations.
-    pub fn get_all_pending_auto_exits(&self) -> Vec<&PendingAutoExit> {
+    pub fn all_pending_auto_exits(&self) -> Vec<&PendingAutoExit> {
         self.auto_exit_monitor
             .as_ref()
-            .map(|m| m.get_all_pending_confirmations())
+            .map(|m| m.all_pending_confirmations())
             .unwrap_or_default()
     }
 
@@ -905,7 +905,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl PositionReader for MockPositionReader {
-        async fn get_position(&self, position_address: &str) -> OrcaResult<LPPosition> {
+        async fn position(&self, position_address: &str) -> OrcaResult<LPPosition> {
             let positions = self.positions.lock().unwrap();
             positions
                 .get(position_address)
@@ -915,12 +915,12 @@ mod tests {
                 })
         }
 
-        async fn get_positions_for_wallet(&self, _wallet: &str) -> OrcaResult<Vec<LPPosition>> {
+        async fn positions_for_wallet(&self, _wallet: &str) -> OrcaResult<Vec<LPPosition>> {
             let positions = self.positions.lock().unwrap();
             Ok(positions.values().map(|(p, _)| p.clone()).collect())
         }
 
-        async fn get_pool_state(&self, pool_address: &str) -> OrcaResult<PoolInfo> {
+        async fn pool_state(&self, pool_address: &str) -> OrcaResult<PoolInfo> {
             let positions = self.positions.lock().unwrap();
             for (_, pool) in positions.values() {
                 if pool.address == pool_address {
@@ -1017,10 +1017,10 @@ mod tests {
 
         reader.add_position(position.clone(), pool.clone());
 
-        let fetched = reader.get_position("pos1").await.unwrap();
+        let fetched = reader.position("pos1").await.unwrap();
         assert_eq!(fetched.id, "pos1");
 
-        let fetched_pool = reader.get_pool_state("pool123").await.unwrap();
+        let fetched_pool = reader.pool_state("pool123").await.unwrap();
         assert_eq!(fetched_pool.current_tick, 0);
     }
 
@@ -1033,7 +1033,7 @@ mod tests {
         reader.add_position(position, pool);
         reader.update_pool_tick("pool123", 500);
 
-        let fetched_pool = reader.get_pool_state("pool123").await.unwrap();
+        let fetched_pool = reader.pool_state("pool123").await.unwrap();
         assert_eq!(fetched_pool.current_tick, 500);
     }
 
@@ -1210,7 +1210,7 @@ mod tests {
         let monitor = PositionMonitor::new(config, reader);
 
         assert!(!monitor.is_auto_exit_enabled());
-        assert!(monitor.get_all_pending_auto_exits().is_empty());
+        assert!(monitor.all_pending_auto_exits().is_empty());
     }
 
     #[test]

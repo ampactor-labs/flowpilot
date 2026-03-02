@@ -254,7 +254,7 @@ impl RebalanceExecutor {
         // Fetch current pool state
         let pool = self
             .protocol
-            .get_pool_state(&position.pool_address)
+            .pool_state(&position.pool_address)
             .await
             .map_err(|e| RebalanceError::PoolNotFound(e.to_string()))?;
 
@@ -284,7 +284,7 @@ impl RebalanceExecutor {
         // Fetch current position state
         let position = self
             .protocol
-            .get_position(position_id)
+            .position(position_id)
             .await
             .map_err(|e| RebalanceError::PositionNotFound(e.to_string()))?;
 
@@ -295,7 +295,7 @@ impl RebalanceExecutor {
         // Fetch pool state
         let pool = self
             .protocol
-            .get_pool_state(&position.pool_address)
+            .pool_state(&position.pool_address)
             .await
             .map_err(|e| RebalanceError::PoolNotFound(e.to_string()))?;
 
@@ -463,7 +463,7 @@ impl RebalanceExecutor {
         // Fetch current position state
         let position = self
             .protocol
-            .get_position(position_id)
+            .position(position_id)
             .await
             .map_err(|e| RebalanceError::PositionNotFound(e.to_string()))?;
 
@@ -586,14 +586,14 @@ impl RebalanceExecutor {
         // Fetch current position state
         let position = self
             .protocol
-            .get_position(position_id)
+            .position(position_id)
             .await
             .map_err(|e| RebalanceError::PositionNotFound(e.to_string()))?;
 
         // Fetch pool state
         let pool = self
             .protocol
-            .get_pool_state(&position.pool_address)
+            .pool_state(&position.pool_address)
             .await
             .map_err(|e| RebalanceError::PoolNotFound(e.to_string()))?;
 

@@ -438,8 +438,8 @@ impl ILAutoExitMonitor {
     }
 
     /// Get a pending auto-exit confirmation for a position.
-    pub fn get_pending_confirmation(&self, position_id: &str) -> Option<&PendingAutoExit> {
-        self.auto_exit_state.get_pending(position_id)
+    pub fn pending_confirmation(&self, position_id: &str) -> Option<&PendingAutoExit> {
+        self.auto_exit_state.pending(position_id)
     }
 
     /// Confirm a pending auto-exit.
@@ -454,7 +454,7 @@ impl ILAutoExitMonitor {
         // Check if there's a pending confirmation
         let pending = self
             .auto_exit_state
-            .get_pending(position_id)
+            .pending(position_id)
             .ok_or_else(|| AutoExitError::PositionNotFound(position_id.to_string()))?;
 
         // Check if it's expired
@@ -482,7 +482,7 @@ impl ILAutoExitMonitor {
     /// This cancels the pending exit and records the rejection.
     pub fn reject_auto_exit(&mut self, position_id: &str) -> Result<(), AutoExitError> {
         // Check if there's a pending confirmation
-        if self.auto_exit_state.get_pending(position_id).is_none() {
+        if self.auto_exit_state.pending(position_id).is_none() {
             return Err(AutoExitError::PositionNotFound(position_id.to_string()));
         }
 
@@ -516,7 +516,7 @@ impl ILAutoExitMonitor {
     }
 
     /// Get all pending confirmations.
-    pub fn get_all_pending_confirmations(&self) -> Vec<&PendingAutoExit> {
+    pub fn all_pending_confirmations(&self) -> Vec<&PendingAutoExit> {
         self.auto_exit_state
             .pending_confirmations
             .values()
@@ -1066,7 +1066,7 @@ mod tests {
 
         // Trigger pending confirmation
         let _ = monitor.evaluate_auto_exit(&position, &pool, &metrics);
-        assert!(monitor.get_pending_confirmation(&position.id).is_some());
+        assert!(monitor.pending_confirmation(&position.id).is_some());
 
         // Confirm the exit
         let result = monitor.confirm_auto_exit(&position.id);
@@ -1075,7 +1075,7 @@ mod tests {
         assert_eq!(pending.position_id, position.id);
 
         // Should be removed from pending
-        assert!(monitor.get_pending_confirmation(&position.id).is_none());
+        assert!(monitor.pending_confirmation(&position.id).is_none());
     }
 
     #[test]
@@ -1107,7 +1107,7 @@ mod tests {
         assert!(result.is_ok());
 
         // Should be removed from pending
-        assert!(monitor.get_pending_confirmation(&position.id).is_none());
+        assert!(monitor.pending_confirmation(&position.id).is_none());
     }
 
     #[test]
@@ -1195,12 +1195,12 @@ mod tests {
 
         // Trigger pending confirmation
         let _ = monitor.evaluate_auto_exit(&position, &pool, &metrics);
-        assert!(monitor.get_pending_confirmation(&position.id).is_some());
+        assert!(monitor.pending_confirmation(&position.id).is_some());
 
         // Close position - should clear all state
         monitor.position_closed(&position.id);
 
         // Pending should be gone
-        assert!(monitor.get_pending_confirmation(&position.id).is_none());
+        assert!(monitor.pending_confirmation(&position.id).is_none());
     }
 }

@@ -304,9 +304,7 @@ mod database_persistence {
             .expect("failed to record position");
 
         // Retrieve and verify
-        let retrieved = db
-            .get_position("db_pos_001")
-            .expect("failed to get position");
+        let retrieved = db.position("db_pos_001").expect("failed to get position");
         assert!(retrieved.is_some());
         let record = retrieved.unwrap();
 
@@ -335,10 +333,7 @@ mod database_persistence {
         db.record_position_closed("db_pos_002", (dec!(0.5), dec!(50)))
             .expect("failed to close");
 
-        let retrieved = db
-            .get_position("db_pos_002")
-            .expect("failed to get")
-            .unwrap();
+        let retrieved = db.position("db_pos_002").expect("failed to get").unwrap();
         assert_eq!(retrieved.status, DbPositionStatus::Closed);
         assert!(retrieved.closed_at.is_some());
         assert_eq!(retrieved.fees_collected_a, Some(dec!(0.5)));
@@ -346,7 +341,7 @@ mod database_persistence {
     }
 
     #[test]
-    fn test_get_active_positions_by_owner() {
+    fn test_active_positions_by_owner() {
         let db = PositionDb::in_memory().expect("failed to create in-memory db");
 
         let owner = "multi_pos_owner";
@@ -365,9 +360,7 @@ mod database_persistence {
             .expect("failed to close");
 
         // Should only return active positions
-        let active = db
-            .get_active_positions(owner)
-            .expect("failed to get active");
+        let active = db.active_positions(owner).expect("failed to get active");
         assert_eq!(active.len(), 2);
         assert!(active.iter().any(|p| p.id == "multi_pos_1"));
         assert!(active.iter().any(|p| p.id == "multi_pos_3"));
@@ -422,19 +415,14 @@ mod database_persistence {
             .expect("failed to record raydium");
 
         // Verify both are stored correctly
-        let orca = db.get_position("orca_pos").expect("failed to get").unwrap();
-        let raydium = db
-            .get_position("raydium_pos")
-            .expect("failed to get")
-            .unwrap();
+        let orca = db.position("orca_pos").expect("failed to get").unwrap();
+        let raydium = db.position("raydium_pos").expect("failed to get").unwrap();
 
         assert_eq!(orca.protocol, Protocol::Orca);
         assert_eq!(raydium.protocol, Protocol::Raydium);
 
         // Both should be in active positions
-        let active = db
-            .get_active_positions(owner)
-            .expect("failed to get active");
+        let active = db.active_positions(owner).expect("failed to get active");
         assert_eq!(active.len(), 2);
     }
 }
@@ -890,7 +878,7 @@ mod multi_protocol {
         db.record_position_opened(&raydium_pos)
             .expect("record raydium");
 
-        let all_positions = db.get_active_positions("multi_user").expect("get active");
+        let all_positions = db.active_positions("multi_user").expect("get active");
         assert_eq!(all_positions.len(), 2);
 
         // Verify different protocols
@@ -916,7 +904,7 @@ mod error_handling {
         assert!(result.is_err());
 
         // Verify position doesn't exist
-        let pos = db.get_position("nonexistent_pos").expect("get");
+        let pos = db.position("nonexistent_pos").expect("get");
         assert!(pos.is_none());
     }
 
@@ -941,10 +929,10 @@ mod error_handling {
     }
 
     #[test]
-    fn test_get_positions_empty_owner() {
+    fn test_positions_empty_owner() {
         let db = PositionDb::in_memory().expect("failed to create db");
 
-        let positions = db.get_active_positions("nonexistent_owner").expect("get");
+        let positions = db.active_positions("nonexistent_owner").expect("get");
         assert!(positions.is_empty());
     }
 }
@@ -984,7 +972,7 @@ mod full_workflow {
             .expect("record position");
 
         // Verify position is active
-        let active = db.get_active_positions(owner).expect("get active");
+        let active = db.active_positions(owner).expect("get active");
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].status, DbPositionStatus::Active);
 
@@ -1085,14 +1073,14 @@ mod full_workflow {
             .expect("close position");
 
         // Verify closed
-        let record = db.get_position(&position.id).expect("get").unwrap();
+        let record = db.position(&position.id).expect("get").unwrap();
         assert_eq!(record.status, DbPositionStatus::Closed);
         assert!(record.closed_at.is_some());
         assert_eq!(record.fees_collected_a, Some(dec!(0.5)));
         assert_eq!(record.fees_collected_b, Some(dec!(50)));
 
         // Active count should be 0
-        let active_after = db.get_active_positions(owner).expect("get active");
+        let active_after = db.active_positions(owner).expect("get active");
         assert!(active_after.is_empty());
     }
 }
@@ -1296,7 +1284,7 @@ mod complete_workflow {
 
         db.record_position_opened(&position)
             .expect("record position");
-        let active = db.get_active_positions(owner).expect("get active");
+        let active = db.active_positions(owner).expect("get active");
         assert_eq!(active.len(), 1);
 
         // === Phase 3: Monitor - Position in range ===
@@ -1392,14 +1380,14 @@ mod complete_workflow {
         db.record_position_opened(&rebalanced_position)
             .expect("record new");
 
-        let active_after = db.get_active_positions(owner).expect("get active");
+        let active_after = db.active_positions(owner).expect("get active");
         assert_eq!(active_after.len(), 1);
         assert_eq!(active_after[0].id, "workflow_pos_002");
 
         // === Phase 7: Final close ===
         db.record_position_closed(&rebalanced_position.id, (dec!(0.3), dec!(30)))
             .expect("close");
-        let final_active = db.get_active_positions(owner).expect("get active");
+        let final_active = db.active_positions(owner).expect("get active");
         assert!(final_active.is_empty());
     }
 
@@ -1432,7 +1420,7 @@ mod complete_workflow {
         db.record_position_opened(&raydium_position)
             .expect("record raydium");
 
-        let active = db.get_active_positions(owner).expect("get active");
+        let active = db.active_positions(owner).expect("get active");
         assert_eq!(active.len(), 2);
 
         let conservative = HoldStrategy;
@@ -1463,7 +1451,7 @@ mod complete_workflow {
         db.record_position_closed(&raydium_position.id, (dec!(0.05), dec!(5)))
             .expect("close");
 
-        let final_active = db.get_active_positions(owner).expect("get active");
+        let final_active = db.active_positions(owner).expect("get active");
         assert!(final_active.is_empty());
     }
 
@@ -1492,11 +1480,11 @@ mod complete_workflow {
             .expect("close");
         assert_eq!(db.count_active_positions(owner).expect("count"), 3);
 
-        let pos2 = db.get_position("cons_pos_2").expect("get").unwrap();
+        let pos2 = db.position("cons_pos_2").expect("get").unwrap();
         assert_eq!(pos2.status, DbPositionStatus::Closed);
         assert!(pos2.closed_at.is_some());
 
-        let active = db.get_active_positions(owner).expect("get active");
+        let active = db.active_positions(owner).expect("get active");
         let active_ids: Vec<_> = active.iter().map(|p| p.id.as_str()).collect();
         assert!(active_ids.contains(&"cons_pos_1"));
         assert!(active_ids.contains(&"cons_pos_3"));

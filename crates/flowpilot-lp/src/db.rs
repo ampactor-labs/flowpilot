@@ -236,7 +236,7 @@ impl PositionDb {
     }
 
     /// Get a position by ID.
-    pub fn get_position(&self, id: &str) -> Result<Option<PositionRecord>, FlowpilotError> {
+    pub fn position(&self, id: &str) -> Result<Option<PositionRecord>, FlowpilotError> {
         let mut stmt = self
             .conn
             .prepare(
@@ -276,7 +276,7 @@ impl PositionDb {
     }
 
     /// Get all active positions for an owner.
-    pub fn get_active_positions(&self, owner: &str) -> Result<Vec<PositionRecord>, FlowpilotError> {
+    pub fn active_positions(&self, owner: &str) -> Result<Vec<PositionRecord>, FlowpilotError> {
         let mut stmt = self
             .conn
             .prepare(
@@ -316,7 +316,7 @@ impl PositionDb {
     }
 
     /// Get all positions for an owner (including closed).
-    pub fn get_all_positions(&self, owner: &str) -> Result<Vec<PositionRecord>, FlowpilotError> {
+    pub fn all_positions(&self, owner: &str) -> Result<Vec<PositionRecord>, FlowpilotError> {
         let mut stmt = self
             .conn
             .prepare(
@@ -356,7 +356,7 @@ impl PositionDb {
     }
 
     /// Get positions by pool.
-    pub fn get_positions_by_pool(&self, pool: &str) -> Result<Vec<PositionRecord>, FlowpilotError> {
+    pub fn positions_by_pool(&self, pool: &str) -> Result<Vec<PositionRecord>, FlowpilotError> {
         let mut stmt = self
             .conn
             .prepare(
@@ -441,7 +441,7 @@ impl PositionDb {
     }
 
     /// Get performance fee tracker for a position.
-    pub fn get_fee_tracker(
+    pub fn fee_tracker(
         &self,
         position_id: &str,
     ) -> Result<Option<PositionFeeTracker>, FlowpilotError> {
@@ -651,7 +651,7 @@ mod tests {
 
         db.record_position_opened(&position).unwrap();
 
-        let loaded = db.get_position("pos1").unwrap();
+        let loaded = db.position("pos1").unwrap();
         assert!(loaded.is_some());
 
         let record = loaded.unwrap();
@@ -669,7 +669,7 @@ mod tests {
     #[test]
     fn test_get_nonexistent_position() {
         let db = PositionDb::in_memory().unwrap();
-        let result = db.get_position("nonexistent").unwrap();
+        let result = db.position("nonexistent").unwrap();
         assert!(result.is_none());
     }
 
@@ -682,7 +682,7 @@ mod tests {
         db.record_position_closed("pos2", (dec!(5.5), dec!(100.25)))
             .unwrap();
 
-        let record = db.get_position("pos2").unwrap().unwrap();
+        let record = db.position("pos2").unwrap().unwrap();
         assert_eq!(record.status, DbPositionStatus::Closed);
         assert!(record.closed_at.is_some());
         assert_eq!(record.fees_collected_a, Some(dec!(5.5)));
@@ -727,7 +727,7 @@ mod tests {
             .unwrap();
 
         // Get active positions for ownerA
-        let active = db.get_active_positions("ownerA").unwrap();
+        let active = db.active_positions("ownerA").unwrap();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].id, "pos5");
     }
@@ -743,7 +743,7 @@ mod tests {
         db.record_position_closed("pos7", (dec!(1), dec!(2)))
             .unwrap();
 
-        let all = db.get_all_positions("ownerC").unwrap();
+        let all = db.all_positions("ownerC").unwrap();
         assert_eq!(all.len(), 2);
 
         let active_count = all
@@ -792,10 +792,10 @@ mod tests {
         db.record_position_opened(&pos2).unwrap();
         db.record_position_opened(&pos3).unwrap();
 
-        let eth_positions = db.get_positions_by_pool("ETH/USDC").unwrap();
+        let eth_positions = db.positions_by_pool("ETH/USDC").unwrap();
         assert_eq!(eth_positions.len(), 2);
 
-        let sol_positions = db.get_positions_by_pool("SOL/USDC").unwrap();
+        let sol_positions = db.positions_by_pool("SOL/USDC").unwrap();
         assert_eq!(sol_positions.len(), 1);
     }
 
@@ -807,7 +807,7 @@ mod tests {
         db.record_position_opened(&position).unwrap();
         db.mark_liquidated("pos15").unwrap();
 
-        let record = db.get_position("pos15").unwrap().unwrap();
+        let record = db.position("pos15").unwrap().unwrap();
         assert_eq!(record.status, DbPositionStatus::Liquidated);
         assert!(record.closed_at.is_some());
         assert!(record.fees_collected_a.is_none());
@@ -842,7 +842,7 @@ mod tests {
 
         db.record_position_opened(&position).unwrap();
 
-        let record = db.get_position("precise").unwrap().unwrap();
+        let record = db.position("precise").unwrap().unwrap();
         assert_eq!(record.protocol, Protocol::Raydium);
         assert_eq!(record.entry_price, dec!(45123.456789012345));
         assert_eq!(record.token_a_deposited, dec!(0.00001234));
@@ -866,7 +866,7 @@ mod tests {
         let db = PositionDb::in_memory().unwrap();
 
         // Not found initially
-        assert!(db.get_fee_tracker("pos_fee_1").unwrap().is_none());
+        assert!(db.fee_tracker("pos_fee_1").unwrap().is_none());
 
         // Insert
         let mut tracker = PositionFeeTracker::new("pos_fee_1");
@@ -874,7 +874,7 @@ mod tests {
 
         db.upsert_fee_tracker(&tracker).unwrap();
 
-        let loaded = db.get_fee_tracker("pos_fee_1").unwrap().unwrap();
+        let loaded = db.fee_tracker("pos_fee_1").unwrap().unwrap();
         assert_eq!(loaded.position_id, "pos_fee_1");
         assert_eq!(loaded.total_fees_collected_a, dec!(10));
         assert_eq!(loaded.total_fees_collected_b, dec!(20));
@@ -887,7 +887,7 @@ mod tests {
         tracker2.record_collection(dec!(5), dec!(15), dec!(0.5), dec!(1.5));
         db.upsert_fee_tracker(&tracker2).unwrap();
 
-        let reloaded = db.get_fee_tracker("pos_fee_1").unwrap().unwrap();
+        let reloaded = db.fee_tracker("pos_fee_1").unwrap().unwrap();
         assert_eq!(reloaded.total_fees_collected_a, dec!(15));
         assert_eq!(reloaded.total_fees_collected_b, dec!(35));
         assert_eq!(reloaded.total_performance_fees_a, dec!(1.5));

@@ -87,13 +87,13 @@ pub type OrcaResult<T> = Result<T, OrcaError>;
 #[async_trait]
 pub trait PositionReader: Send + Sync {
     /// Get a single position by its address.
-    async fn get_position(&self, position_address: &str) -> OrcaResult<LPPosition>;
+    async fn position(&self, position_address: &str) -> OrcaResult<LPPosition>;
 
     /// Get all positions for a wallet.
-    async fn get_positions_for_wallet(&self, wallet: &str) -> OrcaResult<Vec<LPPosition>>;
+    async fn positions_for_wallet(&self, wallet: &str) -> OrcaResult<Vec<LPPosition>>;
 
     /// Get pool state by pool address.
-    async fn get_pool_state(&self, pool_address: &str) -> OrcaResult<PoolInfo>;
+    async fn pool_state(&self, pool_address: &str) -> OrcaResult<PoolInfo>;
 }
 
 /// Whirlpool state parsed from on-chain account.
@@ -465,7 +465,7 @@ impl OrcaClient {
     }
 
     /// Calculate the start tick index for a tick array containing the given tick.
-    pub fn get_tick_array_start_index(tick_index: i32, tick_spacing: i32) -> i32 {
+    pub fn tick_array_start_index(tick_index: i32, tick_spacing: i32) -> i32 {
         let ticks_per_array = TICK_ARRAY_SIZE * tick_spacing;
         let mut start = tick_index / ticks_per_array * ticks_per_array;
         if tick_index < 0 && tick_index % ticks_per_array != 0 {
@@ -510,12 +510,12 @@ impl OrcaClient {
             get_associated_token_address(&wallet.pubkey(), &position_mint_pubkey);
 
         // Get tick spacing from pool state
-        let pool_state = self.get_whirlpool_state(pool).await?;
+        let pool_state = self.whirlpool_state(pool).await?;
         let tick_spacing = pool_state.tick_spacing;
 
         // Calculate tick array start indices
-        let lower_tick_array_start = Self::get_tick_array_start_index(lower_tick, tick_spacing);
-        let upper_tick_array_start = Self::get_tick_array_start_index(upper_tick, tick_spacing);
+        let lower_tick_array_start = Self::tick_array_start_index(lower_tick, tick_spacing);
+        let upper_tick_array_start = Self::tick_array_start_index(upper_tick, tick_spacing);
 
         // Derive tick array PDAs
         let (lower_tick_array, _) = Self::derive_tick_array_pda(pool, lower_tick_array_start);
@@ -687,7 +687,7 @@ impl OrcaClient {
     }
 
     /// Parse whirlpool state from account data.
-    pub async fn get_whirlpool_state(&self, pool: &Pubkey) -> OrcaResult<WhirlpoolState> {
+    pub async fn whirlpool_state(&self, pool: &Pubkey) -> OrcaResult<WhirlpoolState> {
         let solana = self
             .solana
             .as_ref()
@@ -892,14 +892,10 @@ impl OrcaClient {
         let pool_state = Self::parse_whirlpool_state(&pool_data)?;
 
         // Calculate tick array addresses
-        let lower_tick_array_start = Self::get_tick_array_start_index(
-            position_state.tick_lower_index,
-            pool_state.tick_spacing,
-        );
-        let upper_tick_array_start = Self::get_tick_array_start_index(
-            position_state.tick_upper_index,
-            pool_state.tick_spacing,
-        );
+        let lower_tick_array_start =
+            Self::tick_array_start_index(position_state.tick_lower_index, pool_state.tick_spacing);
+        let upper_tick_array_start =
+            Self::tick_array_start_index(position_state.tick_upper_index, pool_state.tick_spacing);
 
         let (tick_array_lower, _) =
             Self::derive_tick_array_pda(&position_state.whirlpool, lower_tick_array_start);
@@ -1089,14 +1085,10 @@ impl OrcaClient {
         let pool_state = Self::parse_whirlpool_state(&pool_data)?;
 
         // Calculate tick array addresses
-        let lower_tick_array_start = Self::get_tick_array_start_index(
-            position_state.tick_lower_index,
-            pool_state.tick_spacing,
-        );
-        let upper_tick_array_start = Self::get_tick_array_start_index(
-            position_state.tick_upper_index,
-            pool_state.tick_spacing,
-        );
+        let lower_tick_array_start =
+            Self::tick_array_start_index(position_state.tick_lower_index, pool_state.tick_spacing);
+        let upper_tick_array_start =
+            Self::tick_array_start_index(position_state.tick_upper_index, pool_state.tick_spacing);
 
         let (tick_array_lower, _) =
             Self::derive_tick_array_pda(&position_state.whirlpool, lower_tick_array_start);
@@ -1248,14 +1240,10 @@ impl OrcaClient {
         let pool_state = Self::parse_whirlpool_state(&pool_data)?;
 
         // Calculate tick array addresses
-        let lower_tick_array_start = Self::get_tick_array_start_index(
-            position_state.tick_lower_index,
-            pool_state.tick_spacing,
-        );
-        let upper_tick_array_start = Self::get_tick_array_start_index(
-            position_state.tick_upper_index,
-            pool_state.tick_spacing,
-        );
+        let lower_tick_array_start =
+            Self::tick_array_start_index(position_state.tick_lower_index, pool_state.tick_spacing);
+        let upper_tick_array_start =
+            Self::tick_array_start_index(position_state.tick_upper_index, pool_state.tick_spacing);
 
         let (tick_array_lower, _) =
             Self::derive_tick_array_pda(&position_state.whirlpool, lower_tick_array_start);
@@ -1435,12 +1423,12 @@ impl OrcaClient {
         let position_token_account = get_associated_token_address(owner, &position_mint_pubkey);
 
         // Get tick spacing from pool state
-        let pool_state = self.get_whirlpool_state(pool).await?;
+        let pool_state = self.whirlpool_state(pool).await?;
         let tick_spacing = pool_state.tick_spacing;
 
         // Calculate tick array start indices
-        let lower_tick_array_start = Self::get_tick_array_start_index(lower_tick, tick_spacing);
-        let upper_tick_array_start = Self::get_tick_array_start_index(upper_tick, tick_spacing);
+        let lower_tick_array_start = Self::tick_array_start_index(lower_tick, tick_spacing);
+        let upper_tick_array_start = Self::tick_array_start_index(upper_tick, tick_spacing);
 
         // Derive tick array PDAs
         let (lower_tick_array, _) = Self::derive_tick_array_pda(pool, lower_tick_array_start);
@@ -1559,14 +1547,10 @@ impl OrcaClient {
         let pool_state = Self::parse_whirlpool_state(&pool_data)?;
 
         // Calculate tick array addresses
-        let lower_tick_array_start = Self::get_tick_array_start_index(
-            position_state.tick_lower_index,
-            pool_state.tick_spacing,
-        );
-        let upper_tick_array_start = Self::get_tick_array_start_index(
-            position_state.tick_upper_index,
-            pool_state.tick_spacing,
-        );
+        let lower_tick_array_start =
+            Self::tick_array_start_index(position_state.tick_lower_index, pool_state.tick_spacing);
+        let upper_tick_array_start =
+            Self::tick_array_start_index(position_state.tick_upper_index, pool_state.tick_spacing);
 
         let (tick_array_lower, _) =
             Self::derive_tick_array_pda(&position_state.whirlpool, lower_tick_array_start);
@@ -1686,14 +1670,10 @@ impl OrcaClient {
         let pool_state = Self::parse_whirlpool_state(&pool_data)?;
 
         // Calculate tick array addresses
-        let lower_tick_array_start = Self::get_tick_array_start_index(
-            position_state.tick_lower_index,
-            pool_state.tick_spacing,
-        );
-        let upper_tick_array_start = Self::get_tick_array_start_index(
-            position_state.tick_upper_index,
-            pool_state.tick_spacing,
-        );
+        let lower_tick_array_start =
+            Self::tick_array_start_index(position_state.tick_lower_index, pool_state.tick_spacing);
+        let upper_tick_array_start =
+            Self::tick_array_start_index(position_state.tick_upper_index, pool_state.tick_spacing);
 
         let (tick_array_lower, _) =
             Self::derive_tick_array_pda(&position_state.whirlpool, lower_tick_array_start);
@@ -1801,14 +1781,10 @@ impl OrcaClient {
         let pool_state = Self::parse_whirlpool_state(&pool_data)?;
 
         // Calculate tick array addresses
-        let lower_tick_array_start = Self::get_tick_array_start_index(
-            position_state.tick_lower_index,
-            pool_state.tick_spacing,
-        );
-        let upper_tick_array_start = Self::get_tick_array_start_index(
-            position_state.tick_upper_index,
-            pool_state.tick_spacing,
-        );
+        let lower_tick_array_start =
+            Self::tick_array_start_index(position_state.tick_lower_index, pool_state.tick_spacing);
+        let upper_tick_array_start =
+            Self::tick_array_start_index(position_state.tick_upper_index, pool_state.tick_spacing);
 
         let (tick_array_lower, _) =
             Self::derive_tick_array_pda(&position_state.whirlpool, lower_tick_array_start);
@@ -1912,14 +1888,10 @@ impl OrcaClient {
         let pool_state = Self::parse_whirlpool_state(&pool_data)?;
 
         // Calculate tick array addresses
-        let lower_tick_array_start = Self::get_tick_array_start_index(
-            position_state.tick_lower_index,
-            pool_state.tick_spacing,
-        );
-        let upper_tick_array_start = Self::get_tick_array_start_index(
-            position_state.tick_upper_index,
-            pool_state.tick_spacing,
-        );
+        let lower_tick_array_start =
+            Self::tick_array_start_index(position_state.tick_lower_index, pool_state.tick_spacing);
+        let upper_tick_array_start =
+            Self::tick_array_start_index(position_state.tick_upper_index, pool_state.tick_spacing);
 
         let (tick_array_lower, _) =
             Self::derive_tick_array_pda(&position_state.whirlpool, lower_tick_array_start);
@@ -2020,7 +1992,7 @@ impl OrcaClient {
 
 #[async_trait]
 impl PositionReader for OrcaClient {
-    async fn get_position(&self, position_mint_str: &str) -> OrcaResult<LPPosition> {
+    async fn position(&self, position_mint_str: &str) -> OrcaResult<LPPosition> {
         let position_mint = Pubkey::from_str(position_mint_str)
             .map_err(|e| OrcaError::InvalidPubkey(format!("invalid position mint: {e}")))?;
 
@@ -2040,7 +2012,7 @@ impl PositionReader for OrcaClient {
         ))
     }
 
-    async fn get_positions_for_wallet(&self, wallet: &str) -> OrcaResult<Vec<LPPosition>> {
+    async fn positions_for_wallet(&self, wallet: &str) -> OrcaResult<Vec<LPPosition>> {
         let wallet_pubkey = Pubkey::from_str(wallet)
             .map_err(|e| OrcaError::InvalidPubkey(format!("invalid wallet: {e}")))?;
 
@@ -2085,7 +2057,7 @@ impl PositionReader for OrcaClient {
             let mint = Pubkey::try_from(&account.data[0..32])
                 .map_err(|e| OrcaError::InvalidAccountData(format!("invalid mint pubkey: {e}")))?;
 
-            match self.get_position(&mint.to_string()).await {
+            match self.position(&mint.to_string()).await {
                 Ok(mut position) => {
                     position.owner = wallet.to_string();
                     debug!(position_id = %position.id, pool = %position.pool_address, "found position");
@@ -2102,7 +2074,7 @@ impl PositionReader for OrcaClient {
         Ok(positions)
     }
 
-    async fn get_pool_state(&self, pool_address: &str) -> OrcaResult<PoolInfo> {
+    async fn pool_state(&self, pool_address: &str) -> OrcaResult<PoolInfo> {
         let pool_pubkey = Pubkey::from_str(pool_address)
             .map_err(|e| OrcaError::InvalidPubkey(format!("invalid pool address: {e}")))?;
 
@@ -2146,18 +2118,12 @@ mod tests {
     #[test]
     fn test_get_tick_array_start_index_positive() {
         let tick_spacing = 64;
-        assert_eq!(OrcaClient::get_tick_array_start_index(0, tick_spacing), 0);
-        assert_eq!(OrcaClient::get_tick_array_start_index(100, tick_spacing), 0);
+        assert_eq!(OrcaClient::tick_array_start_index(0, tick_spacing), 0);
+        assert_eq!(OrcaClient::tick_array_start_index(100, tick_spacing), 0);
+        assert_eq!(OrcaClient::tick_array_start_index(5631, tick_spacing), 0);
+        assert_eq!(OrcaClient::tick_array_start_index(5632, tick_spacing), 5632);
         assert_eq!(
-            OrcaClient::get_tick_array_start_index(5631, tick_spacing),
-            0
-        );
-        assert_eq!(
-            OrcaClient::get_tick_array_start_index(5632, tick_spacing),
-            5632
-        );
-        assert_eq!(
-            OrcaClient::get_tick_array_start_index(10000, tick_spacing),
+            OrcaClient::tick_array_start_index(10000, tick_spacing),
             5632
         );
     }
@@ -2165,20 +2131,17 @@ mod tests {
     #[test]
     fn test_get_tick_array_start_index_negative() {
         let tick_spacing = 64;
+        assert_eq!(OrcaClient::tick_array_start_index(-1, tick_spacing), -5632);
         assert_eq!(
-            OrcaClient::get_tick_array_start_index(-1, tick_spacing),
+            OrcaClient::tick_array_start_index(-100, tick_spacing),
             -5632
         );
         assert_eq!(
-            OrcaClient::get_tick_array_start_index(-100, tick_spacing),
+            OrcaClient::tick_array_start_index(-5632, tick_spacing),
             -5632
         );
         assert_eq!(
-            OrcaClient::get_tick_array_start_index(-5632, tick_spacing),
-            -5632
-        );
-        assert_eq!(
-            OrcaClient::get_tick_array_start_index(-5633, tick_spacing),
+            OrcaClient::tick_array_start_index(-5633, tick_spacing),
             -11264
         );
     }
@@ -2269,7 +2232,7 @@ mod tests {
     async fn test_get_positions_for_wallet_returns_empty() {
         let client = OrcaClient::new("https://api.mainnet-beta.solana.com");
         let positions = client
-            .get_positions_for_wallet("11111111111111111111111111111111")
+            .positions_for_wallet("11111111111111111111111111111111")
             .await
             .unwrap();
         assert!(positions.is_empty());

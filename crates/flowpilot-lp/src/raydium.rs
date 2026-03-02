@@ -299,7 +299,7 @@ impl RaydiumClient {
     }
 
     /// Fetch raw pool state from an on-chain account.
-    pub async fn get_raw_pool_state(&self, pool_pubkey: &Pubkey) -> Result<PoolState, OrcaError> {
+    pub async fn raw_pool_state(&self, pool_pubkey: &Pubkey) -> Result<PoolState, OrcaError> {
         let data = self
             .solana
             .get_account_data(pool_pubkey)
@@ -385,7 +385,7 @@ impl RaydiumClient {
     }
 
     /// Fetch a raw position by its public key.
-    pub async fn get_raw_position(&self, position_pubkey: &Pubkey) -> Result<Position, OrcaError> {
+    pub async fn raw_position(&self, position_pubkey: &Pubkey) -> Result<Position, OrcaError> {
         let data = self
             .solana
             .get_account_data(position_pubkey)
@@ -414,7 +414,7 @@ impl RaydiumClient {
     }
 
     /// Fetch all raw positions owned by a wallet.
-    pub async fn get_raw_positions_for_wallet(
+    pub async fn raw_positions_for_wallet(
         &self,
         wallet: &Pubkey,
     ) -> Result<Vec<Position>, OrcaError> {
@@ -521,7 +521,7 @@ impl RaydiumClient {
     }
 
     /// Calculate the start tick index for a tick array containing the given tick.
-    pub fn get_tick_array_start_index(tick_index: i32, tick_spacing: u16) -> i32 {
+    pub fn tick_array_start_index(tick_index: i32, tick_spacing: u16) -> i32 {
         let ticks_per_array = TICK_ARRAY_SIZE * tick_spacing as i32;
         let mut start = tick_index / ticks_per_array * ticks_per_array;
         if tick_index < 0 && tick_index % ticks_per_array != 0 {
@@ -552,7 +552,7 @@ impl RaydiumClient {
         owner: &Pubkey,
     ) -> OrcaResult<OpenPositionResult> {
         // Fetch pool state
-        let pool_state = self.get_raw_pool_state(pool_address).await?;
+        let pool_state = self.raw_pool_state(pool_address).await?;
 
         // Create a new keypair for the NFT mint
         let nft_mint_keypair = Keypair::new();
@@ -567,9 +567,9 @@ impl RaydiumClient {
 
         // Derive tick arrays
         let lower_tick_array_start =
-            Self::get_tick_array_start_index(tick_lower, pool_state.tick_spacing);
+            Self::tick_array_start_index(tick_lower, pool_state.tick_spacing);
         let upper_tick_array_start =
-            Self::get_tick_array_start_index(tick_upper, pool_state.tick_spacing);
+            Self::tick_array_start_index(tick_upper, pool_state.tick_spacing);
         let (tick_array_lower, _) =
             Self::derive_tick_array_pda(pool_address, lower_tick_array_start);
         let (tick_array_upper, _) =
@@ -662,16 +662,16 @@ impl RaydiumClient {
         owner: &Pubkey,
     ) -> OrcaResult<ClosePositionResult> {
         // Fetch position state
-        let position = self.get_raw_position(position_address).await?;
+        let position = self.raw_position(position_address).await?;
 
         // Fetch pool state
-        let pool_state = self.get_raw_pool_state(&position.pool_id).await?;
+        let pool_state = self.raw_pool_state(&position.pool_id).await?;
 
         // Derive tick arrays
         let lower_tick_array_start =
-            Self::get_tick_array_start_index(position.tick_lower, pool_state.tick_spacing);
+            Self::tick_array_start_index(position.tick_lower, pool_state.tick_spacing);
         let upper_tick_array_start =
-            Self::get_tick_array_start_index(position.tick_upper, pool_state.tick_spacing);
+            Self::tick_array_start_index(position.tick_upper, pool_state.tick_spacing);
         let (tick_array_lower, _) =
             Self::derive_tick_array_pda(&position.pool_id, lower_tick_array_start);
         let (tick_array_upper, _) =
@@ -770,10 +770,10 @@ impl RaydiumClient {
         owner: &Pubkey,
     ) -> OrcaResult<CollectFeesResult> {
         // Fetch position state
-        let position = self.get_raw_position(position_address).await?;
+        let position = self.raw_position(position_address).await?;
 
         // Fetch pool state
-        let pool_state = self.get_raw_pool_state(&position.pool_id).await?;
+        let pool_state = self.raw_pool_state(&position.pool_id).await?;
 
         // Token accounts
         let nft_token_account = get_associated_token_address(owner, nft_mint);
@@ -833,16 +833,16 @@ impl RaydiumClient {
         amount_1_max: u64,
     ) -> OrcaResult<IncreaseLiquidityResult> {
         // Fetch position state
-        let position = self.get_raw_position(position_address).await?;
+        let position = self.raw_position(position_address).await?;
 
         // Fetch pool state
-        let pool_state = self.get_raw_pool_state(&position.pool_id).await?;
+        let pool_state = self.raw_pool_state(&position.pool_id).await?;
 
         // Derive tick arrays
         let lower_tick_array_start =
-            Self::get_tick_array_start_index(position.tick_lower, pool_state.tick_spacing);
+            Self::tick_array_start_index(position.tick_lower, pool_state.tick_spacing);
         let upper_tick_array_start =
-            Self::get_tick_array_start_index(position.tick_upper, pool_state.tick_spacing);
+            Self::tick_array_start_index(position.tick_upper, pool_state.tick_spacing);
         let (tick_array_lower, _) =
             Self::derive_tick_array_pda(&position.pool_id, lower_tick_array_start);
         let (tick_array_upper, _) =
@@ -917,16 +917,16 @@ impl RaydiumClient {
         amount_1_min: u64,
     ) -> OrcaResult<DecreaseLiquidityResult> {
         // Fetch position state
-        let position = self.get_raw_position(position_address).await?;
+        let position = self.raw_position(position_address).await?;
 
         // Fetch pool state
-        let pool_state = self.get_raw_pool_state(&position.pool_id).await?;
+        let pool_state = self.raw_pool_state(&position.pool_id).await?;
 
         // Derive tick arrays
         let lower_tick_array_start =
-            Self::get_tick_array_start_index(position.tick_lower, pool_state.tick_spacing);
+            Self::tick_array_start_index(position.tick_lower, pool_state.tick_spacing);
         let upper_tick_array_start =
-            Self::get_tick_array_start_index(position.tick_upper, pool_state.tick_spacing);
+            Self::tick_array_start_index(position.tick_upper, pool_state.tick_spacing);
         let (tick_array_lower, _) =
             Self::derive_tick_array_pda(&position.pool_id, lower_tick_array_start);
         let (tick_array_upper, _) =
@@ -1252,25 +1252,25 @@ impl RaydiumClient {
 
 #[async_trait]
 impl PositionReader for RaydiumClient {
-    async fn get_position(&self, position_address: &str) -> OrcaResult<LPPosition> {
+    async fn position(&self, position_address: &str) -> OrcaResult<LPPosition> {
         let position_pubkey = Pubkey::from_str(position_address)
             .map_err(|e| OrcaError::InvalidAccountData(format!("invalid pubkey: {e}")))?;
 
-        let raw_position = self.get_raw_position(&position_pubkey).await?;
-        let pool_state = self.get_raw_pool_state(&raw_position.pool_id).await?;
+        let raw_position = self.raw_position(&position_pubkey).await?;
+        let pool_state = self.raw_pool_state(&raw_position.pool_id).await?;
 
         Ok(raw_to_lp_position(&raw_position, &pool_state))
     }
 
-    async fn get_positions_for_wallet(&self, wallet: &str) -> OrcaResult<Vec<LPPosition>> {
+    async fn positions_for_wallet(&self, wallet: &str) -> OrcaResult<Vec<LPPosition>> {
         let wallet_pubkey = Pubkey::from_str(wallet)
             .map_err(|e| OrcaError::InvalidAccountData(format!("invalid wallet pubkey: {e}")))?;
 
-        let raw_positions = self.get_raw_positions_for_wallet(&wallet_pubkey).await?;
+        let raw_positions = self.raw_positions_for_wallet(&wallet_pubkey).await?;
 
         let mut positions = Vec::new();
         for raw_position in raw_positions {
-            if let Ok(pool_state) = self.get_raw_pool_state(&raw_position.pool_id).await {
+            if let Ok(pool_state) = self.raw_pool_state(&raw_position.pool_id).await {
                 positions.push(raw_to_lp_position(&raw_position, &pool_state));
             }
         }
@@ -1278,11 +1278,11 @@ impl PositionReader for RaydiumClient {
         Ok(positions)
     }
 
-    async fn get_pool_state(&self, pool_address: &str) -> OrcaResult<PoolInfo> {
+    async fn pool_state(&self, pool_address: &str) -> OrcaResult<PoolInfo> {
         let pool_pubkey = Pubkey::from_str(pool_address)
             .map_err(|e| OrcaError::InvalidAccountData(format!("invalid pool pubkey: {e}")))?;
 
-        let raw_pool = self.get_raw_pool_state(&pool_pubkey).await?;
+        let raw_pool = self.raw_pool_state(&pool_pubkey).await?;
 
         Ok(PoolInfo {
             address: pool_address.to_string(),

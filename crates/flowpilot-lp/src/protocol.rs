@@ -200,10 +200,10 @@ pub trait LPProtocol: PositionReader + Send + Sync {
     ) -> OrcaResult<Transaction>;
 
     /// Get all pools available on this protocol.
-    async fn get_pools(&self) -> OrcaResult<Vec<PoolInfo>>;
+    async fn pools(&self) -> OrcaResult<Vec<PoolInfo>>;
 
     /// Get a specific pool by token pair.
-    async fn get_pool_by_tokens(
+    async fn pool_by_tokens(
         &self,
         token_a_mint: &str,
         token_b_mint: &str,
@@ -302,7 +302,7 @@ impl MultiProtocolClient {
     }
 
     /// Get a position by address from a specific protocol.
-    pub async fn get_position(
+    pub async fn position(
         &self,
         protocol: Protocol,
         position_address: &str,
@@ -313,20 +313,20 @@ impl MultiProtocolClient {
                     .orca
                     .as_ref()
                     .ok_or_else(|| OrcaError::Rpc("Orca client not configured".into()))?;
-                client.get_position(position_address).await
+                client.position(position_address).await
             }
             Protocol::Raydium => {
                 let client = self
                     .raydium
                     .as_ref()
                     .ok_or_else(|| OrcaError::Rpc("Raydium client not configured".into()))?;
-                client.get_position(position_address).await
+                client.position(position_address).await
             }
         }
     }
 
     /// Get all positions for a wallet from a specific protocol.
-    pub async fn get_positions_for_wallet(
+    pub async fn positions_for_wallet(
         &self,
         protocol: Protocol,
         wallet: &str,
@@ -337,27 +337,27 @@ impl MultiProtocolClient {
                     .orca
                     .as_ref()
                     .ok_or_else(|| OrcaError::Rpc("Orca client not configured".into()))?;
-                client.get_positions_for_wallet(wallet).await
+                client.positions_for_wallet(wallet).await
             }
             Protocol::Raydium => {
                 let client = self
                     .raydium
                     .as_ref()
                     .ok_or_else(|| OrcaError::Rpc("Raydium client not configured".into()))?;
-                client.get_positions_for_wallet(wallet).await
+                client.positions_for_wallet(wallet).await
             }
         }
     }
 
     /// Get all positions for a wallet across all configured protocols.
-    pub async fn get_all_positions_for_wallet(
+    pub async fn all_positions_for_wallet(
         &self,
         wallet: &str,
     ) -> OrcaResult<HashMap<Protocol, Vec<LPPosition>>> {
         let mut results = HashMap::new();
 
         if let Some(orca) = &self.orca {
-            match orca.get_positions_for_wallet(wallet).await {
+            match orca.positions_for_wallet(wallet).await {
                 Ok(positions) => {
                     debug!(
                         protocol = "orca",
@@ -374,7 +374,7 @@ impl MultiProtocolClient {
         }
 
         if let Some(raydium) = &self.raydium {
-            match raydium.get_positions_for_wallet(wallet).await {
+            match raydium.positions_for_wallet(wallet).await {
                 Ok(positions) => {
                     debug!(
                         protocol = "raydium",
@@ -394,44 +394,40 @@ impl MultiProtocolClient {
     }
 
     /// Get all positions for a wallet as a flat list.
-    pub async fn get_all_positions_flat(&self, wallet: &str) -> OrcaResult<Vec<LPPosition>> {
-        let by_protocol = self.get_all_positions_for_wallet(wallet).await?;
+    pub async fn all_positions_flat(&self, wallet: &str) -> OrcaResult<Vec<LPPosition>> {
+        let by_protocol = self.all_positions_for_wallet(wallet).await?;
         Ok(by_protocol.into_values().flatten().collect())
     }
 
     /// Get pool state from a specific protocol.
-    pub async fn get_pool_state(
-        &self,
-        protocol: Protocol,
-        pool_address: &str,
-    ) -> OrcaResult<PoolInfo> {
+    pub async fn pool_state(&self, protocol: Protocol, pool_address: &str) -> OrcaResult<PoolInfo> {
         match protocol {
             Protocol::Orca => {
                 let client = self
                     .orca
                     .as_ref()
                     .ok_or_else(|| OrcaError::Rpc("Orca client not configured".into()))?;
-                client.get_pool_state(pool_address).await
+                client.pool_state(pool_address).await
             }
             Protocol::Raydium => {
                 let client = self
                     .raydium
                     .as_ref()
                     .ok_or_else(|| OrcaError::Rpc("Raydium client not configured".into()))?;
-                client.get_pool_state(pool_address).await
+                client.pool_state(pool_address).await
             }
         }
     }
 
     /// Get total position count across all protocols for a wallet.
-    pub async fn get_total_position_count(&self, wallet: &str) -> OrcaResult<usize> {
-        let positions = self.get_all_positions_flat(wallet).await?;
+    pub async fn total_position_count(&self, wallet: &str) -> OrcaResult<usize> {
+        let positions = self.all_positions_flat(wallet).await?;
         Ok(positions.len())
     }
 
     /// Get positions that are out of range across all protocols.
-    pub async fn get_out_of_range_positions(&self, wallet: &str) -> OrcaResult<Vec<LPPosition>> {
-        let all_positions = self.get_all_positions_flat(wallet).await?;
+    pub async fn out_of_range_positions(&self, wallet: &str) -> OrcaResult<Vec<LPPosition>> {
+        let all_positions = self.all_positions_flat(wallet).await?;
         Ok(all_positions
             .into_iter()
             .filter(|p| p.status == crate::types::PositionStatus::OutOfRange)
@@ -756,7 +752,7 @@ impl LPProtocol for OrcaClient {
         Ok(result.transaction)
     }
 
-    async fn get_pools(&self) -> OrcaResult<Vec<PoolInfo>> {
+    async fn pools(&self) -> OrcaResult<Vec<PoolInfo>> {
         // Query Orca REST API for whirlpool list
         let url = "https://api.orca.so/v1/whirlpool/list";
 
@@ -802,12 +798,12 @@ impl LPProtocol for OrcaClient {
         Ok(pools)
     }
 
-    async fn get_pool_by_tokens(
+    async fn pool_by_tokens(
         &self,
         token_a_mint: &str,
         token_b_mint: &str,
     ) -> OrcaResult<Option<PoolInfo>> {
-        let pools = self.get_pools().await?;
+        let pools = self.pools().await?;
 
         // Find pool matching the token pair (in either order)
         let pool = pools.into_iter().find(|p| {
@@ -878,7 +874,7 @@ impl LPProtocol for RaydiumClient {
             .map_err(|e| OrcaError::InvalidPubkey(format!("invalid position address: {e}")))?;
 
         // Fetch the position to get the NFT mint
-        let position = self.get_raw_position(&position_address).await?;
+        let position = self.raw_position(&position_address).await?;
 
         let result = self
             .build_close_position_tx(&position_address, &position.nft_mint, owner)
@@ -897,7 +893,7 @@ impl LPProtocol for RaydiumClient {
             .map_err(|e| OrcaError::InvalidPubkey(format!("invalid position address: {e}")))?;
 
         // Fetch the position to get the NFT mint
-        let position = self.get_raw_position(&position_address).await?;
+        let position = self.raw_position(&position_address).await?;
 
         let result = self
             .build_collect_fees_tx(&position_address, &position.nft_mint, owner)
@@ -916,7 +912,7 @@ impl LPProtocol for RaydiumClient {
             .map_err(|e| OrcaError::InvalidPubkey(format!("invalid position address: {e}")))?;
 
         // Fetch the position to get the NFT mint
-        let position = self.get_raw_position(&position_address).await?;
+        let position = self.raw_position(&position_address).await?;
 
         // Convert token amounts to u64 for max amounts
         let amount_0_max = params
@@ -961,7 +957,7 @@ impl LPProtocol for RaydiumClient {
             .map_err(|e| OrcaError::InvalidPubkey(format!("invalid position address: {e}")))?;
 
         // Fetch the position to get the NFT mint
-        let position = self.get_raw_position(&position_address).await?;
+        let position = self.raw_position(&position_address).await?;
 
         // Convert Decimal amounts to u128/u64
         let liquidity_amount = params
@@ -986,7 +982,7 @@ impl LPProtocol for RaydiumClient {
         Ok(result.transaction)
     }
 
-    async fn get_pools(&self) -> OrcaResult<Vec<PoolInfo>> {
+    async fn pools(&self) -> OrcaResult<Vec<PoolInfo>> {
         // Query Raydium CLMM program accounts to discover pools
         let program_id = Pubkey::from_str(RAYDIUM_CLMM_PROGRAM_ID)
             .map_err(|e| OrcaError::InvalidPubkey(format!("invalid raydium program id: {e}")))?;
@@ -1043,12 +1039,12 @@ impl LPProtocol for RaydiumClient {
         Ok(pools)
     }
 
-    async fn get_pool_by_tokens(
+    async fn pool_by_tokens(
         &self,
         token_a_mint: &str,
         token_b_mint: &str,
     ) -> OrcaResult<Option<PoolInfo>> {
-        let pools = self.get_pools().await?;
+        let pools = self.pools().await?;
 
         // Find pool matching the token pair (in either order)
         let pool = pools.into_iter().find(|p| {
@@ -1153,7 +1149,7 @@ mod tests {
     async fn test_get_positions_for_wallet_orca() {
         let client = MultiProtocolClient::with_orca("https://api.mainnet-beta.solana.com");
         let positions = client
-            .get_positions_for_wallet(Protocol::Orca, "11111111111111111111111111111111")
+            .positions_for_wallet(Protocol::Orca, "11111111111111111111111111111111")
             .await
             .unwrap();
         // OrcaClient returns empty vec for wallet with no positions
@@ -1162,10 +1158,10 @@ mod tests {
 
     #[tokio::test]
     #[ignore] // Requires network access to Solana RPC
-    async fn test_get_all_positions_flat() {
+    async fn test_all_positions_flat() {
         let client = MultiProtocolClient::with_orca("https://api.mainnet-beta.solana.com");
         let positions = client
-            .get_all_positions_flat("11111111111111111111111111111111")
+            .all_positions_flat("11111111111111111111111111111111")
             .await
             .unwrap();
         assert!(positions.is_empty());
@@ -1181,7 +1177,7 @@ mod tests {
     #[ignore = "requires network access to Orca API"]
     async fn test_orca_client_get_pools() {
         let client = OrcaClient::new("https://api.mainnet-beta.solana.com");
-        let pools = client.get_pools().await.unwrap();
+        let pools = client.pools().await.unwrap();
         assert!(!pools.is_empty());
     }
 
@@ -1190,7 +1186,7 @@ mod tests {
     async fn test_orca_client_get_pool_by_tokens() {
         let client = OrcaClient::new("https://api.mainnet-beta.solana.com");
         let pool = client
-            .get_pool_by_tokens(
+            .pool_by_tokens(
                 "So11111111111111111111111111111111111111112",
                 "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
             )
