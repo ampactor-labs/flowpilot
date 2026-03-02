@@ -38,7 +38,7 @@ fn whirlpool_program_id() -> Pubkey {
 }
 
 /// Calculate the start tick index for a tick array containing the given tick.
-fn get_tick_array_start_index(tick_index: i32, tick_spacing: u16) -> i32 {
+fn tick_array_start_index(tick_index: i32, tick_spacing: u16) -> i32 {
     let tick_spacing = tick_spacing as i32;
     let ticks_per_array = TICK_ARRAY_SIZE * tick_spacing;
     let mut start = tick_index / ticks_per_array * ticks_per_array;
@@ -145,7 +145,7 @@ impl DexAdapter for OrcaAdapter {
         DexProtocol::Orca
     }
 
-    async fn get_quote(
+    async fn quote(
         &self,
         input_mint: &Pubkey,
         output_mint: &Pubkey,
@@ -169,7 +169,7 @@ impl DexAdapter for OrcaAdapter {
             .map(|(p, _, _)| *p)
             .ok_or(FlowpilotError::NoOpportunity)?;
 
-        let pool_state = self.client.get_pool_state(&pool_address).await?;
+        let pool_state = self.client.pool_state(&pool_address).await?;
 
         // Use standard decimals (SOL=9, USDC=6) - in production, fetch from mint
         let (decimals_a, decimals_b) = (9, 6);
@@ -210,7 +210,7 @@ impl DexAdapter for OrcaAdapter {
         })?;
 
         // Fetch pool state for account addresses
-        let pool_state = self.client.get_pool_state(&pool_address).await?;
+        let pool_state = self.client.pool_state(&pool_address).await?;
 
         // Determine swap direction
         let a_to_b = quote.input_mint == pool_state.token_mint_a;
@@ -234,13 +234,13 @@ impl DexAdapter for OrcaAdapter {
         // Calculate tick array start indices based on swap direction
         let (tick_array_0_start, tick_array_1_start, tick_array_2_start) = if a_to_b {
             // A to B: price decreases, tick decreases
-            let start0 = get_tick_array_start_index(current_tick, tick_spacing);
+            let start0 = tick_array_start_index(current_tick, tick_spacing);
             let start1 = start0 - ticks_per_array;
             let start2 = start1 - ticks_per_array;
             (start0, start1, start2)
         } else {
             // B to A: price increases, tick increases
-            let start0 = get_tick_array_start_index(current_tick, tick_spacing);
+            let start0 = tick_array_start_index(current_tick, tick_spacing);
             let start1 = start0 + ticks_per_array;
             let start2 = start1 + ticks_per_array;
             (start0, start1, start2)
@@ -313,8 +313,8 @@ impl DexAdapter for OrcaAdapter {
         Ok(vec![instruction])
     }
 
-    async fn get_pool_state(&self, pool_address: &Pubkey) -> Result<PoolState, FlowpilotError> {
-        let whirlpool = self.client.get_pool_state(pool_address).await?;
+    async fn pool_state(&self, pool_address: &Pubkey) -> Result<PoolState, FlowpilotError> {
+        let whirlpool = self.client.pool_state(pool_address).await?;
 
         // Standard decimals - in production, fetch from mint accounts
         let (decimals_a, decimals_b) = (9, 6);
@@ -381,22 +381,22 @@ mod tests {
     }
 
     #[test]
-    fn test_get_tick_array_start_index_positive() {
+    fn test_tick_array_start_index_positive() {
         let tick_spacing = 64u16;
-        assert_eq!(get_tick_array_start_index(0, tick_spacing), 0);
-        assert_eq!(get_tick_array_start_index(100, tick_spacing), 0);
-        assert_eq!(get_tick_array_start_index(5631, tick_spacing), 0);
-        assert_eq!(get_tick_array_start_index(5632, tick_spacing), 5632);
-        assert_eq!(get_tick_array_start_index(10000, tick_spacing), 5632);
+        assert_eq!(tick_array_start_index(0, tick_spacing), 0);
+        assert_eq!(tick_array_start_index(100, tick_spacing), 0);
+        assert_eq!(tick_array_start_index(5631, tick_spacing), 0);
+        assert_eq!(tick_array_start_index(5632, tick_spacing), 5632);
+        assert_eq!(tick_array_start_index(10000, tick_spacing), 5632);
     }
 
     #[test]
-    fn test_get_tick_array_start_index_negative() {
+    fn test_tick_array_start_index_negative() {
         let tick_spacing = 64u16;
-        assert_eq!(get_tick_array_start_index(-1, tick_spacing), -5632);
-        assert_eq!(get_tick_array_start_index(-100, tick_spacing), -5632);
-        assert_eq!(get_tick_array_start_index(-5632, tick_spacing), -5632);
-        assert_eq!(get_tick_array_start_index(-5633, tick_spacing), -11264);
+        assert_eq!(tick_array_start_index(-1, tick_spacing), -5632);
+        assert_eq!(tick_array_start_index(-100, tick_spacing), -5632);
+        assert_eq!(tick_array_start_index(-5632, tick_spacing), -5632);
+        assert_eq!(tick_array_start_index(-5633, tick_spacing), -11264);
     }
 
     #[test]

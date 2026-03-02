@@ -81,10 +81,7 @@ impl RaydiumClient {
     }
 
     /// Fetch pool state from on-chain account data.
-    pub async fn get_pool_state(
-        &self,
-        pool_id: &Pubkey,
-    ) -> Result<RaydiumPoolState, FlowpilotError> {
+    pub async fn pool_state(&self, pool_id: &Pubkey) -> Result<RaydiumPoolState, FlowpilotError> {
         let data = self.solana.get_account_data(pool_id).await?;
 
         if data.len() < 500 {

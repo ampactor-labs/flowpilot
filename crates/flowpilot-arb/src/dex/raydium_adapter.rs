@@ -113,7 +113,7 @@ impl DexAdapter for RaydiumAdapter {
         DexProtocol::Raydium
     }
 
-    async fn get_quote(
+    async fn quote(
         &self,
         input_mint: &Pubkey,
         output_mint: &Pubkey,
@@ -137,7 +137,7 @@ impl DexAdapter for RaydiumAdapter {
             .map(|(p, _, _)| *p)
             .ok_or(FlowpilotError::NoOpportunity)?;
 
-        let pool_state = self.client.get_pool_state(&pool_address).await?;
+        let pool_state = self.client.pool_state(&pool_address).await?;
 
         let (out_amount, price, price_impact_bps) =
             self.calculate_output(&pool_state, input_mint, amount)?;
@@ -174,7 +174,7 @@ impl DexAdapter for RaydiumAdapter {
             .ok_or_else(|| FlowpilotError::TransactionFailed("missing pool address".into()))?;
 
         // Fetch current pool state for all required accounts
-        let pool_state = self.client.get_pool_state(&pool_address).await?;
+        let pool_state = self.client.pool_state(&pool_address).await?;
 
         // Determine swap direction
         let is_a_to_b = quote.input_mint == pool_state.token_a_mint;
@@ -263,8 +263,8 @@ impl DexAdapter for RaydiumAdapter {
         Ok(vec![swap_ix])
     }
 
-    async fn get_pool_state(&self, pool_address: &Pubkey) -> Result<PoolState, FlowpilotError> {
-        let raydium_pool = self.client.get_pool_state(pool_address).await?;
+    async fn pool_state(&self, pool_address: &Pubkey) -> Result<PoolState, FlowpilotError> {
+        let raydium_pool = self.client.pool_state(pool_address).await?;
 
         Ok(PoolState {
             protocol: DexProtocol::Raydium,

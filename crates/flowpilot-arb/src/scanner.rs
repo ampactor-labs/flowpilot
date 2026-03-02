@@ -111,9 +111,9 @@ impl ArbStrategy {
         // Fetch quotes from multiple DEXes concurrently
         let (jupiter_result, reverse_result) = tokio::join!(
             self.jupiter
-                .get_quote(input_mint, output_mint, amount, Some(50)),
+                .quote(input_mint, output_mint, amount, Some(50)),
             self.jupiter
-                .get_quote(output_mint, input_mint, amount, Some(50)),
+                .quote(output_mint, input_mint, amount, Some(50)),
         );
 
         let mut prices: Vec<(DexName, Decimal)> = Vec::new();
@@ -236,7 +236,7 @@ impl ArbStrategy {
         }
 
         // Get tokens to scan - either explicit list or extract from token_pairs
-        let tokens = self.get_multi_hop_tokens();
+        let tokens = self.multi_hop_tokens();
         if tokens.len() < 3 {
             debug!("insufficient tokens for multi-hop scanning (need at least 3)");
             return Ok(Vec::new());
@@ -304,7 +304,7 @@ impl ArbStrategy {
     }
 
     /// Get the list of tokens to use for multi-hop scanning.
-    fn get_multi_hop_tokens(&self) -> Vec<String> {
+    fn multi_hop_tokens(&self) -> Vec<String> {
         if !self.config.multi_hop_tokens.is_empty() {
             return self.config.multi_hop_tokens.clone();
         }
@@ -340,28 +340,26 @@ impl ArbStrategy {
                     for pool in pools {
                         // Get pool state to get current prices
                         match self.dex_registry.get(pool.protocol) {
-                            Some(adapter) => {
-                                match adapter.get_pool_state(&pool.pool_address).await {
-                                    Ok(state) => {
-                                        let edge = PoolEdge {
-                                            token_a: token_a.clone(),
-                                            token_b: token_b.clone(),
-                                            price_a_to_b: state.price_a_in_b,
-                                            price_b_to_a: state.price_b_in_a,
-                                            dex: pool.protocol.to_string(),
-                                            pool_id: pool.pool_address.to_string(),
-                                        };
-                                        graph.add_pool(edge);
-                                    }
-                                    Err(e) => {
-                                        debug!(
-                                            pool = %pool.pool_address,
-                                            error = %e,
-                                            "failed to get pool state"
-                                        );
-                                    }
+                            Some(adapter) => match adapter.pool_state(&pool.pool_address).await {
+                                Ok(state) => {
+                                    let edge = PoolEdge {
+                                        token_a: token_a.clone(),
+                                        token_b: token_b.clone(),
+                                        price_a_to_b: state.price_a_in_b,
+                                        price_b_to_a: state.price_b_in_a,
+                                        dex: pool.protocol.to_string(),
+                                        pool_id: pool.pool_address.to_string(),
+                                    };
+                                    graph.add_pool(edge);
                                 }
-                            }
+                                Err(e) => {
+                                    debug!(
+                                        pool = %pool.pool_address,
+                                        error = %e,
+                                        "failed to get pool state"
+                                    );
+                                }
+                            },
                             None => continue,
                         }
                     }
@@ -369,10 +367,7 @@ impl ArbStrategy {
 
                 // Also try Jupiter quotes as a fallback price source
                 let amount = self.config_amount_lamports();
-                if let Ok(quote) = self
-                    .jupiter
-                    .get_quote(token_a, token_b, amount, Some(50))
-                    .await
+                if let Ok(quote) = self.jupiter.quote(token_a, token_b, amount, Some(50)).await
                     && let Ok(parsed) = JupiterClient::parse_quote(&quote)
                     && parsed.price > Decimal::ZERO
                 {
@@ -643,14 +638,14 @@ mod tests {
     }
 
     #[test]
-    fn test_get_multi_hop_tokens_from_explicit_list() {
+    fn test_multi_hop_tokens_from_explicit_list() {
         let config = sample_config_multi_hop();
         // Tokens should come from explicit multi_hop_tokens list
         assert!(!config.multi_hop_tokens.is_empty());
     }
 
     #[test]
-    fn test_get_multi_hop_tokens_from_pairs() {
+    fn test_multi_hop_tokens_from_pairs() {
         let config = sample_config();
         // With empty multi_hop_tokens, should extract from token_pairs
         assert!(config.multi_hop_tokens.is_empty());

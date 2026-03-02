@@ -162,7 +162,7 @@ impl MeteoraAdapter {
     }
 
     /// Fetch DLMM pool state from on-chain account.
-    pub async fn get_dlmm_state(
+    pub async fn dlmm_state(
         &self,
         pool_address: &Pubkey,
     ) -> Result<MeteoraDlmmState, FlowpilotError> {
@@ -271,11 +271,7 @@ impl MeteoraAdapter {
     /// Get the bin arrays needed for a swap based on the active bin and expected price movement.
     ///
     /// Returns a vector of bin array indices that need to be included in the swap instruction.
-    fn get_required_bin_array_indices(
-        active_id: i32,
-        is_x_to_y: bool,
-        max_arrays: usize,
-    ) -> Vec<i32> {
+    fn required_bin_array_indices(active_id: i32, is_x_to_y: bool, max_arrays: usize) -> Vec<i32> {
         let active_array_idx = Self::bin_id_to_array_index(active_id);
 
         let mut arrays = Vec::with_capacity(max_arrays);
@@ -441,7 +437,7 @@ impl DexAdapter for MeteoraAdapter {
         DexProtocol::Meteora
     }
 
-    async fn get_quote(
+    async fn quote(
         &self,
         input_mint: &Pubkey,
         output_mint: &Pubkey,
@@ -465,7 +461,7 @@ impl DexAdapter for MeteoraAdapter {
             .map(|(p, _, _)| *p)
             .ok_or(FlowpilotError::NoOpportunity)?;
 
-        let pool_state = self.get_dlmm_state(&pool_address).await?;
+        let pool_state = self.dlmm_state(&pool_address).await?;
 
         let (out_amount, price, price_impact_bps) =
             self.estimate_output(&pool_state, input_mint, amount)?;
@@ -503,7 +499,7 @@ impl DexAdapter for MeteoraAdapter {
         })?;
 
         // Fetch current pool state
-        let pool_state = self.get_dlmm_state(&pool_address).await?;
+        let pool_state = self.dlmm_state(&pool_address).await?;
 
         // Determine swap direction
         let is_x_to_y = quote.input_mint == pool_state.token_x_mint;
@@ -525,7 +521,7 @@ impl DexAdapter for MeteoraAdapter {
         // For most swaps, 2-3 bin arrays are sufficient
         let max_arrays = 3;
         let bin_array_indices =
-            Self::get_required_bin_array_indices(pool_state.active_id, is_x_to_y, max_arrays);
+            Self::required_bin_array_indices(pool_state.active_id, is_x_to_y, max_arrays);
 
         // Derive bin array PDAs
         let bin_arrays: Vec<Pubkey> = bin_array_indices
@@ -560,8 +556,8 @@ impl DexAdapter for MeteoraAdapter {
         Ok(vec![swap_ix])
     }
 
-    async fn get_pool_state(&self, pool_address: &Pubkey) -> Result<PoolState, FlowpilotError> {
-        let dlmm = self.get_dlmm_state(pool_address).await?;
+    async fn pool_state(&self, pool_address: &Pubkey) -> Result<PoolState, FlowpilotError> {
+        let dlmm = self.dlmm_state(pool_address).await?;
 
         Ok(PoolState {
             protocol: DexProtocol::Meteora,
@@ -745,9 +741,9 @@ mod tests {
     }
 
     #[test]
-    fn test_get_required_bin_array_indices_x_to_y() {
+    fn test_required_bin_array_indices_x_to_y() {
         // X to Y swaps move price down (to lower bin IDs)
-        let indices = MeteoraAdapter::get_required_bin_array_indices(100, true, 3);
+        let indices = MeteoraAdapter::required_bin_array_indices(100, true, 3);
         assert_eq!(indices.len(), 3);
         assert_eq!(indices[0], 1); // active array (100 / 70 = 1)
         assert_eq!(indices[1], 0); // one array lower
@@ -755,9 +751,9 @@ mod tests {
     }
 
     #[test]
-    fn test_get_required_bin_array_indices_y_to_x() {
+    fn test_required_bin_array_indices_y_to_x() {
         // Y to X swaps move price up (to higher bin IDs)
-        let indices = MeteoraAdapter::get_required_bin_array_indices(100, false, 3);
+        let indices = MeteoraAdapter::required_bin_array_indices(100, false, 3);
         assert_eq!(indices.len(), 3);
         assert_eq!(indices[0], 1); // active array (100 / 70 = 1)
         assert_eq!(indices[1], 2); // one array higher

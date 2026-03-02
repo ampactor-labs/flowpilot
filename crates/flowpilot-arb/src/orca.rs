@@ -68,7 +68,7 @@ impl OrcaClient {
     }
 
     /// Fetch whirlpool state from an on-chain account.
-    pub async fn get_pool_state(
+    pub async fn pool_state(
         &self,
         pool_address: &Pubkey,
     ) -> Result<WhirlpoolState, FlowpilotError> {

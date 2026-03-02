@@ -82,7 +82,7 @@ impl JupiterClient {
     }
 
     /// Get a quote for swapping tokens.
-    pub async fn get_quote(
+    pub async fn quote(
         &self,
         input_mint: &str,
         output_mint: &str,
@@ -162,7 +162,7 @@ impl JupiterClient {
     }
 
     /// Get swap transaction bytes for a given quote.
-    pub async fn get_swap(
+    pub async fn swap(
         &self,
         quote: &QuoteResponse,
         user_public_key: &str,

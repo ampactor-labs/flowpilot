@@ -112,7 +112,7 @@ impl DexAdapter for JupiterAdapter {
         DexProtocol::Jupiter
     }
 
-    async fn get_quote(
+    async fn quote(
         &self,
         input_mint: &Pubkey,
         output_mint: &Pubkey,
@@ -128,7 +128,7 @@ impl DexAdapter for JupiterAdapter {
 
         let quote = self
             .client
-            .get_quote(
+            .quote(
                 &input_mint.to_string(),
                 &output_mint.to_string(),
                 amount,
@@ -151,7 +151,7 @@ impl DexAdapter for JupiterAdapter {
         // Get swap transaction from Jupiter
         let swap_response = self
             .client
-            .get_swap(&jupiter_quote, &user_pubkey.to_string())
+            .swap(&jupiter_quote, &user_pubkey.to_string())
             .await?;
 
         // Decode the base64 transaction
@@ -246,7 +246,7 @@ impl DexAdapter for JupiterAdapter {
         Ok(instructions)
     }
 
-    async fn get_pool_state(&self, _pool_address: &Pubkey) -> Result<PoolState, FlowpilotError> {
+    async fn pool_state(&self, _pool_address: &Pubkey) -> Result<PoolState, FlowpilotError> {
         // Jupiter is an aggregator, not a direct pool
         Err(FlowpilotError::NoOpportunity)
     }

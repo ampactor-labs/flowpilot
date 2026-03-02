@@ -77,7 +77,7 @@ impl DexRegistry {
     /// Get quotes from all registered DEXs in parallel.
     ///
     /// Returns all successful quotes. Failed quotes are logged but not returned.
-    pub async fn get_all_quotes(
+    pub async fn all_quotes(
         &self,
         input_mint: &Pubkey,
         output_mint: &Pubkey,
@@ -92,9 +92,7 @@ impl DexRegistry {
                 let input = *input_mint;
                 let output = *output_mint;
                 async move {
-                    let result = adapter
-                        .get_quote(&input, &output, amount, slippage_bps)
-                        .await;
+                    let result = adapter.quote(&input, &output, amount, slippage_bps).await;
                     (adapter.protocol(), result)
                 }
             })
@@ -122,7 +120,7 @@ impl DexRegistry {
     ///
     /// Returns the quote with the highest output amount, or None if no quotes
     /// are available.
-    pub async fn get_best_quote(
+    pub async fn best_quote(
         &self,
         input_mint: &Pubkey,
         output_mint: &Pubkey,
@@ -130,7 +128,7 @@ impl DexRegistry {
         slippage_bps: Option<u32>,
     ) -> Result<Option<DexQuote>, FlowpilotError> {
         let quotes = self
-            .get_all_quotes(input_mint, output_mint, amount, slippage_bps)
+            .all_quotes(input_mint, output_mint, amount, slippage_bps)
             .await;
 
         if quotes.is_empty() {
@@ -143,7 +141,7 @@ impl DexRegistry {
     }
 
     /// Get quotes from specific protocols only.
-    pub async fn get_quotes_from(
+    pub async fn quotes_from(
         &self,
         protocols: &[DexProtocol],
         input_mint: &Pubkey,
@@ -159,9 +157,7 @@ impl DexRegistry {
                 let input = *input_mint;
                 let output = *output_mint;
                 async move {
-                    let result = adapter
-                        .get_quote(&input, &output, amount, slippage_bps)
-                        .await;
+                    let result = adapter.quote(&input, &output, amount, slippage_bps).await;
                     (adapter.protocol(), result)
                 }
             })
@@ -262,7 +258,7 @@ mod tests {
             self.protocol
         }
 
-        async fn get_quote(
+        async fn quote(
             &self,
             input_mint: &Pubkey,
             output_mint: &Pubkey,
@@ -298,7 +294,7 @@ mod tests {
             Ok(vec![])
         }
 
-        async fn get_pool_state(
+        async fn pool_state(
             &self,
             _pool_address: &Pubkey,
         ) -> Result<super::super::PoolState, FlowpilotError> {
@@ -358,7 +354,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_get_all_quotes() {
+    async fn test_all_quotes() {
         let mut registry = DexRegistry::new();
         registry.register(Arc::new(MockAdapter::new(DexProtocol::Jupiter, 100)));
         registry.register(Arc::new(MockAdapter::new(DexProtocol::Orca, 200)));
@@ -366,14 +362,14 @@ mod tests {
 
         let input = Pubkey::new_unique();
         let output = Pubkey::new_unique();
-        let quotes = registry.get_all_quotes(&input, &output, 1000, None).await;
+        let quotes = registry.all_quotes(&input, &output, 1000, None).await;
 
         // Only 2 quotes because Raydium fails
         assert_eq!(quotes.len(), 2);
     }
 
     #[tokio::test]
-    async fn test_get_best_quote() {
+    async fn test_best_quote() {
         let mut registry = DexRegistry::new();
         registry.register(Arc::new(MockAdapter::new(DexProtocol::Jupiter, 100)));
         registry.register(Arc::new(MockAdapter::new(DexProtocol::Orca, 200)));
@@ -382,7 +378,7 @@ mod tests {
         let input = Pubkey::new_unique();
         let output = Pubkey::new_unique();
         let best = registry
-            .get_best_quote(&input, &output, 1000, None)
+            .best_quote(&input, &output, 1000, None)
             .await
             .unwrap();
 
@@ -393,12 +389,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_get_best_quote_empty_registry() {
+    async fn test_best_quote_empty_registry() {
         let registry = DexRegistry::new();
         let input = Pubkey::new_unique();
         let output = Pubkey::new_unique();
         let best = registry
-            .get_best_quote(&input, &output, 1000, None)
+            .best_quote(&input, &output, 1000, None)
             .await
             .unwrap();
 
@@ -406,7 +402,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_get_quotes_from_specific() {
+    async fn test_quotes_from_specific() {
         let mut registry = DexRegistry::new();
         registry.register(Arc::new(MockAdapter::new(DexProtocol::Jupiter, 100)));
         registry.register(Arc::new(MockAdapter::new(DexProtocol::Orca, 200)));
@@ -415,7 +411,7 @@ mod tests {
         let input = Pubkey::new_unique();
         let output = Pubkey::new_unique();
         let quotes = registry
-            .get_quotes_from(
+            .quotes_from(
                 &[DexProtocol::Jupiter, DexProtocol::Raydium],
                 &input,
                 &output,

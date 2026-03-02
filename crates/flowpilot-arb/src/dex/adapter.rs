@@ -17,10 +17,10 @@
 //! ```rust,ignore
 //! use flowpilot_arb::dex::{DexAdapter, DexProtocol, DexQuote};
 //!
-//! async fn get_best_quote(adapters: &[Box<dyn DexAdapter>], input: &str, output: &str, amount: u64) {
+//! async fn best_quote(adapters: &[Box<dyn DexAdapter>], input: &str, output: &str, amount: u64) {
 //!     let mut quotes = Vec::new();
 //!     for adapter in adapters {
-//!         if let Ok(quote) = adapter.get_quote(input, output, amount, None).await {
+//!         if let Ok(quote) = adapter.quote(input, output, amount, None).await {
 //!             quotes.push(quote);
 //!         }
 //!     }
@@ -222,7 +222,7 @@ pub trait DexAdapter: Send + Sync {
     /// ## Errors
     /// - Returns `NoOpportunity` if no valid route/pool exists
     /// - Returns `Http` or `SolanaRpc` on communication failures
-    async fn get_quote(
+    async fn quote(
         &self,
         input_mint: &Pubkey,
         output_mint: &Pubkey,
@@ -232,11 +232,11 @@ pub trait DexAdapter: Send + Sync {
 
     /// Build swap instructions from a quote.
     ///
-    /// Takes a quote previously obtained from `get_quote` and builds
+    /// Takes a quote previously obtained from `quote` and builds
     /// the Solana instructions needed to execute the swap.
     ///
     /// ## Parameters
-    /// - `quote`: A quote from `get_quote` (must be fresh)
+    /// - `quote`: A quote from `quote` (must be fresh)
     /// - `user_pubkey`: The wallet that will sign and execute the swap
     ///
     /// ## Returns
@@ -260,7 +260,7 @@ pub trait DexAdapter: Send + Sync {
     ///
     /// ## Errors
     /// - Returns `SolanaRpc` if the account doesn't exist or can't be parsed
-    async fn get_pool_state(&self, pool_address: &Pubkey) -> Result<PoolState, FlowpilotError>;
+    async fn pool_state(&self, pool_address: &Pubkey) -> Result<PoolState, FlowpilotError>;
 
     /// Find all pools that support a given token pair.
     ///
@@ -273,7 +273,7 @@ pub trait DexAdapter: Send + Sync {
     /// May return empty vec if no pools exist.
     ///
     /// ## Note
-    /// Results may be cached. Use `get_pool_state` for real-time data.
+    /// Results may be cached. Use `pool_state` for real-time data.
     async fn find_pools(
         &self,
         token_a: &Pubkey,

@@ -99,7 +99,7 @@ impl ArbExecutor {
         let buy_amount = self.decimal_to_lamports(opportunity.amount_in, 9);
         let buy_quote = self
             .jupiter
-            .get_quote(
+            .quote(
                 &opportunity.input_mint,
                 &opportunity.output_mint,
                 buy_amount,
@@ -107,7 +107,7 @@ impl ArbExecutor {
             )
             .await?;
 
-        let buy_swap = self.jupiter.get_swap(&buy_quote, &pubkey_str).await?;
+        let buy_swap = self.jupiter.swap(&buy_quote, &pubkey_str).await?;
 
         debug!(
             buy_in = %buy_quote.in_amount,
@@ -123,7 +123,7 @@ impl ArbExecutor {
 
         let sell_quote = self
             .jupiter
-            .get_quote(
+            .quote(
                 &opportunity.output_mint,
                 &opportunity.input_mint,
                 sell_amount,
@@ -131,7 +131,7 @@ impl ArbExecutor {
             )
             .await?;
 
-        let sell_swap = self.jupiter.get_swap(&sell_quote, &pubkey_str).await?;
+        let sell_swap = self.jupiter.swap(&sell_quote, &pubkey_str).await?;
 
         debug!(
             sell_in = %sell_quote.in_amount,
@@ -341,11 +341,11 @@ impl ArbExecutor {
             // Get quote for this leg
             let quote = self
                 .jupiter
-                .get_quote(&hop.from_token, &hop.to_token, current_amount, Some(100))
+                .quote(&hop.from_token, &hop.to_token, current_amount, Some(100))
                 .await?;
 
             // Get the swap transaction
-            let swap = self.jupiter.get_swap(&quote, &pubkey_str).await?;
+            let swap = self.jupiter.swap(&quote, &pubkey_str).await?;
 
             // Update amount for next hop (output of this swap)
             let out_amount: u64 = quote.out_amount.parse().map_err(|e| {

@@ -26,7 +26,7 @@
 //! registry.register(Arc::new(OrcaAdapter::new(solana_client.clone())));
 //!
 //! // Get best quote across all DEXs
-//! let best = registry.get_best_quote(&input, &output, amount, None).await?;
+//! let best = registry.best_quote(&input, &output, amount, None).await?;
 //! ```
 //!
 //! # Example

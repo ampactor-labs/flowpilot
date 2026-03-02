@@ -30,10 +30,10 @@
 //! registry.register(Box::new(OrcaAdapter::new(solana_client.clone())));
 //!
 //! // Get quotes from all registered DEXs
-//! let quotes = registry.get_all_quotes(&input, &output, amount, None).await;
+//! let quotes = registry.all_quotes(&input, &output, amount, None).await;
 //!
 //! // Find the best quote
-//! if let Some(best) = registry.get_best_quote(&input, &output, amount, None).await? {
+//! if let Some(best) = registry.best_quote(&input, &output, amount, None).await? {
 //!     println!("Best price from {:?}: {}", best.protocol, best.out_amount);
 //! }
 //! ```
