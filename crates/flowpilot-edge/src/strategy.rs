@@ -107,7 +107,7 @@ impl EdgeStrategy {
                 }
 
                 // Query the trigger API for this order's current status
-                match self.trigger.get_open_orders().await {
+                match self.trigger.open_orders().await {
                     Ok(api_orders) => {
                         let still_open = api_orders.iter().any(|o| o.order_id == order.order_id);
                         if !still_open && order.status == TriggerOrderStatus::Open {
@@ -150,7 +150,7 @@ impl EdgeStrategy {
 
         for (id, mint) in &open_mints {
             // Update price
-            match self.executor.get_price(mint).await {
+            match self.executor.price(mint).await {
                 Ok(price) => {
                     let price_dec = Decimal::try_from(price).unwrap_or(Decimal::ZERO);
                     self.positions.update_price(mint, price_dec);

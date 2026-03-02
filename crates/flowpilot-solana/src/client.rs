@@ -39,7 +39,7 @@ impl SolanaClient {
     }
 
     /// Get SOL balance for an account in lamports.
-    pub async fn get_balance(&self, pubkey: &Pubkey) -> Result<u64, FlowpilotError> {
+    pub async fn balance(&self, pubkey: &Pubkey) -> Result<u64, FlowpilotError> {
         let rpc = self.rpc.clone();
         let pk = *pubkey;
         retry_rpc(|| {
@@ -55,13 +55,13 @@ impl SolanaClient {
     }
 
     /// Get SOL balance as a Decimal (in SOL, not lamports).
-    pub async fn get_balance_sol(&self, pubkey: &Pubkey) -> Result<Decimal, FlowpilotError> {
-        let lamports = self.get_balance(pubkey).await?;
+    pub async fn balance_sol(&self, pubkey: &Pubkey) -> Result<Decimal, FlowpilotError> {
+        let lamports = self.balance(pubkey).await?;
         Ok(Decimal::from(lamports) / Decimal::from(1_000_000_000u64))
     }
 
     /// Get all SPL token accounts for a wallet.
-    pub async fn get_token_accounts(
+    pub async fn token_accounts(
         &self,
         owner: &Pubkey,
     ) -> Result<Vec<(Pubkey, u64)>, FlowpilotError> {
@@ -146,7 +146,7 @@ impl SolanaClient {
     }
 
     /// Get latest blockhash for transaction building.
-    pub async fn get_latest_blockhash(&self) -> Result<solana_sdk::hash::Hash, FlowpilotError> {
+    pub async fn latest_blockhash(&self) -> Result<solana_sdk::hash::Hash, FlowpilotError> {
         let rpc = self.rpc.clone();
         tokio::task::spawn_blocking(move || {
             rpc.get_latest_blockhash()
@@ -157,7 +157,7 @@ impl SolanaClient {
     }
 
     /// Get an account's data bytes.
-    pub async fn get_account_data(&self, pubkey: &Pubkey) -> Result<Vec<u8>, FlowpilotError> {
+    pub async fn account_data(&self, pubkey: &Pubkey) -> Result<Vec<u8>, FlowpilotError> {
         let rpc = self.rpc.clone();
         let pk = *pubkey;
         retry_rpc(|| {

@@ -63,8 +63,8 @@ impl PaperExecutor {
 impl SwapExecutor for PaperExecutor {
     async fn execute_swap(&self, order: &SwapOrder) -> anyhow::Result<SwapResult> {
         // Get real prices for input and output mints.
-        let input_price = self.get_price(&order.input_mint).await?;
-        let output_price = self.get_price(&order.output_mint).await?;
+        let input_price = self.price(&order.input_mint).await?;
+        let output_price = self.price(&order.output_mint).await?;
 
         let in_amount_dec = Decimal::from(order.amount_lamports);
 
@@ -129,7 +129,7 @@ impl SwapExecutor for PaperExecutor {
         }
     }
 
-    async fn get_price(&self, mint: &str) -> anyhow::Result<f64> {
+    async fn price(&self, mint: &str) -> anyhow::Result<f64> {
         let base = self.jupiter_base_url();
         let url = format!("{}/price/v3?ids={}", base, mint);
 
@@ -266,7 +266,7 @@ impl TriggerManager for PaperTriggerManager {
         Ok(())
     }
 
-    async fn get_open_orders(&self) -> anyhow::Result<Vec<TriggerOrder>> {
+    async fn open_orders(&self) -> anyhow::Result<Vec<TriggerOrder>> {
         let orders = self.orders.lock().unwrap();
         Ok(orders
             .iter()

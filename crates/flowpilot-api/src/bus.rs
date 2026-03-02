@@ -140,11 +140,11 @@ where
             // Status commands
             Command::GetStatus => {
                 let handler = self.ctx.status.read().await;
-                handler.get_status().await
+                handler.status().await
             }
             Command::GetPortfolioSummary => {
                 let handler = self.ctx.status.read().await;
-                handler.get_portfolio_summary().await
+                handler.portfolio_summary().await
             }
 
             // LP commands

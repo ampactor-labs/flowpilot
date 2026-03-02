@@ -289,7 +289,7 @@ impl TaxCalculator {
         }
 
         // Sort lots based on method - clone the indices to avoid borrow issues
-        let lot_order = get_lot_order_indices(self.method, lots, specific_lot_id)?;
+        let lot_order = lot_order_indices(self.method, lots, specific_lot_id)?;
 
         let mut remaining_to_dispose = quantity;
         let mut lot_matches = Vec::new();
@@ -350,7 +350,7 @@ impl TaxCalculator {
     }
 
     /// Get all open (non-exhausted) lots for an asset.
-    pub fn get_open_lots(&self, asset: &str) -> Vec<&TaxLot> {
+    pub fn open_lots(&self, asset: &str) -> Vec<&TaxLot> {
         self.lots
             .get(asset)
             .map(|lots| lots.iter().filter(|l| !l.is_exhausted()).collect())
@@ -358,7 +358,7 @@ impl TaxCalculator {
     }
 
     /// Get all open lots across all assets.
-    pub fn get_all_open_lots(&self) -> Vec<&TaxLot> {
+    pub fn all_open_lots(&self) -> Vec<&TaxLot> {
         self.lots
             .values()
             .flat_map(|lots| lots.iter().filter(|l| !l.is_exhausted()))
@@ -366,16 +366,16 @@ impl TaxCalculator {
     }
 
     /// Get total cost basis for open positions in an asset.
-    pub fn get_cost_basis(&self, asset: &str) -> Decimal {
-        self.get_open_lots(asset)
+    pub fn cost_basis(&self, asset: &str) -> Decimal {
+        self.open_lots(asset)
             .iter()
             .map(|l| l.remaining_cost())
             .sum()
     }
 
     /// Get total quantity held for an asset.
-    pub fn get_quantity(&self, asset: &str) -> Decimal {
-        self.get_open_lots(asset).iter().map(|l| l.remaining).sum()
+    pub fn quantity(&self, asset: &str) -> Decimal {
+        self.open_lots(asset).iter().map(|l| l.remaining).sum()
     }
 
     /// Generate a tax report for a specific year.
@@ -398,7 +398,7 @@ impl TaxCalculator {
             .cloned()
             .collect();
 
-        let open_lots: Vec<TaxLot> = self.get_all_open_lots().into_iter().cloned().collect();
+        let open_lots: Vec<TaxLot> = self.all_open_lots().into_iter().cloned().collect();
 
         let mut report = TaxReport {
             year,
@@ -416,7 +416,7 @@ impl TaxCalculator {
     }
 
     /// Get all disposals.
-    pub fn get_disposals(&self) -> &[Disposal] {
+    pub fn disposals(&self) -> &[Disposal] {
         &self.disposals
     }
 
@@ -429,7 +429,7 @@ impl TaxCalculator {
 
 /// Helper function to determine lot order for disposal.
 /// Separated from TaxCalculator to avoid borrow checker issues.
-fn get_lot_order_indices(
+fn lot_order_indices(
     method: TaxMethod,
     lots: &[TaxLot],
     specific_lot_id: Option<&str>,
@@ -508,7 +508,7 @@ mod tests {
         assert_eq!(disposal.lot_matches.len(), 1);
 
         // First lot should have 5 remaining
-        let lots = calc.get_open_lots("SOL");
+        let lots = calc.open_lots("SOL");
         assert_eq!(lots.len(), 2);
         assert_eq!(lots[0].remaining, dec!(5));
         assert_eq!(lots[1].remaining, dec!(10));
@@ -708,7 +708,7 @@ mod tests {
         );
 
         // Total cost basis: 10 * $100 + 5 * $150 = $1750
-        assert_eq!(calc.get_cost_basis("SOL"), dec!(1750));
-        assert_eq!(calc.get_quantity("SOL"), dec!(15));
+        assert_eq!(calc.cost_basis("SOL"), dec!(1750));
+        assert_eq!(calc.quantity("SOL"), dec!(15));
     }
 }

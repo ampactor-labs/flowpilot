@@ -22,8 +22,8 @@ use crate::ws::ws_handler;
 pub fn create_router(state: AppState, cors_enabled: bool) -> Router {
     let api_routes = Router::new()
         // Status
-        .route("/status", get(handlers::get_status))
-        .route("/portfolio", get(handlers::get_portfolio))
+        .route("/status", get(handlers::status))
+        .route("/portfolio", get(handlers::portfolio))
         // LP
         .route("/lp/status", get(handlers::lp_status))
         .route("/lp/positions", get(handlers::lp_positions))

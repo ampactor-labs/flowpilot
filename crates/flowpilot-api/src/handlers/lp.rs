@@ -127,7 +127,7 @@ impl LiveLpHandler {
     async fn refresh_positions(&self) -> ApiResult<Vec<LPPosition>> {
         let positions = self
             .protocol_client
-            .get_all_positions_flat(&self.wallet)
+            .all_positions_flat(&self.wallet)
             .await
             .map_err(|e| ApiError::Lp(e.to_string()))?;
 

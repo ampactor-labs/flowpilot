@@ -40,12 +40,12 @@ impl Wallet {
     }
 
     /// Derive the associated token account (ATA) address for a given mint.
-    pub fn get_ata(&self, mint: &Pubkey) -> Pubkey {
+    pub fn ata(&self, mint: &Pubkey) -> Pubkey {
         get_associated_token_address(&self.pubkey(), mint)
     }
 
     /// Derive the ATA for an arbitrary owner and mint.
-    pub fn get_ata_for(owner: &Pubkey, mint: &Pubkey) -> Pubkey {
+    pub fn ata_for(owner: &Pubkey, mint: &Pubkey) -> Pubkey {
         get_associated_token_address(owner, mint)
     }
 }
@@ -61,32 +61,32 @@ mod tests {
     }
 
     #[test]
-    fn test_get_ata_for_deterministic() {
+    fn test_ata_for_deterministic() {
         // ATA derivation should be deterministic for same inputs
         let owner = Pubkey::new_unique();
         let mint = Pubkey::new_unique();
-        let ata1 = Wallet::get_ata_for(&owner, &mint);
-        let ata2 = Wallet::get_ata_for(&owner, &mint);
+        let ata1 = Wallet::ata_for(&owner, &mint);
+        let ata2 = Wallet::ata_for(&owner, &mint);
         assert_eq!(ata1, ata2);
     }
 
     #[test]
-    fn test_get_ata_for_different_mints() {
+    fn test_ata_for_different_mints() {
         let owner = Pubkey::new_unique();
         let mint_a = Pubkey::new_unique();
         let mint_b = Pubkey::new_unique();
-        let ata_a = Wallet::get_ata_for(&owner, &mint_a);
-        let ata_b = Wallet::get_ata_for(&owner, &mint_b);
+        let ata_a = Wallet::ata_for(&owner, &mint_a);
+        let ata_b = Wallet::ata_for(&owner, &mint_b);
         assert_ne!(ata_a, ata_b);
     }
 
     #[test]
-    fn test_get_ata_for_different_owners() {
+    fn test_ata_for_different_owners() {
         let owner_a = Pubkey::new_unique();
         let owner_b = Pubkey::new_unique();
         let mint = Pubkey::new_unique();
-        let ata_a = Wallet::get_ata_for(&owner_a, &mint);
-        let ata_b = Wallet::get_ata_for(&owner_b, &mint);
+        let ata_a = Wallet::ata_for(&owner_a, &mint);
+        let ata_b = Wallet::ata_for(&owner_b, &mint);
         assert_ne!(ata_a, ata_b);
     }
 
@@ -120,15 +120,15 @@ mod tests {
     }
 
     #[test]
-    fn test_get_ata_consistent_with_static() {
+    fn test_ata_consistent_with_static() {
         // Known addresses should produce consistent ATAs
         let owner = Pubkey::new_unique();
         let mint = Pubkey::new_unique();
 
         // Call multiple times to ensure consistency
-        let ata1 = Wallet::get_ata_for(&owner, &mint);
-        let ata2 = Wallet::get_ata_for(&owner, &mint);
-        let ata3 = Wallet::get_ata_for(&owner, &mint);
+        let ata1 = Wallet::ata_for(&owner, &mint);
+        let ata2 = Wallet::ata_for(&owner, &mint);
+        let ata3 = Wallet::ata_for(&owner, &mint);
 
         assert_eq!(ata1, ata2);
         assert_eq!(ata2, ata3);
@@ -138,7 +138,7 @@ mod tests {
     fn test_ata_is_valid_pubkey() {
         let owner = Pubkey::new_unique();
         let mint = Pubkey::new_unique();
-        let ata = Wallet::get_ata_for(&owner, &mint);
+        let ata = Wallet::ata_for(&owner, &mint);
 
         // ATA should be a valid pubkey (32 bytes)
         assert_eq!(ata.to_bytes().len(), 32);

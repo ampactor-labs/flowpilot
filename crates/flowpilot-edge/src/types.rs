@@ -249,7 +249,7 @@ pub trait SwapExecutor: Send + Sync {
     /// Execute a token swap.
     async fn execute_swap(&self, order: &SwapOrder) -> anyhow::Result<SwapResult>;
     /// Get the current USD price of a token.
-    async fn get_price(&self, mint: &str) -> anyhow::Result<f64>;
+    async fn price(&self, mint: &str) -> anyhow::Result<f64>;
 }
 
 /// Manages on-chain Jupiter Trigger limit orders.
@@ -276,7 +276,7 @@ pub trait TriggerManager: Send + Sync {
     async fn cancel_order(&self, order_id: &str) -> anyhow::Result<()>;
 
     /// Get all open trigger orders for our wallet.
-    async fn get_open_orders(&self) -> anyhow::Result<Vec<TriggerOrder>>;
+    async fn open_orders(&self) -> anyhow::Result<Vec<TriggerOrder>>;
 
     /// Place graduated exit orders (TP1 +50%, TP2 +100%, TP3 +200%) for a position.
     async fn place_graduated_exits(&self, position: &Position)

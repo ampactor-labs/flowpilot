@@ -11,17 +11,14 @@ pub struct TokenHelper;
 
 impl TokenHelper {
     /// Get the associated token account address for an owner and mint.
-    pub fn get_ata_address(owner: &Pubkey, mint: &Pubkey) -> Pubkey {
+    pub fn ata_address(owner: &Pubkey, mint: &Pubkey) -> Pubkey {
         get_associated_token_address(owner, mint)
     }
 
     /// Check the token balance of an associated token account.
     /// Returns the raw token amount (before decimal adjustment).
-    pub async fn get_token_balance(
-        client: &SolanaClient,
-        ata: &Pubkey,
-    ) -> Result<u64, FlowpilotError> {
-        let data = client.get_account_data(ata).await?;
+    pub async fn token_balance(client: &SolanaClient, ata: &Pubkey) -> Result<u64, FlowpilotError> {
+        let data = client.account_data(ata).await?;
         if data.len() < 72 {
             return Err(FlowpilotError::SolanaRpc(
                 "account data too short for SPL token account".into(),
@@ -37,12 +34,12 @@ impl TokenHelper {
     }
 
     /// Get the token balance as a Decimal, adjusted for the given number of decimals.
-    pub async fn get_token_balance_decimal(
+    pub async fn token_balance_decimal(
         client: &SolanaClient,
         ata: &Pubkey,
         decimals: u8,
     ) -> Result<Decimal, FlowpilotError> {
-        let raw = Self::get_token_balance(client, ata).await?;
+        let raw = Self::token_balance(client, ata).await?;
         let divisor = Decimal::from(10u64.pow(decimals as u32));
         Ok(Decimal::from(raw) / divisor)
     }
@@ -65,7 +62,7 @@ impl TokenHelper {
 
     /// Check if an ATA exists by trying to fetch its data.
     pub async fn ata_exists(client: &SolanaClient, ata: &Pubkey) -> bool {
-        client.get_account_data(ata).await.is_ok()
+        client.account_data(ata).await.is_ok()
     }
 }
 
@@ -74,22 +71,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_get_ata_address_deterministic() {
+    fn test_ata_address_deterministic() {
         let owner = Pubkey::new_unique();
         let mint = Pubkey::new_unique();
-        let ata1 = TokenHelper::get_ata_address(&owner, &mint);
-        let ata2 = TokenHelper::get_ata_address(&owner, &mint);
+        let ata1 = TokenHelper::ata_address(&owner, &mint);
+        let ata2 = TokenHelper::ata_address(&owner, &mint);
         assert_eq!(ata1, ata2);
     }
 
     #[test]
-    fn test_get_ata_address_different_for_different_mints() {
+    fn test_ata_address_different_for_different_mints() {
         let owner = Pubkey::new_unique();
         let mint_a = Pubkey::new_unique();
         let mint_b = Pubkey::new_unique();
         assert_ne!(
-            TokenHelper::get_ata_address(&owner, &mint_a),
-            TokenHelper::get_ata_address(&owner, &mint_b),
+            TokenHelper::ata_address(&owner, &mint_a),
+            TokenHelper::ata_address(&owner, &mint_b),
         );
     }
 
@@ -120,13 +117,13 @@ mod tests {
     }
 
     #[test]
-    fn test_get_ata_address_same_as_wallet() {
+    fn test_ata_address_same_as_wallet() {
         use crate::wallet::Wallet;
         let owner = Pubkey::new_unique();
         let mint = Pubkey::new_unique();
 
-        let ata_from_token = TokenHelper::get_ata_address(&owner, &mint);
-        let ata_from_wallet = Wallet::get_ata_for(&owner, &mint);
+        let ata_from_token = TokenHelper::ata_address(&owner, &mint);
+        let ata_from_wallet = Wallet::ata_for(&owner, &mint);
 
         // Both should give the same result
         assert_eq!(ata_from_token, ata_from_wallet);
@@ -166,7 +163,7 @@ mod tests {
         // ATAs are program-derived addresses, so they should be off the ed25519 curve
         let owner = Pubkey::new_unique();
         let mint = Pubkey::new_unique();
-        let ata = TokenHelper::get_ata_address(&owner, &mint);
+        let ata = TokenHelper::ata_address(&owner, &mint);
 
         // The ATA should be different from both inputs
         assert_ne!(ata, owner);

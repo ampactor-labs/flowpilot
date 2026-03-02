@@ -212,7 +212,7 @@ impl TriggerManager for EdgeTriggerManager {
         Ok(())
     }
 
-    async fn get_open_orders(&self) -> anyhow::Result<Vec<TriggerOrder>> {
+    async fn open_orders(&self) -> anyhow::Result<Vec<TriggerOrder>> {
         let url = format!(
             "{}/trigger/v1/getTriggerOrders?wallet={}&status=open",
             self.jupiter_base_url(),

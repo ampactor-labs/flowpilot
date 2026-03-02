@@ -71,7 +71,7 @@ impl TokensafeClient {
     }
 
     /// Return a cached check if it exists and is younger than 300 seconds.
-    fn get_cached(&self, mint: &str, now: i64) -> Option<SafetyResult> {
+    fn cached(&self, mint: &str, now: i64) -> Option<SafetyResult> {
         let cache = self.cache.lock().ok()?;
         let (check, cached_at) = cache.get(mint)?;
         if now - cached_at < 300 {
@@ -102,7 +102,7 @@ impl SafetyGate for TokensafeClient {
         let now = chrono::Utc::now().timestamp();
 
         // Check cache first.
-        if let Some(cached) = self.get_cached(mint, now) {
+        if let Some(cached) = self.cached(mint, now) {
             return Ok(cached);
         }
 
@@ -266,7 +266,7 @@ mod tests {
         client.force_cache("MINT_CACHED", check.clone(), now);
 
         // Retrieve with same `now` — TTL is 300 seconds, so it should hit
-        let cached = client.get_cached("MINT_CACHED", now);
+        let cached = client.cached("MINT_CACHED", now);
         assert!(cached.is_some(), "expected a cache hit within TTL");
         let cached = cached.unwrap();
         assert_eq!(cached.mint, check.mint);
@@ -287,7 +287,7 @@ mod tests {
 
         // Query with `now` = cached_at + 400
         let now = cached_at + 400;
-        let result = client.get_cached("MINT_STALE", now);
+        let result = client.cached("MINT_STALE", now);
         assert!(
             result.is_none(),
             "cache entry older than TTL should be a miss"

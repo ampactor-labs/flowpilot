@@ -197,7 +197,7 @@ impl SwapExecutor for JupiterUltraExecutor {
         })
     }
 
-    async fn get_price(&self, mint: &str) -> anyhow::Result<f64> {
+    async fn price(&self, mint: &str) -> anyhow::Result<f64> {
         let base = self.jupiter_base_url();
         let url = format!("{}/price/v3?ids={}", base, mint);
 

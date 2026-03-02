@@ -27,7 +27,7 @@ use crate::auth::AuthenticatedUser;
 ///
 /// # Response
 /// Returns `SystemStatusData` with running strategies, uptime, and connection status.
-pub async fn get_status(State(state): State<AppState>) -> impl IntoResponse {
+pub async fn status(State(state): State<AppState>) -> impl IntoResponse {
     let response = state.bus.execute(Command::GetStatus).await;
     Json(response)
 }
@@ -39,7 +39,7 @@ pub async fn get_status(State(state): State<AppState>) -> impl IntoResponse {
 ///
 /// # Response
 /// Returns `PortfolioSummaryData` with total value, positions, and daily P&L.
-pub async fn get_portfolio(State(state): State<AppState>) -> impl IntoResponse {
+pub async fn portfolio(State(state): State<AppState>) -> impl IntoResponse {
     let response = state.bus.execute(Command::GetPortfolioSummary).await;
     Json(response)
 }

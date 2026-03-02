@@ -148,7 +148,7 @@ impl TradeStore {
     }
 
     /// Get all trades for a given strategy.
-    pub fn get_trades_by_strategy(&self, strategy: &str) -> Result<Vec<Trade>, FlowpilotError> {
+    pub fn trades_by_strategy(&self, strategy: &str) -> Result<Vec<Trade>, FlowpilotError> {
         let mut stmt = self
             .conn
             .prepare(
@@ -181,7 +181,7 @@ impl TradeStore {
     }
 
     /// Get all trades within a date range.
-    pub fn get_trades_by_date(&self, from: &str, to: &str) -> Result<Vec<Trade>, FlowpilotError> {
+    pub fn trades_by_date(&self, from: &str, to: &str) -> Result<Vec<Trade>, FlowpilotError> {
         let mut stmt = self
             .conn
             .prepare(
@@ -311,13 +311,13 @@ mod tests {
     }
 
     #[test]
-    fn test_get_trades_by_strategy() {
+    fn test_trades_by_strategy() {
         let store = TradeStore::in_memory().unwrap();
         store.insert_trade(&make_trade("t1", "grid")).unwrap();
         store.insert_trade(&make_trade("t2", "arb")).unwrap();
         store.insert_trade(&make_trade("t3", "grid")).unwrap();
 
-        let grid_trades = store.get_trades_by_strategy("grid").unwrap();
+        let grid_trades = store.trades_by_strategy("grid").unwrap();
         assert_eq!(grid_trades.len(), 2);
         assert!(grid_trades.iter().all(|t| t.strategy == "grid"));
     }
@@ -339,7 +339,7 @@ mod tests {
         };
         store.insert_trade(&original).unwrap();
 
-        let loaded = store.get_trades_by_strategy("arb").unwrap();
+        let loaded = store.trades_by_strategy("arb").unwrap();
         assert_eq!(loaded.len(), 1);
         let t = &loaded[0];
         assert_eq!(t.id, "rt1");

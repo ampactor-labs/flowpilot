@@ -21,10 +21,10 @@ use mockall::automock;
 #[async_trait]
 pub trait StatusHandler: Send + Sync {
     /// Get overall system status.
-    async fn get_status(&self) -> ApiResult<ResponseData>;
+    async fn status(&self) -> ApiResult<ResponseData>;
 
     /// Get portfolio summary.
-    async fn get_portfolio_summary(&self) -> ApiResult<ResponseData>;
+    async fn portfolio_summary(&self) -> ApiResult<ResponseData>;
 }
 
 /// Live implementation for system status.
@@ -74,7 +74,7 @@ impl LiveStatusHandler {
 
 #[async_trait]
 impl StatusHandler for LiveStatusHandler {
-    async fn get_status(&self) -> ApiResult<ResponseData> {
+    async fn status(&self) -> ApiResult<ResponseData> {
         debug!("fetching system status");
 
         let uptime = self.start_time.elapsed().as_secs();
@@ -103,7 +103,7 @@ impl StatusHandler for LiveStatusHandler {
         }))
     }
 
-    async fn get_portfolio_summary(&self) -> ApiResult<ResponseData> {
+    async fn portfolio_summary(&self) -> ApiResult<ResponseData> {
         debug!("fetching portfolio summary");
 
         let portfolio = self.portfolio.read().await;
@@ -143,7 +143,7 @@ mod tests {
         let portfolio = Arc::new(RwLock::new(Portfolio::new()));
         let handler = LiveStatusHandler::minimal(portfolio);
 
-        let result = handler.get_status().await;
+        let result = handler.status().await;
         assert!(result.is_ok());
 
         if let Ok(ResponseData::SystemStatus(status)) = result {
@@ -165,7 +165,7 @@ mod tests {
         let portfolio = Arc::new(RwLock::new(portfolio));
         let handler = LiveStatusHandler::minimal(portfolio);
 
-        let result = handler.get_portfolio_summary().await;
+        let result = handler.portfolio_summary().await;
         assert!(result.is_ok());
 
         if let Ok(ResponseData::PortfolioSummary(summary)) = result {
@@ -180,7 +180,7 @@ mod tests {
     #[tokio::test]
     async fn test_mock_status_handler() {
         let mut mock = MockStatusHandler::new();
-        mock.expect_get_status().returning(|| {
+        mock.expect_status().returning(|| {
             Ok(ResponseData::SystemStatus(SystemStatusData {
                 uptime_secs: 3600,
                 strategies: vec![],
@@ -189,7 +189,7 @@ mod tests {
             }))
         });
 
-        let result = mock.get_status().await;
+        let result = mock.status().await;
         assert!(result.is_ok());
     }
 }

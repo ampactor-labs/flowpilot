@@ -142,7 +142,7 @@ impl JitoClient {
     }
 
     /// Check the status of a submitted bundle.
-    pub async fn get_bundle_status(
+    pub async fn bundle_status(
         &self,
         bundle_id: &str,
     ) -> Result<Option<BundleStatus>, FlowpilotError> {

@@ -156,7 +156,7 @@ impl AlphaStrategy {
             .collect();
 
         for (mint, symbol) in &open_positions {
-            match self.executor.get_price(mint).await {
+            match self.executor.price(mint).await {
                 Ok(price) => {
                     let price_dec = Decimal::try_from(price).unwrap_or(Decimal::ZERO);
                     self.positions.update_price(mint, price_dec);

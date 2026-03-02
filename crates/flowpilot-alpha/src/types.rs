@@ -154,7 +154,7 @@ pub trait SwapExecutor: Send + Sync {
     /// Execute a token swap.
     async fn execute_swap(&self, order: &SwapOrder) -> anyhow::Result<SwapResult>;
     /// Get the current USD price of a token.
-    async fn get_price(&self, mint: &str) -> anyhow::Result<f64>;
+    async fn price(&self, mint: &str) -> anyhow::Result<f64>;
 }
 
 #[cfg(test)]
