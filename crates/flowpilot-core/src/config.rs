@@ -35,7 +35,7 @@ use crate::error::FlowpilotError;
 /// [risk]
 /// max_drawdown_pct = "10.0"
 /// max_position_pct = "25.0"
-/// daily_loss_limit = "500.0"
+/// daily_loss_limit_usd = "500.0"
 /// ```
 #[derive(Debug, Deserialize)]
 pub struct AppConfig {
@@ -108,14 +108,14 @@ pub enum TradingMode {
 /// - `lower_price`: Bottom of the grid range. Must be < upper_price. Required.
 /// - `grid_count`: Number of grid levels. Range: 2-100. Required.
 /// - `grid_type`: Arithmetic (equal spacing) or Geometric (percentage spacing). Default: Arithmetic.
-/// - `total_investment`: Total capital to deploy across the grid. Must be > 0. Required.
-/// - `take_profit`: Close all positions if price reaches this level. Optional.
-/// - `stop_loss`: Close all positions if price falls to this level. Optional.
+/// - `total_investment_usd`: Total capital to deploy across the grid. Must be > 0. Required.
+/// - `take_profit_price`: Close all positions if price reaches this level. Optional.
+/// - `stop_loss_price`: Close all positions if price falls to this level. Optional.
 ///
 /// ## Validation
 /// - lower_price must be < upper_price
 /// - grid_count must be >= 2
-/// - total_investment must be > 0
+/// - total_investment_usd must be > 0
 ///
 /// ## Example TOML
 /// ```toml
@@ -126,9 +126,9 @@ pub enum TradingMode {
 /// lower_price = "100.00"
 /// grid_count = 10
 /// grid_type = "arithmetic"
-/// total_investment = "1000.00"
-/// take_profit = "200.00"
-/// stop_loss = "80.00"
+/// total_investment_usd = "1000.00"
+/// take_profit_price = "200.00"
+/// stop_loss_price = "80.00"
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GridConfig {
@@ -149,13 +149,13 @@ pub struct GridConfig {
     /// Default: Arithmetic (equal price intervals).
     #[serde(default = "default_grid_type")]
     pub grid_type: GridType,
-    /// Total capital to deploy across all grid levels.
+    /// Total capital (USD) to deploy across all grid levels.
     /// Must be positive. Divided evenly among grid levels.
-    pub total_investment: Decimal,
+    pub total_investment_usd: Decimal,
     /// Optional take-profit price. Strategy exits all positions when reached.
-    pub take_profit: Option<Decimal>,
+    pub take_profit_price: Option<Decimal>,
     /// Optional stop-loss price. Strategy exits all positions when reached.
-    pub stop_loss: Option<Decimal>,
+    pub stop_loss_price: Option<Decimal>,
 }
 
 fn default_grid_type() -> GridType {
@@ -305,7 +305,7 @@ pub enum DexSource {
 /// - `rebalance_threshold_pct`: % deviation to trigger rebalance. Default: 5%.
 /// - `max_slippage_bps`: Maximum slippage for swaps. Range: 0-1000. Default: 50.
 /// - `compound_fees`: Auto-compound earned fees. Default: true.
-/// - `compound_threshold`: Minimum fee value to compound in USD. Default: $10.
+/// - `compound_threshold_usd`: Minimum fee value to compound in USD. Default: $10.
 /// - `monitor_interval_secs`: Seconds between position checks. Default: 60.
 /// - `auto_exit`: Configuration for automatic IL-triggered exits. Optional.
 ///
@@ -328,7 +328,7 @@ pub enum DexSource {
 /// range_upper_pct = "10.0"
 /// rebalance_strategy = "range_shift"
 /// compound_fees = true
-/// compound_threshold = "25.00"
+/// compound_threshold_usd = "25.00"
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LpConfig {
@@ -367,7 +367,7 @@ pub struct LpConfig {
     /// Minimum accumulated fee value (in USD) before compounding.
     /// Prevents compounding tiny amounts. Default: $10.
     #[serde(default = "default_compound_threshold")]
-    pub compound_threshold: Decimal,
+    pub compound_threshold_usd: Decimal,
     /// Seconds between position monitoring checks.
     /// Lower = more responsive but higher RPC load. Default: 60.
     #[serde(default = "default_monitor_interval_secs")]
@@ -521,16 +521,16 @@ pub struct DcaConfig {
     pub enabled: bool,
     /// Trading pair in "BASE/QUOTE" format (e.g., "SOL/USDC").
     pub pair: String,
-    /// Amount in quote currency to purchase each interval.
-    pub purchase_amount: Decimal,
+    /// Amount in USD to purchase each interval.
+    pub purchase_amount_usd: Decimal,
     /// Seconds between each DCA purchase (minimum 60).
     pub interval_secs: u64,
-    /// Total budget in quote currency. Strategy stops when exhausted.
-    pub total_budget: Decimal,
-    /// Maximum price to execute a purchase. Skip if price exceeds this.
-    pub max_price: Option<Decimal>,
-    /// Minimum price to execute a purchase. Skip if price is below this.
-    pub min_price: Option<Decimal>,
+    /// Total budget in USD. Strategy stops when exhausted.
+    pub total_budget_usd: Decimal,
+    /// Maximum price (USD) to execute a purchase. Skip if price exceeds this.
+    pub max_price_usd: Option<Decimal>,
+    /// Minimum price (USD) to execute a purchase. Skip if price is below this.
+    pub min_price_usd: Option<Decimal>,
     /// Whether to use Jito bundles for MEV protection.
     #[serde(default)]
     pub use_jito: bool,
@@ -551,7 +551,7 @@ fn default_dca_jito_tip() -> u64 {
 /// ## Parameters
 /// - `max_drawdown_pct`: Maximum portfolio drawdown before halting. Range: 0-100. Required.
 /// - `max_position_pct`: Maximum single position as % of portfolio. Range: 0-100. Required.
-/// - `daily_loss_limit`: Maximum daily loss in quote currency. Required.
+/// - `daily_loss_limit_usd`: Maximum daily loss in USD. Required.
 /// - `max_open_orders`: Maximum concurrent open orders. Default: 50.
 /// - `circuit_breaker_cooldown_secs`: Cooldown after circuit breaker trips. Default: 300.
 ///
@@ -563,7 +563,7 @@ fn default_dca_jito_tip() -> u64 {
 /// [risk]
 /// max_drawdown_pct = "15.0"
 /// max_position_pct = "25.0"
-/// daily_loss_limit = "500.0"
+/// daily_loss_limit_usd = "500.0"
 /// max_open_orders = 100
 /// circuit_breaker_cooldown_secs = 600
 /// ```
@@ -575,9 +575,9 @@ pub struct RiskConfig {
     /// Maximum single position size as percentage of total portfolio.
     /// Range: 0-100. Prevents over-concentration in one asset.
     pub max_position_pct: Decimal,
-    /// Maximum allowed loss per day in quote currency (e.g., USDC).
+    /// Maximum allowed loss per day in USD.
     /// Trading halts when daily losses exceed this limit.
-    pub daily_loss_limit: Decimal,
+    pub daily_loss_limit_usd: Decimal,
     /// Maximum number of concurrent open orders across all strategies.
     /// Default: 50. Higher values may increase exchange rate limits.
     #[serde(default = "default_max_open_orders")]
@@ -844,7 +844,7 @@ pub struct NotificationsConfig {
 /// - `api_key`: Exchange API key. Required.
 /// - `secret_key`: Exchange API secret. Required.
 /// - `testnet`: Use testnet/sandbox environment. Default: false.
-/// - `recv_window`: Request validity window in milliseconds. Default: 5000.
+/// - `recv_window_ms`: Request validity window in milliseconds. Default: 5000.
 /// - `base_url`: REST API base URL. Default: Crypto.com production.
 /// - `ws_url`: WebSocket URL for market data. Default: Crypto.com production.
 ///
@@ -858,7 +858,7 @@ pub struct NotificationsConfig {
 /// api_key = "${CEX_API_KEY}"
 /// secret_key = "${CEX_SECRET_KEY}"
 /// testnet = false
-/// recv_window = 5000
+/// recv_window_ms = 5000
 /// ```
 #[derive(Debug, Clone, Deserialize)]
 pub struct CexConfig {
@@ -875,7 +875,7 @@ pub struct CexConfig {
     /// Request validity window in milliseconds.
     /// Requests older than this are rejected. Default: 5000ms.
     #[serde(default = "default_recv_window")]
-    pub recv_window: u64,
+    pub recv_window_ms: u64,
     /// REST API base URL.
     /// Default: `https://api.crypto.com/exchange/v1`.
     #[serde(default = "default_base_url")]
@@ -1335,9 +1335,9 @@ impl AppConfig {
                     "grid_count must be at least 2".into(),
                 ));
             }
-            if grid.total_investment <= Decimal::ZERO {
+            if grid.total_investment_usd <= Decimal::ZERO {
                 return Err(FlowpilotError::Config(
-                    "total_investment must be positive".into(),
+                    "total_investment_usd must be positive".into(),
                 ));
             }
         }
@@ -1382,9 +1382,9 @@ impl AppConfig {
         if let Some(dca) = &self.dca
             && dca.enabled
         {
-            if dca.purchase_amount <= Decimal::ZERO {
+            if dca.purchase_amount_usd <= Decimal::ZERO {
                 return Err(FlowpilotError::Config(
-                    "dca purchase_amount must be positive".into(),
+                    "dca purchase_amount_usd must be positive".into(),
                 ));
             }
             if dca.interval_secs < 60 {
@@ -1392,16 +1392,16 @@ impl AppConfig {
                     "dca interval_secs must be at least 60".into(),
                 ));
             }
-            if dca.total_budget < dca.purchase_amount {
+            if dca.total_budget_usd < dca.purchase_amount_usd {
                 return Err(FlowpilotError::Config(
-                    "dca total_budget must be >= purchase_amount".into(),
+                    "dca total_budget_usd must be >= purchase_amount_usd".into(),
                 ));
             }
-            if let (Some(min), Some(max)) = (dca.min_price, dca.max_price)
+            if let (Some(min), Some(max)) = (dca.min_price_usd, dca.max_price_usd)
                 && min >= max
             {
                 return Err(FlowpilotError::Config(
-                    "dca min_price must be less than max_price".into(),
+                    "dca min_price_usd must be less than max_price_usd".into(),
                 ));
             }
         }
@@ -1425,15 +1425,18 @@ impl AppConfig {
             if grid.enabled {
                 let range = grid.upper_price - grid.lower_price;
                 let per_level = if grid.grid_count > 0 {
-                    grid.total_investment / Decimal::from(grid.grid_count)
+                    grid.total_investment_usd / Decimal::from(grid.grid_count)
                 } else {
                     Decimal::ZERO
                 };
                 let avg_price = (grid.upper_price + grid.lower_price) / Decimal::TWO;
                 if avg_price > Decimal::ZERO && per_level / avg_price < Decimal::new(1, 4) {
                     eprintln!(
-                        "warning: total_investment={} may be too small for {} grid levels across range {}..{}",
-                        grid.total_investment, grid.grid_count, grid.lower_price, grid.upper_price
+                        "warning: total_investment_usd={} may be too small for {} grid levels across range {}..{}",
+                        grid.total_investment_usd,
+                        grid.grid_count,
+                        grid.lower_price,
+                        grid.upper_price
                     );
                 }
                 let _ = range; // used above via per_level calculation

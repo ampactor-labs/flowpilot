@@ -187,9 +187,9 @@ mod tests {
             lower_price: dec!(100),
             grid_count: 5,
             grid_type: GridType::Arithmetic,
-            total_investment: dec!(1000),
-            take_profit: None,
-            stop_loss: None,
+            total_investment_usd: dec!(1000),
+            take_profit_price: None,
+            stop_loss_price: None,
         }
     }
 

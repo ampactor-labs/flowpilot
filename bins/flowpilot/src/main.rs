@@ -216,7 +216,7 @@ fn log_startup_banner(config: &AppConfig) {
             pair = %grid.pair,
             range = %format!("{}..{}", grid.lower_price, grid.upper_price),
             levels = grid.grid_count,
-            investment = %grid.total_investment,
+            investment = %grid.total_investment_usd,
             "strategy enabled: grid"
         );
     }
@@ -243,9 +243,9 @@ fn log_startup_banner(config: &AppConfig) {
     {
         tracing::info!(
             pair = %dca.pair,
-            purchase_amount = %dca.purchase_amount,
+            purchase_amount = %dca.purchase_amount_usd,
             interval_secs = dca.interval_secs,
-            total_budget = %dca.total_budget,
+            total_budget = %dca.total_budget_usd,
             "strategy enabled: dca"
         );
     }
@@ -264,7 +264,7 @@ fn log_startup_banner(config: &AppConfig) {
 
     tracing::info!(
         max_drawdown_pct = %config.risk.max_drawdown_pct,
-        daily_loss_limit = %config.risk.daily_loss_limit,
+        daily_loss_limit = %config.risk.daily_loss_limit_usd,
         max_open_orders = config.risk.max_open_orders,
         "risk limits"
     );

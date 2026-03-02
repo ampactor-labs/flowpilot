@@ -86,12 +86,12 @@ impl DcaStrategy {
 
     /// Check if the current price is within configured limits.
     fn is_price_acceptable(&self, price: Decimal) -> bool {
-        if let Some(max) = self.config.max_price
+        if let Some(max) = self.config.max_price_usd
             && price > max
         {
             return false;
         }
-        if let Some(min) = self.config.min_price
+        if let Some(min) = self.config.min_price_usd
             && price < min
         {
             return false;
@@ -102,13 +102,13 @@ impl DcaStrategy {
     /// Execute a single DCA purchase.
     async fn execute_purchase(&mut self) -> Result<bool, FlowpilotError> {
         // Check if budget is exhausted
-        if self
-            .state
-            .is_budget_exhausted(self.config.total_budget, self.config.purchase_amount)
-        {
+        if self.state.is_budget_exhausted(
+            self.config.total_budget_usd,
+            self.config.purchase_amount_usd,
+        ) {
             info!(
                 total_spent = %self.state.total_spent,
-                budget = %self.config.total_budget,
+                budget = %self.config.total_budget_usd,
                 "budget exhausted, stopping DCA"
             );
             return Ok(false);
@@ -122,8 +122,8 @@ impl DcaStrategy {
         if !self.is_price_acceptable(current_price) {
             info!(
                 price = %current_price,
-                max_price = ?self.config.max_price,
-                min_price = ?self.config.min_price,
+                max_price = ?self.config.max_price_usd,
+                min_price = ?self.config.min_price_usd,
                 "price outside limits, skipping purchase"
             );
             self.state.record_skip();
@@ -131,7 +131,7 @@ impl DcaStrategy {
         }
 
         // Calculate quantity to buy
-        let quantity = self.config.purchase_amount / current_price;
+        let quantity = self.config.purchase_amount_usd / current_price;
 
         // Build order
         let new_order = NewOrder {
@@ -188,17 +188,17 @@ impl DcaStrategy {
             cost = %cost,
             avg_price = %self.state.average_price,
             total_acquired = %self.state.total_acquired,
-            remaining_budget = %self.state.remaining_budget(self.config.total_budget),
+            remaining_budget = %self.state.remaining_budget(self.config.total_budget_usd),
             "DCA purchase executed"
         );
 
         self.state.record_purchase(purchase);
 
         // Check if budget is now exhausted
-        if self
-            .state
-            .is_budget_exhausted(self.config.total_budget, self.config.purchase_amount)
-        {
+        if self.state.is_budget_exhausted(
+            self.config.total_budget_usd,
+            self.config.purchase_amount_usd,
+        ) {
             info!(
                 purchases = self.state.purchase_count(),
                 total_spent = %self.state.total_spent,
@@ -262,11 +262,11 @@ impl Strategy for DcaStrategy {
     async fn initialize(&mut self) -> Result<(), FlowpilotError> {
         info!(
             pair = %self.pair,
-            purchase_amount = %self.config.purchase_amount,
+            purchase_amount = %self.config.purchase_amount_usd,
             interval_secs = self.config.interval_secs,
-            total_budget = %self.config.total_budget,
-            max_price = ?self.config.max_price,
-            min_price = ?self.config.min_price,
+            total_budget = %self.config.total_budget_usd,
+            max_price = ?self.config.max_price_usd,
+            min_price = ?self.config.min_price_usd,
             use_jito = self.config.use_jito,
             "initializing DCA strategy"
         );
@@ -277,10 +277,10 @@ impl Strategy for DcaStrategy {
         }
 
         // Check if we have any remaining budget
-        if self
-            .state
-            .is_budget_exhausted(self.config.total_budget, self.config.purchase_amount)
-        {
+        if self.state.is_budget_exhausted(
+            self.config.total_budget_usd,
+            self.config.purchase_amount_usd,
+        ) {
             return Err(FlowpilotError::Strategy(
                 "DCA budget already exhausted".into(),
             ));
@@ -391,11 +391,11 @@ mod tests {
         DcaConfig {
             enabled: true,
             pair: "SOL/USDC".into(),
-            purchase_amount: dec!(10),
+            purchase_amount_usd: dec!(10),
             interval_secs: 3600,
-            total_budget: dec!(100),
-            max_price: Some(dec!(200)),
-            min_price: Some(dec!(50)),
+            total_budget_usd: dec!(100),
+            max_price_usd: Some(dec!(200)),
+            min_price_usd: Some(dec!(50)),
             use_jito: false,
             jito_tip_lamports: 10_000,
         }

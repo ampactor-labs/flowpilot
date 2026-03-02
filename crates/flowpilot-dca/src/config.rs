@@ -14,29 +14,29 @@ use serde::Deserialize;
 ///
 /// ## Parameters
 /// - `pair`: Trading pair (e.g., "SOL/USDC"). Required.
-/// - `purchase_amount`: Amount in quote currency to spend per purchase. Required.
+/// - `purchase_amount_usd`: Amount in USD to spend per purchase. Required.
 /// - `interval_secs`: Seconds between purchases. Range: 60 to 86400. Required.
-/// - `total_budget`: Maximum total to spend in quote currency. Required.
-/// - `max_price`: Skip purchase if price exceeds this. Optional.
-/// - `min_price`: Skip purchase if price is below this. Optional.
+/// - `total_budget_usd`: Maximum total to spend in USD. Required.
+/// - `max_price_usd`: Skip purchase if price exceeds this. Optional.
+/// - `min_price_usd`: Skip purchase if price is below this. Optional.
 /// - `use_jito`: Use Jito bundles for MEV protection. Default: false.
 /// - `jito_tip_lamports`: Tip for Jito bundles if enabled. Default: 10000.
 ///
 /// ## Validation
-/// - purchase_amount must be > 0
+/// - purchase_amount_usd must be > 0
 /// - interval_secs must be >= 60
-/// - total_budget must be >= purchase_amount
-/// - max_price must be > min_price if both are specified
+/// - total_budget_usd must be >= purchase_amount_usd
+/// - max_price_usd must be > min_price_usd if both are specified
 ///
 /// ## Example TOML
 /// ```toml
 /// [dca]
 /// enabled = true
 /// pair = "SOL/USDC"
-/// purchase_amount = "10.00"
+/// purchase_amount_usd = "10.00"
 /// interval_secs = 3600
-/// total_budget = "1000.00"
-/// max_price = "200.00"
+/// total_budget_usd = "1000.00"
+/// max_price_usd = "200.00"
 /// use_jito = true
 /// ```
 #[derive(Debug, Clone, Deserialize)]
@@ -45,21 +45,21 @@ pub struct DcaConfig {
     pub enabled: bool,
     /// Trading pair in "BASE/QUOTE" format (e.g., "SOL/USDC").
     pub pair: String,
-    /// Amount in quote currency to purchase each interval.
+    /// Amount in USD to purchase each interval.
     /// Must be positive.
-    pub purchase_amount: Decimal,
+    pub purchase_amount_usd: Decimal,
     /// Seconds between each DCA purchase.
     /// Minimum is 60 seconds.
     pub interval_secs: u64,
-    /// Total budget in quote currency.
+    /// Total budget in USD.
     /// Strategy stops when this is exhausted.
-    pub total_budget: Decimal,
-    /// Maximum price to execute a purchase.
+    pub total_budget_usd: Decimal,
+    /// Maximum price (USD) to execute a purchase.
     /// If current price exceeds this, the purchase is skipped.
-    pub max_price: Option<Decimal>,
-    /// Minimum price to execute a purchase.
+    pub max_price_usd: Option<Decimal>,
+    /// Minimum price (USD) to execute a purchase.
     /// If current price is below this, the purchase is skipped.
-    pub min_price: Option<Decimal>,
+    pub min_price_usd: Option<Decimal>,
     /// Whether to use Jito bundles for MEV protection.
     #[serde(default)]
     pub use_jito: bool,
@@ -77,29 +77,29 @@ impl DcaConfig {
     ///
     /// Returns an error message if validation fails, otherwise None.
     pub fn validate(&self) -> Option<&'static str> {
-        if self.purchase_amount <= Decimal::ZERO {
-            return Some("purchase_amount must be positive");
+        if self.purchase_amount_usd <= Decimal::ZERO {
+            return Some("purchase_amount_usd must be positive");
         }
         if self.interval_secs < 60 {
             return Some("interval_secs must be at least 60");
         }
-        if self.total_budget < self.purchase_amount {
-            return Some("total_budget must be >= purchase_amount");
+        if self.total_budget_usd < self.purchase_amount_usd {
+            return Some("total_budget_usd must be >= purchase_amount_usd");
         }
-        if let (Some(min), Some(max)) = (self.min_price, self.max_price)
+        if let (Some(min), Some(max)) = (self.min_price_usd, self.max_price_usd)
             && min >= max
         {
-            return Some("min_price must be less than max_price");
+            return Some("min_price_usd must be less than max_price_usd");
         }
         None
     }
 
     /// Calculate the maximum number of purchases possible given the budget.
     pub fn max_purchases(&self) -> u64 {
-        if self.purchase_amount.is_zero() {
+        if self.purchase_amount_usd.is_zero() {
             return 0;
         }
-        (self.total_budget / self.purchase_amount)
+        (self.total_budget_usd / self.purchase_amount_usd)
             .floor()
             .to_string()
             .parse()
@@ -116,11 +116,11 @@ mod tests {
         DcaConfig {
             enabled: true,
             pair: "SOL/USDC".into(),
-            purchase_amount: dec!(10),
+            purchase_amount_usd: dec!(10),
             interval_secs: 3600,
-            total_budget: dec!(1000),
-            max_price: Some(dec!(200)),
-            min_price: Some(dec!(50)),
+            total_budget_usd: dec!(1000),
+            max_price_usd: Some(dec!(200)),
+            min_price_usd: Some(dec!(50)),
             use_jito: false,
             jito_tip_lamports: 10_000,
         }
@@ -135,11 +135,17 @@ mod tests {
     #[test]
     fn test_invalid_purchase_amount() {
         let mut config = valid_config();
-        config.purchase_amount = dec!(0);
-        assert_eq!(config.validate(), Some("purchase_amount must be positive"));
+        config.purchase_amount_usd = dec!(0);
+        assert_eq!(
+            config.validate(),
+            Some("purchase_amount_usd must be positive")
+        );
 
-        config.purchase_amount = dec!(-10);
-        assert_eq!(config.validate(), Some("purchase_amount must be positive"));
+        config.purchase_amount_usd = dec!(-10);
+        assert_eq!(
+            config.validate(),
+            Some("purchase_amount_usd must be positive")
+        );
     }
 
     #[test]
@@ -152,21 +158,21 @@ mod tests {
     #[test]
     fn test_invalid_budget() {
         let mut config = valid_config();
-        config.total_budget = dec!(5);
+        config.total_budget_usd = dec!(5);
         assert_eq!(
             config.validate(),
-            Some("total_budget must be >= purchase_amount")
+            Some("total_budget_usd must be >= purchase_amount_usd")
         );
     }
 
     #[test]
     fn test_invalid_price_range() {
         let mut config = valid_config();
-        config.min_price = Some(dec!(100));
-        config.max_price = Some(dec!(50));
+        config.min_price_usd = Some(dec!(100));
+        config.max_price_usd = Some(dec!(50));
         assert_eq!(
             config.validate(),
-            Some("min_price must be less than max_price")
+            Some("min_price_usd must be less than max_price_usd")
         );
     }
 
@@ -176,14 +182,14 @@ mod tests {
         assert_eq!(config.max_purchases(), 100);
 
         let mut small_budget = valid_config();
-        small_budget.total_budget = dec!(25);
+        small_budget.total_budget_usd = dec!(25);
         assert_eq!(small_budget.max_purchases(), 2);
     }
 
     #[test]
     fn test_max_purchases_zero_amount() {
         let mut config = valid_config();
-        config.purchase_amount = dec!(0);
+        config.purchase_amount_usd = dec!(0);
         assert_eq!(config.max_purchases(), 0);
     }
 }

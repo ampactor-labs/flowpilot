@@ -13,9 +13,9 @@ upper_price = "52000"
 lower_price = "48000"
 grid_count = 20
 grid_type = "arithmetic"       # "arithmetic" or "geometric"
-total_investment = "200"       # Total USDT to deploy across the grid
-# take_profit = "55000"        # Optional: exit if price hits this
-# stop_loss = "45000"          # Optional: exit if price drops to this
+total_investment_usd = "200"       # Total USD to deploy across the grid
+# take_profit_price = "55000"        # Optional: exit if price hits this
+# stop_loss_price = "45000"          # Optional: exit if price drops to this
 
 # --- Solana Arbitrage Strategy ---
 [arb]
@@ -34,7 +34,7 @@ scan_interval_ms = 500
 [risk]
 max_drawdown_pct = "10"        # Circuit breaker at 10% drawdown
 max_position_pct = "50"        # Max 50% of portfolio in one position
-daily_loss_limit = "50"        # Halt trading after $50 daily loss
+daily_loss_limit_usd = "50"        # Halt trading after $50 daily loss
 max_open_orders = 50
 circuit_breaker_cooldown_secs = 300
 
@@ -43,7 +43,7 @@ circuit_breaker_cooldown_secs = 300
 api_key = "${CEX_API_KEY}"
 secret_key = "${CEX_SECRET_KEY}"
 testnet = false
-recv_window = 5000
+recv_window_ms = 5000
 base_url = "https://api.crypto.com/exchange/v1"
 ws_url = "wss://stream.crypto.com/exchange/v1/market"
 
@@ -122,7 +122,7 @@ data_dir = "data"
 # rebalance_threshold_pct = "5" # Rebalance when price moves 5% from center
 # max_slippage_bps = 50        # Max slippage: 0.5%
 # compound_fees = true         # Auto-compound collected fees
-# compound_threshold = "10"    # Minimum USD value to trigger compound
+# compound_threshold_usd = "10"    # Minimum USD value to trigger compound
 # monitor_interval_secs = 60   # Position monitoring interval
 # fee_threshold = "5"          # Collect fees when unclaimed value exceeds this USD
 

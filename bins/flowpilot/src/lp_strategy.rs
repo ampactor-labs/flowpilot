@@ -363,7 +363,7 @@ mod tests {
             rebalance_threshold_pct: Decimal::new(5, 0),
             max_slippage_bps: 50,
             compound_fees: false,
-            compound_threshold: Decimal::new(10, 0),
+            compound_threshold_usd: Decimal::new(10, 0),
             monitor_interval_secs: 60,
             auto_exit: None,
             performance_fee: None,

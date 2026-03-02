@@ -143,11 +143,11 @@ impl Orchestrator {
             let dca_strategy_config = flowpilot_dca::DcaConfig {
                 enabled: dca_config.enabled,
                 pair: dca_config.pair.clone(),
-                purchase_amount: dca_config.purchase_amount,
+                purchase_amount_usd: dca_config.purchase_amount_usd,
                 interval_secs: dca_config.interval_secs,
-                total_budget: dca_config.total_budget,
-                max_price: dca_config.max_price,
-                min_price: dca_config.min_price,
+                total_budget_usd: dca_config.total_budget_usd,
+                max_price_usd: dca_config.max_price_usd,
+                min_price_usd: dca_config.min_price_usd,
                 use_jito: dca_config.use_jito,
                 jito_tip_lamports: dca_config.jito_tip_lamports,
             };

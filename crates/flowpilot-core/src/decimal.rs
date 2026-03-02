@@ -22,12 +22,12 @@ pub fn round_to_precision(value: Decimal, decimals: u32) -> Decimal {
 
 /// Calculate the quantity per grid level given total investment, grid count, and average price.
 pub fn quantity_per_grid(
-    total_investment: Decimal,
+    total_investment_usd: Decimal,
     grid_count: u32,
     avg_price: Decimal,
     quantity_precision: u32,
 ) -> Decimal {
-    let raw = total_investment / Decimal::from(grid_count) / avg_price;
+    let raw = total_investment_usd / Decimal::from(grid_count) / avg_price;
     floor_to_precision(raw, quantity_precision)
 }
 

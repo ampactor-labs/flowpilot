@@ -533,7 +533,7 @@ mod tests {
             rebalance_threshold_pct: dec!(5),
             max_slippage_bps: 50,
             compound_fees: false,
-            compound_threshold: dec!(10),
+            compound_threshold_usd: dec!(10),
             monitor_interval_secs: 60,
             auto_exit: None,
             performance_fee: None,
