@@ -16,10 +16,10 @@ use crate::types::*;
 #[async_trait]
 pub trait Exchange: Send + Sync {
     /// Get available (free) balance for an asset.
-    async fn get_balance(&self, asset: &str) -> Result<Decimal, FlowpilotError>;
+    async fn balance(&self, asset: &str) -> Result<Decimal, FlowpilotError>;
 
     /// Get current ticker price for a trading pair.
-    async fn get_ticker(&self, pair: &TradePair) -> Result<TickerPrice, FlowpilotError>;
+    async fn ticker(&self, pair: &TradePair) -> Result<TickerPrice, FlowpilotError>;
 
     /// Place a new order. Returns immediately with order result (may or may not be filled).
     async fn place_order(&self, order: &NewOrder) -> Result<OrderResult, FlowpilotError>;
@@ -28,7 +28,7 @@ pub trait Exchange: Send + Sync {
     async fn cancel_order(&self, pair: &TradePair, order_id: &str) -> Result<(), FlowpilotError>;
 
     /// Get all open (active) orders for a trading pair.
-    async fn get_open_orders(&self, pair: &TradePair) -> Result<Vec<Order>, FlowpilotError>;
+    async fn open_orders(&self, pair: &TradePair) -> Result<Vec<Order>, FlowpilotError>;
 
     /// Subscribe to real-time price updates for a trading pair.
     /// Returns a channel receiver that yields price ticks.

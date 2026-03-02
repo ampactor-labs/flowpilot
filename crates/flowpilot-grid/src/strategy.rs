@@ -312,12 +312,12 @@ impl GridStrategy {
     async fn build_portfolio(&self) -> Result<Portfolio, FlowpilotError> {
         let quote_balance = self
             .exchange
-            .get_balance(&self.pair.quote)
+            .balance(&self.pair.quote)
             .await
             .unwrap_or(Decimal::ZERO);
         let base_balance = self
             .exchange
-            .get_balance(&self.pair.base)
+            .balance(&self.pair.base)
             .await
             .unwrap_or(Decimal::ZERO);
 
@@ -335,7 +335,7 @@ impl GridStrategy {
 
     /// Cancel all open grid orders.
     async fn cancel_all_orders(&self) -> Result<(), FlowpilotError> {
-        let open_orders = self.exchange.get_open_orders(&self.pair).await?;
+        let open_orders = self.exchange.open_orders(&self.pair).await?;
         for order in &open_orders {
             if let Err(e) = self.exchange.cancel_order(&self.pair, &order.id).await {
                 warn!(order_id = %order.id, error = %e, "failed to cancel order during teardown");
@@ -392,7 +392,7 @@ impl Strategy for GridStrategy {
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<(), FlowpilotError> {
         // Get current price
-        let ticker = self.exchange.get_ticker(&self.pair).await?;
+        let ticker = self.exchange.ticker(&self.pair).await?;
         let current_price = ticker.last;
         info!(%current_price, "current price fetched");
 
@@ -534,10 +534,10 @@ mod tests {
 
     #[async_trait]
     impl Exchange for MockExchange {
-        async fn get_balance(&self, _asset: &str) -> Result<Decimal, FlowpilotError> {
+        async fn balance(&self, _asset: &str) -> Result<Decimal, FlowpilotError> {
             Ok(dec!(10000))
         }
-        async fn get_ticker(&self, pair: &TradePair) -> Result<TickerPrice, FlowpilotError> {
+        async fn ticker(&self, pair: &TradePair) -> Result<TickerPrice, FlowpilotError> {
             Ok(TickerPrice {
                 pair: pair.clone(),
                 bid: dec!(150),
@@ -558,7 +558,7 @@ mod tests {
         async fn cancel_order(&self, _pair: &TradePair, _id: &str) -> Result<(), FlowpilotError> {
             Ok(())
         }
-        async fn get_open_orders(&self, _pair: &TradePair) -> Result<Vec<Order>, FlowpilotError> {
+        async fn open_orders(&self, _pair: &TradePair) -> Result<Vec<Order>, FlowpilotError> {
             Ok(vec![])
         }
         async fn subscribe_price(&self, _pair: &TradePair) -> Result<PriceStream, FlowpilotError> {

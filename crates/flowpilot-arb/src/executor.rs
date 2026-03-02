@@ -176,7 +176,7 @@ impl ArbExecutor {
             })?;
 
         // Build tip transaction
-        let blockhash = self.solana.get_latest_blockhash().await?;
+        let blockhash = self.solana.latest_blockhash().await?;
         let tip_ix =
             JitoClient::create_tip_instruction(&self.wallet.pubkey(), self.jito_tip_lamports);
         let tip_tx = TransactionBuilder::new()
@@ -255,7 +255,7 @@ impl ArbExecutor {
     ) -> Option<flowpilot_solana::jito::BundleStatus> {
         for i in 0..10 {
             tokio::time::sleep(std::time::Duration::from_millis(500 * (i + 1))).await;
-            match self.jito.get_bundle_status(bundle_id).await {
+            match self.jito.bundle_status(bundle_id).await {
                 Ok(Some(status)) => {
                     debug!(status = %status.status, "bundle status update");
                     if status.status == "Landed"
@@ -379,7 +379,7 @@ impl ArbExecutor {
         swap_txs: Vec<solana_sdk::transaction::Transaction>,
     ) -> Result<MultiHopTradeResult, FlowpilotError> {
         // Build tip transaction
-        let blockhash = self.solana.get_latest_blockhash().await?;
+        let blockhash = self.solana.latest_blockhash().await?;
         let tip_ix =
             JitoClient::create_tip_instruction(&self.wallet.pubkey(), self.jito_tip_lamports);
         let tip_tx = TransactionBuilder::new()

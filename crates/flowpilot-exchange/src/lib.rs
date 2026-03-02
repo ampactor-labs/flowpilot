@@ -19,8 +19,8 @@
 //! use flowpilot_core::{TradePair, traits::Exchange};
 //!
 //! let client = CexClient::new(&config)?;
-//! let balance = client.get_balance("USDT").await?;
-//! let ticker = client.get_ticker(&TradePair::new("BTC", "USDT")).await?;
+//! let balance = client.balance("USDT").await?;
+//! let ticker = client.ticker(&TradePair::new("BTC", "USDT")).await?;
 //! ```
 
 /// Account balance queries and asset tracking.

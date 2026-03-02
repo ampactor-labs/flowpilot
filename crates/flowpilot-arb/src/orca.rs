@@ -72,7 +72,7 @@ impl OrcaClient {
         &self,
         pool_address: &Pubkey,
     ) -> Result<WhirlpoolState, FlowpilotError> {
-        let data = self.solana.get_account_data(pool_address).await?;
+        let data = self.solana.account_data(pool_address).await?;
 
         if data.len() < LIQUIDITY_OFFSET + 16 {
             return Err(FlowpilotError::SolanaRpc(format!(

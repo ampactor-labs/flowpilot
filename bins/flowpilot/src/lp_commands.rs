@@ -75,7 +75,7 @@ pub async fn execute(subcommand: LpSubcommand, config: &AppConfig) -> anyhow::Re
 async fn run_status(orca_client: &OrcaClient, wallet: &Wallet) -> anyhow::Result<()> {
     let wallet_addr = wallet.pubkey().to_string();
     let positions = orca_client
-        .get_positions_for_wallet(&wallet_addr)
+        .positions_for_wallet(&wallet_addr)
         .await
         .map_err(|e| anyhow::anyhow!("failed to fetch positions: {}", e))?;
 
@@ -88,7 +88,7 @@ async fn run_status(orca_client: &OrcaClient, wallet: &Wallet) -> anyhow::Result
     let mut position_data = Vec::new();
     for position in &positions {
         let pool = orca_client
-            .get_pool_state(&position.pool_address)
+            .pool_state(&position.pool_address)
             .await
             .map_err(|e| {
                 anyhow::anyhow!("failed to fetch pool {}: {}", position.pool_address, e)
@@ -108,7 +108,7 @@ async fn run_status(orca_client: &OrcaClient, wallet: &Wallet) -> anyhow::Result
 
 /// Show details for a specific position.
 async fn run_position(orca_client: &OrcaClient, position_id: &str) -> anyhow::Result<()> {
-    let position = match orca_client.get_position(position_id).await {
+    let position = match orca_client.position(position_id).await {
         Ok(p) => p,
         Err(_) => {
             println!("{}", format_position_not_found(position_id));
@@ -117,7 +117,7 @@ async fn run_position(orca_client: &OrcaClient, position_id: &str) -> anyhow::Re
     };
 
     let pool = orca_client
-        .get_pool_state(&position.pool_address)
+        .pool_state(&position.pool_address)
         .await
         .map_err(|e| anyhow::anyhow!("failed to fetch pool: {}", e))?;
 
@@ -134,7 +134,7 @@ async fn run_position(orca_client: &OrcaClient, position_id: &str) -> anyhow::Re
 async fn run_pools(orca_client: &OrcaClient, wallet: &Wallet) -> anyhow::Result<()> {
     let wallet_addr = wallet.pubkey().to_string();
     let positions = orca_client
-        .get_positions_for_wallet(&wallet_addr)
+        .positions_for_wallet(&wallet_addr)
         .await
         .map_err(|e| anyhow::anyhow!("failed to fetch positions: {}", e))?;
 
@@ -152,7 +152,7 @@ async fn run_pools(orca_client: &OrcaClient, wallet: &Wallet) -> anyhow::Result<
     // Fetch pool info for each
     let mut pools = Vec::new();
     for addr in &pool_addresses {
-        match orca_client.get_pool_state(addr).await {
+        match orca_client.pool_state(addr).await {
             Ok(pool) => pools.push(pool),
             Err(e) => eprintln!("warning: failed to fetch pool {}: {}", addr, e),
         }
@@ -168,7 +168,7 @@ async fn run_pools(orca_client: &OrcaClient, wallet: &Wallet) -> anyhow::Result<
 async fn run_positions(orca_client: &OrcaClient, wallet: &Wallet) -> anyhow::Result<()> {
     let wallet_addr = wallet.pubkey().to_string();
     let positions = orca_client
-        .get_positions_for_wallet(&wallet_addr)
+        .positions_for_wallet(&wallet_addr)
         .await
         .map_err(|e| anyhow::anyhow!("failed to fetch positions: {}", e))?;
 
@@ -181,10 +181,7 @@ async fn run_positions(orca_client: &OrcaClient, wallet: &Wallet) -> anyhow::Res
     println!();
 
     for position in &positions {
-        let pool = orca_client
-            .get_pool_state(&position.pool_address)
-            .await
-            .ok();
+        let pool = orca_client.pool_state(&position.pool_address).await.ok();
 
         let pool_name = pool
             .as_ref()

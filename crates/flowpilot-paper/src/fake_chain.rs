@@ -54,12 +54,12 @@ impl FakeChain {
     }
 
     /// Get a simulated token balance.
-    pub fn get_balance(&self, mint: &str) -> Decimal {
+    pub fn balance(&self, mint: &str) -> Decimal {
         self.balances.get(mint).copied().unwrap_or(Decimal::ZERO)
     }
 
     /// Get a simulated swap quote from a specific DEX.
-    pub fn get_swap_quote(
+    pub fn swap_quote(
         &self,
         dex: &str,
         input_mint: &str,
@@ -100,7 +100,7 @@ impl FakeChain {
 
     /// Execute a simulated swap: debit input, credit output.
     pub fn execute_swap(&mut self, quote: &MockSwapQuote) -> bool {
-        let current = self.get_balance(&quote.input_mint);
+        let current = self.balance(&quote.input_mint);
         if current < quote.input_amount {
             return false;
         }
@@ -134,9 +134,7 @@ mod tests {
         let mut chain = FakeChain::new();
         chain.set_price("SOL", "USDC", dec!(100));
 
-        let quote = chain
-            .get_swap_quote("jupiter", "SOL", "USDC", dec!(1))
-            .unwrap();
+        let quote = chain.swap_quote("jupiter", "SOL", "USDC", dec!(1)).unwrap();
         // Should be close to 100 minus spread and impact
         assert!(quote.output_amount > dec!(99));
         assert!(quote.output_amount < dec!(100));
@@ -147,7 +145,7 @@ mod tests {
         let chain = FakeChain::new();
         assert!(
             chain
-                .get_swap_quote("jupiter", "SOL", "USDC", dec!(1))
+                .swap_quote("jupiter", "SOL", "USDC", dec!(1))
                 .is_none()
         );
     }
@@ -158,13 +156,9 @@ mod tests {
         chain.set_price("SOL", "USDC", dec!(100));
         chain.set_dex_spread("raydium", dec!(50)); // 50 bps spread
 
-        let quote = chain
-            .get_swap_quote("raydium", "SOL", "USDC", dec!(1))
-            .unwrap();
+        let quote = chain.swap_quote("raydium", "SOL", "USDC", dec!(1)).unwrap();
         // Higher spread -> lower output
-        let default_quote = chain
-            .get_swap_quote("jupiter", "SOL", "USDC", dec!(1))
-            .unwrap();
+        let default_quote = chain.swap_quote("jupiter", "SOL", "USDC", dec!(1)).unwrap();
         assert!(quote.output_amount < default_quote.output_amount);
     }
 
@@ -173,11 +167,9 @@ mod tests {
         let mut chain = FakeChain::new();
         chain.set_price("SOL", "USDC", dec!(100));
 
-        let small = chain
-            .get_swap_quote("jupiter", "SOL", "USDC", dec!(1))
-            .unwrap();
+        let small = chain.swap_quote("jupiter", "SOL", "USDC", dec!(1)).unwrap();
         let large = chain
-            .get_swap_quote("jupiter", "SOL", "USDC", dec!(10))
+            .swap_quote("jupiter", "SOL", "USDC", dec!(10))
             .unwrap();
 
         // Per-unit output should be lower for larger trades
@@ -192,13 +184,11 @@ mod tests {
         chain.set_price("SOL", "USDC", dec!(100));
         chain.set_balance("SOL", dec!(10));
 
-        let quote = chain
-            .get_swap_quote("jupiter", "SOL", "USDC", dec!(1))
-            .unwrap();
+        let quote = chain.swap_quote("jupiter", "SOL", "USDC", dec!(1)).unwrap();
         assert!(chain.execute_swap(&quote));
 
-        assert_eq!(chain.get_balance("SOL"), dec!(9));
-        assert!(chain.get_balance("USDC") > Decimal::ZERO);
+        assert_eq!(chain.balance("SOL"), dec!(9));
+        assert!(chain.balance("USDC") > Decimal::ZERO);
     }
 
     #[test]
@@ -207,19 +197,17 @@ mod tests {
         chain.set_price("SOL", "USDC", dec!(100));
         chain.set_balance("SOL", dec!(0.5));
 
-        let quote = chain
-            .get_swap_quote("jupiter", "SOL", "USDC", dec!(1))
-            .unwrap();
+        let quote = chain.swap_quote("jupiter", "SOL", "USDC", dec!(1)).unwrap();
         assert!(!chain.execute_swap(&quote));
     }
 
     #[test]
     fn test_balance_operations() {
         let mut chain = FakeChain::new();
-        assert_eq!(chain.get_balance("SOL"), Decimal::ZERO);
+        assert_eq!(chain.balance("SOL"), Decimal::ZERO);
 
         chain.set_balance("SOL", dec!(5));
-        assert_eq!(chain.get_balance("SOL"), dec!(5));
+        assert_eq!(chain.balance("SOL"), dec!(5));
     }
 
     #[test]
@@ -227,9 +215,7 @@ mod tests {
         let mut chain = FakeChain::new();
         chain.set_price("SOL", "USDC", dec!(100));
 
-        let quote = chain
-            .get_swap_quote("jupiter", "SOL", "USDC", dec!(1))
-            .unwrap();
+        let quote = chain.swap_quote("jupiter", "SOL", "USDC", dec!(1)).unwrap();
         assert!(quote.fee > Decimal::ZERO);
     }
 }

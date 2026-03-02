@@ -302,7 +302,7 @@ impl RaydiumClient {
     pub async fn raw_pool_state(&self, pool_pubkey: &Pubkey) -> Result<PoolState, OrcaError> {
         let data = self
             .solana
-            .get_account_data(pool_pubkey)
+            .account_data(pool_pubkey)
             .await
             .map_err(|e| OrcaError::Rpc(e.to_string()))?;
 
@@ -388,7 +388,7 @@ impl RaydiumClient {
     pub async fn raw_position(&self, position_pubkey: &Pubkey) -> Result<Position, OrcaError> {
         let data = self
             .solana
-            .get_account_data(position_pubkey)
+            .account_data(position_pubkey)
             .await
             .map_err(|e| OrcaError::Rpc(e.to_string()))?;
 
@@ -453,7 +453,7 @@ impl RaydiumClient {
                 );
 
                 // Check if the ATA exists and has balance > 0
-                if let Ok(token_data) = solana.get_account_data(&ata).await
+                if let Ok(token_data) = solana.account_data(&ata).await
                     && token_data.len() >= 72
                 {
                     let amount =
@@ -621,7 +621,7 @@ impl RaydiumClient {
         // Get recent blockhash
         let recent_blockhash = self
             .solana
-            .get_latest_blockhash()
+            .latest_blockhash()
             .await
             .map_err(|e| OrcaError::Rpc(e.to_string()))?;
 
@@ -737,7 +737,7 @@ impl RaydiumClient {
         // Get recent blockhash
         let recent_blockhash = self
             .solana
-            .get_latest_blockhash()
+            .latest_blockhash()
             .await
             .map_err(|e| OrcaError::Rpc(e.to_string()))?;
 
@@ -797,7 +797,7 @@ impl RaydiumClient {
         // Get recent blockhash
         let recent_blockhash = self
             .solana
-            .get_latest_blockhash()
+            .latest_blockhash()
             .await
             .map_err(|e| OrcaError::Rpc(e.to_string()))?;
 
@@ -883,7 +883,7 @@ impl RaydiumClient {
         // Get recent blockhash
         let recent_blockhash = self
             .solana
-            .get_latest_blockhash()
+            .latest_blockhash()
             .await
             .map_err(|e| OrcaError::Rpc(e.to_string()))?;
 
@@ -967,7 +967,7 @@ impl RaydiumClient {
         // Get recent blockhash
         let recent_blockhash = self
             .solana
-            .get_latest_blockhash()
+            .latest_blockhash()
             .await
             .map_err(|e| OrcaError::Rpc(e.to_string()))?;
 

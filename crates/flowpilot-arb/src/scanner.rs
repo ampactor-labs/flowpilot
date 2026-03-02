@@ -413,7 +413,7 @@ impl Strategy for ArbStrategy {
         info!("initializing arb strategy");
 
         // Check SOL balance
-        let balance = self.solana.get_balance_sol(&self.wallet.pubkey()).await?;
+        let balance = self.solana.balance_sol(&self.wallet.pubkey()).await?;
         info!(balance = %balance, wallet = %self.wallet.pubkey(), "wallet balance");
 
         if balance < dec!(0.01) {

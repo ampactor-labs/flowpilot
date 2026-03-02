@@ -291,7 +291,7 @@ fn run_status(db_path: &str) -> anyhow::Result<()> {
 
     for strategy in &["grid", "arb", "lp"] {
         let trades = store
-            .get_trades_by_strategy(strategy)
+            .trades_by_strategy(strategy)
             .map_err(|e| anyhow::anyhow!("failed to load {} trades: {}", strategy, e))?;
         for trade in &trades {
             tracker.record_trade(trade);
@@ -414,7 +414,7 @@ fn run_export(
     let mut all_trades = Vec::new();
     for strategy in &["grid", "arb", "lp", "dca"] {
         let trades = store
-            .get_trades_by_strategy(strategy)
+            .trades_by_strategy(strategy)
             .map_err(|e| anyhow::anyhow!("failed to load {} trades: {}", strategy, e))?;
         all_trades.extend(trades);
     }
@@ -473,7 +473,7 @@ fn run_metrics(db_path: &str, strategy_filter: Option<&str>) -> anyhow::Result<(
     let mut all_trades = Vec::new();
     for strategy in &strategies {
         let trades = store
-            .get_trades_by_strategy(strategy)
+            .trades_by_strategy(strategy)
             .map_err(|e| anyhow::anyhow!("failed to load {} trades: {}", strategy, e))?;
         all_trades.extend(trades);
     }
@@ -610,7 +610,7 @@ fn run_tax_report(
     let mut all_trades = Vec::new();
     for strategy in &["grid", "arb", "lp", "dca"] {
         let trades = store
-            .get_trades_by_strategy(strategy)
+            .trades_by_strategy(strategy)
             .map_err(|e| anyhow::anyhow!("failed to load {} trades: {}", strategy, e))?;
         all_trades.extend(trades);
     }

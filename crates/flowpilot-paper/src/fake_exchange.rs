@@ -48,7 +48,7 @@ impl PaperExchange {
         if let Some(price) = self.current_prices.read().await.get(&symbol).copied() {
             return Ok(price);
         }
-        let ticker = self.price_source.get_ticker(pair).await?;
+        let ticker = self.price_source.ticker(pair).await?;
         self.current_prices
             .write()
             .await
@@ -155,7 +155,7 @@ impl PaperExchange {
 
 #[async_trait]
 impl Exchange for PaperExchange {
-    async fn get_balance(&self, asset: &str) -> Result<Decimal, FlowpilotError> {
+    async fn balance(&self, asset: &str) -> Result<Decimal, FlowpilotError> {
         Ok(self
             .balances
             .read()
@@ -165,8 +165,8 @@ impl Exchange for PaperExchange {
             .unwrap_or(Decimal::ZERO))
     }
 
-    async fn get_ticker(&self, pair: &TradePair) -> Result<TickerPrice, FlowpilotError> {
-        let ticker = self.price_source.get_ticker(pair).await?;
+    async fn ticker(&self, pair: &TradePair) -> Result<TickerPrice, FlowpilotError> {
+        let ticker = self.price_source.ticker(pair).await?;
         self.current_prices
             .write()
             .await
@@ -235,7 +235,7 @@ impl Exchange for PaperExchange {
         }
     }
 
-    async fn get_open_orders(&self, pair: &TradePair) -> Result<Vec<Order>, FlowpilotError> {
+    async fn open_orders(&self, pair: &TradePair) -> Result<Vec<Order>, FlowpilotError> {
         Ok(self.matcher.lock().await.open_orders_for_pair(pair))
     }
 
@@ -285,10 +285,10 @@ mod tests {
 
     #[async_trait]
     impl Exchange for MockPriceSource {
-        async fn get_balance(&self, _asset: &str) -> Result<Decimal, FlowpilotError> {
+        async fn balance(&self, _asset: &str) -> Result<Decimal, FlowpilotError> {
             Ok(Decimal::ZERO)
         }
-        async fn get_ticker(&self, pair: &TradePair) -> Result<TickerPrice, FlowpilotError> {
+        async fn ticker(&self, pair: &TradePair) -> Result<TickerPrice, FlowpilotError> {
             Ok(TickerPrice {
                 pair: pair.clone(),
                 bid: dec!(50000),
@@ -307,7 +307,7 @@ mod tests {
         ) -> Result<(), FlowpilotError> {
             unreachable!()
         }
-        async fn get_open_orders(&self, _pair: &TradePair) -> Result<Vec<Order>, FlowpilotError> {
+        async fn open_orders(&self, _pair: &TradePair) -> Result<Vec<Order>, FlowpilotError> {
             unreachable!()
         }
         async fn subscribe_price(&self, _pair: &TradePair) -> Result<PriceStream, FlowpilotError> {
@@ -330,16 +330,16 @@ mod tests {
     #[tokio::test]
     async fn test_get_balance() {
         let exchange = make_paper_exchange();
-        assert_eq!(exchange.get_balance("USDT").await.unwrap(), dec!(10000));
-        assert_eq!(exchange.get_balance("BTC").await.unwrap(), dec!(0.1));
-        assert_eq!(exchange.get_balance("ETH").await.unwrap(), Decimal::ZERO);
+        assert_eq!(exchange.balance("USDT").await.unwrap(), dec!(10000));
+        assert_eq!(exchange.balance("BTC").await.unwrap(), dec!(0.1));
+        assert_eq!(exchange.balance("ETH").await.unwrap(), Decimal::ZERO);
     }
 
     #[tokio::test]
     async fn test_get_ticker() {
         let exchange = make_paper_exchange();
         let pair = TradePair::new("BTC", "USDT");
-        let ticker = exchange.get_ticker(&pair).await.unwrap();
+        let ticker = exchange.ticker(&pair).await.unwrap();
         assert_eq!(ticker.last, dec!(50005));
     }
 
@@ -349,7 +349,7 @@ mod tests {
         let pair = TradePair::new("BTC", "USDT");
 
         // Fetch ticker first to populate current_prices
-        let _ = exchange.get_ticker(&pair).await;
+        let _ = exchange.ticker(&pair).await;
 
         let order = NewOrder {
             pair: pair.clone(),
@@ -364,7 +364,7 @@ mod tests {
         assert_eq!(result.status, OrderStatus::Filled);
 
         // BTC balance should increase
-        let btc = exchange.get_balance("BTC").await.unwrap();
+        let btc = exchange.balance("BTC").await.unwrap();
         assert!(btc > dec!(0.1));
     }
 
@@ -372,7 +372,7 @@ mod tests {
     async fn test_place_market_sell() {
         let exchange = make_paper_exchange();
         let pair = TradePair::new("BTC", "USDT");
-        let _ = exchange.get_ticker(&pair).await;
+        let _ = exchange.ticker(&pair).await;
 
         let order = NewOrder {
             pair: pair.clone(),
@@ -386,7 +386,7 @@ mod tests {
         let result = exchange.place_order(&order).await.unwrap();
         assert_eq!(result.status, OrderStatus::Filled);
 
-        let btc = exchange.get_balance("BTC").await.unwrap();
+        let btc = exchange.balance("BTC").await.unwrap();
         assert_eq!(btc, dec!(0.09));
     }
 
@@ -394,7 +394,7 @@ mod tests {
     async fn test_insufficient_balance() {
         let exchange = make_paper_exchange();
         let pair = TradePair::new("BTC", "USDT");
-        let _ = exchange.get_ticker(&pair).await;
+        let _ = exchange.ticker(&pair).await;
 
         let order = NewOrder {
             pair,
@@ -413,7 +413,7 @@ mod tests {
     async fn test_place_and_cancel_limit() {
         let exchange = make_paper_exchange();
         let pair = TradePair::new("BTC", "USDT");
-        let _ = exchange.get_ticker(&pair).await;
+        let _ = exchange.ticker(&pair).await;
 
         let order = NewOrder {
             pair: pair.clone(),
@@ -427,14 +427,14 @@ mod tests {
         let result = exchange.place_order(&order).await.unwrap();
         assert_eq!(result.status, OrderStatus::New);
 
-        let open = exchange.get_open_orders(&pair).await.unwrap();
+        let open = exchange.open_orders(&pair).await.unwrap();
         assert_eq!(open.len(), 1);
 
         exchange
             .cancel_order(&pair, &result.order_id)
             .await
             .unwrap();
-        let open = exchange.get_open_orders(&pair).await.unwrap();
+        let open = exchange.open_orders(&pair).await.unwrap();
         assert!(open.is_empty());
     }
 }

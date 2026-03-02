@@ -298,7 +298,7 @@ fn parse_decimal_field(value: &serde_json::Value, field: &str) -> Result<Decimal
 
 #[async_trait]
 impl Exchange for CexClient {
-    async fn get_balance(&self, asset: &str) -> Result<Decimal, FlowpilotError> {
+    async fn balance(&self, asset: &str) -> Result<Decimal, FlowpilotError> {
         let resp = self
             .signed_request("private/get-account-summary", json!({"currency": asset}))
             .await?;
@@ -320,7 +320,7 @@ impl Exchange for CexClient {
         Ok(Decimal::ZERO)
     }
 
-    async fn get_ticker(&self, pair: &TradePair) -> Result<TickerPrice, FlowpilotError> {
+    async fn ticker(&self, pair: &TradePair) -> Result<TickerPrice, FlowpilotError> {
         let instrument = format!("{}_{}", pair.base, pair.quote);
         let resp = self
             .public_request("public/get-ticker", json!({"instrument_name": instrument}))
@@ -370,7 +370,7 @@ impl Exchange for CexClient {
         Ok(())
     }
 
-    async fn get_open_orders(&self, pair: &TradePair) -> Result<Vec<Order>, FlowpilotError> {
+    async fn open_orders(&self, pair: &TradePair) -> Result<Vec<Order>, FlowpilotError> {
         let instrument = format!("{}_{}", pair.base, pair.quote);
         let resp = self
             .signed_request(

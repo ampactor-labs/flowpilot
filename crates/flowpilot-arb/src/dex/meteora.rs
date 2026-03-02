@@ -166,7 +166,7 @@ impl MeteoraAdapter {
         &self,
         pool_address: &Pubkey,
     ) -> Result<MeteoraDlmmState, FlowpilotError> {
-        let data = self.solana.get_account_data(pool_address).await?;
+        let data = self.solana.account_data(pool_address).await?;
 
         if data.len() < 300 {
             return Err(FlowpilotError::SolanaRpc(format!(
@@ -205,8 +205,8 @@ impl MeteoraAdapter {
 
         // Fetch reserve balances
         let (x_data, y_data) = tokio::join!(
-            self.solana.get_account_data(&reserve_x),
-            self.solana.get_account_data(&reserve_y),
+            self.solana.account_data(&reserve_x),
+            self.solana.account_data(&reserve_y),
         );
 
         let reserve_x_amount = parse_token_balance(&x_data?)?;

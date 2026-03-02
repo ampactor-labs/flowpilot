@@ -82,7 +82,7 @@ impl RaydiumClient {
 
     /// Fetch pool state from on-chain account data.
     pub async fn pool_state(&self, pool_id: &Pubkey) -> Result<RaydiumPoolState, FlowpilotError> {
-        let data = self.solana.get_account_data(pool_id).await?;
+        let data = self.solana.account_data(pool_id).await?;
 
         if data.len() < 500 {
             return Err(FlowpilotError::SolanaRpc(format!(
@@ -109,7 +109,7 @@ impl RaydiumClient {
         let amm_authority = derive_amm_authority(pool_id);
 
         // Fetch Serum market data to get bids, asks, event queue, and vaults
-        let serum_data = self.solana.get_account_data(&serum_market).await?;
+        let serum_data = self.solana.account_data(&serum_market).await?;
         let (serum_bids, serum_asks, serum_event_queue, serum_coin_vault, serum_pc_vault) =
             parse_serum_market(&serum_data)?;
 
@@ -118,8 +118,8 @@ impl RaydiumClient {
 
         // Fetch vault balances to get current reserves
         let (a_data, b_data) = tokio::join!(
-            self.solana.get_account_data(&token_a_vault),
-            self.solana.get_account_data(&token_b_vault),
+            self.solana.account_data(&token_a_vault),
+            self.solana.account_data(&token_b_vault),
         );
 
         let token_a_reserve = parse_token_balance(&a_data?)?;

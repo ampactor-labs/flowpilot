@@ -130,7 +130,7 @@ async fn handle_message(
 async fn handle_status(orca_client: &OrcaClient, wallet: &Wallet) -> String {
     let wallet_addr = wallet.pubkey().to_string();
 
-    let positions = match orca_client.get_positions_for_wallet(&wallet_addr).await {
+    let positions = match orca_client.positions_for_wallet(&wallet_addr).await {
         Ok(p) => p,
         Err(e) => return format!("Error fetching positions: {}", e),
     };
@@ -141,7 +141,7 @@ async fn handle_status(orca_client: &OrcaClient, wallet: &Wallet) -> String {
 
     let mut position_data = Vec::new();
     for position in &positions {
-        let pool = match orca_client.get_pool_state(&position.pool_address).await {
+        let pool = match orca_client.pool_state(&position.pool_address).await {
             Ok(p) => p,
             Err(e) => {
                 error!(pool = %position.pool_address, error = %e, "failed to fetch pool");
@@ -159,12 +159,12 @@ async fn handle_status(orca_client: &OrcaClient, wallet: &Wallet) -> String {
 
 /// Handle /lp position command.
 async fn handle_position(orca_client: &OrcaClient, position_id: &str) -> String {
-    let position = match orca_client.get_position(position_id).await {
+    let position = match orca_client.position(position_id).await {
         Ok(p) => p,
         Err(_) => return format_position_not_found(position_id),
     };
 
-    let pool = match orca_client.get_pool_state(&position.pool_address).await {
+    let pool = match orca_client.pool_state(&position.pool_address).await {
         Ok(p) => p,
         Err(e) => return format!("Error fetching pool: {}", e),
     };
@@ -179,7 +179,7 @@ async fn handle_position(orca_client: &OrcaClient, position_id: &str) -> String 
 async fn handle_pools(orca_client: &OrcaClient, wallet: &Wallet) -> String {
     let wallet_addr = wallet.pubkey().to_string();
 
-    let positions = match orca_client.get_positions_for_wallet(&wallet_addr).await {
+    let positions = match orca_client.positions_for_wallet(&wallet_addr).await {
         Ok(p) => p,
         Err(e) => return format!("Error fetching positions: {}", e),
     };
@@ -195,7 +195,7 @@ async fn handle_pools(orca_client: &OrcaClient, wallet: &Wallet) -> String {
 
     let mut pools = Vec::new();
     for addr in &pool_addresses {
-        if let Ok(pool) = orca_client.get_pool_state(addr).await {
+        if let Ok(pool) = orca_client.pool_state(addr).await {
             pools.push(pool);
         }
     }

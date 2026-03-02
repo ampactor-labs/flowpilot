@@ -563,7 +563,7 @@ impl OrcaClient {
 
         // Get recent blockhash
         let recent_blockhash = solana
-            .get_latest_blockhash()
+            .latest_blockhash()
             .await
             .map_err(|e| OrcaError::Rpc(e.to_string()))?;
 
@@ -694,7 +694,7 @@ impl OrcaClient {
             .ok_or_else(|| OrcaError::Rpc("SolanaClient not configured".into()))?;
 
         let data = solana
-            .get_account_data(pool)
+            .account_data(pool)
             .await
             .map_err(|e| OrcaError::Rpc(e.to_string()))?;
 
@@ -822,7 +822,7 @@ impl OrcaClient {
 
         // Fetch position data
         let position_data = solana
-            .get_account_data(position_address)
+            .account_data(position_address)
             .await
             .map_err(|e| OrcaError::Rpc(e.to_string()))?;
 
@@ -830,7 +830,7 @@ impl OrcaClient {
 
         // Fetch pool data to get token mints
         let pool_data = solana
-            .get_account_data(&position_state.whirlpool)
+            .account_data(&position_state.whirlpool)
             .await
             .map_err(|e| OrcaError::Rpc(e.to_string()))?;
 
@@ -877,7 +877,7 @@ impl OrcaClient {
 
         // Fetch position data
         let position_data = solana
-            .get_account_data(position_address)
+            .account_data(position_address)
             .await
             .map_err(|e| OrcaError::Rpc(e.to_string()))?;
 
@@ -885,7 +885,7 @@ impl OrcaClient {
 
         // Fetch pool data
         let pool_data = solana
-            .get_account_data(&position_state.whirlpool)
+            .account_data(&position_state.whirlpool)
             .await
             .map_err(|e| OrcaError::Rpc(e.to_string()))?;
 
@@ -935,7 +935,7 @@ impl OrcaClient {
 
         // Get recent blockhash
         let recent_blockhash = solana
-            .get_latest_blockhash()
+            .latest_blockhash()
             .await
             .map_err(|e| OrcaError::Rpc(e.to_string()))?;
 
@@ -1070,7 +1070,7 @@ impl OrcaClient {
 
         // Fetch position data
         let position_data = solana
-            .get_account_data(position_address)
+            .account_data(position_address)
             .await
             .map_err(|e| OrcaError::Rpc(e.to_string()))?;
 
@@ -1078,7 +1078,7 @@ impl OrcaClient {
 
         // Fetch pool data
         let pool_data = solana
-            .get_account_data(&position_state.whirlpool)
+            .account_data(&position_state.whirlpool)
             .await
             .map_err(|e| OrcaError::Rpc(e.to_string()))?;
 
@@ -1123,7 +1123,7 @@ impl OrcaClient {
 
         // Get recent blockhash
         let recent_blockhash = solana
-            .get_latest_blockhash()
+            .latest_blockhash()
             .await
             .map_err(|e| OrcaError::Rpc(e.to_string()))?;
 
@@ -1225,7 +1225,7 @@ impl OrcaClient {
 
         // Fetch position data
         let position_data = solana
-            .get_account_data(position_address)
+            .account_data(position_address)
             .await
             .map_err(|e| OrcaError::Rpc(e.to_string()))?;
 
@@ -1233,7 +1233,7 @@ impl OrcaClient {
 
         // Fetch pool data
         let pool_data = solana
-            .get_account_data(&position_state.whirlpool)
+            .account_data(&position_state.whirlpool)
             .await
             .map_err(|e| OrcaError::Rpc(e.to_string()))?;
 
@@ -1318,7 +1318,7 @@ impl OrcaClient {
 
         // Get recent blockhash
         let recent_blockhash = solana
-            .get_latest_blockhash()
+            .latest_blockhash()
             .await
             .map_err(|e| OrcaError::Rpc(e.to_string()))?;
 
@@ -1476,7 +1476,7 @@ impl OrcaClient {
 
         // Get recent blockhash
         let recent_blockhash = solana
-            .get_latest_blockhash()
+            .latest_blockhash()
             .await
             .map_err(|e| OrcaError::Rpc(e.to_string()))?;
 
@@ -1532,7 +1532,7 @@ impl OrcaClient {
 
         // Fetch position data
         let position_data = solana
-            .get_account_data(position_address)
+            .account_data(position_address)
             .await
             .map_err(|e| OrcaError::Rpc(e.to_string()))?;
 
@@ -1540,7 +1540,7 @@ impl OrcaClient {
 
         // Fetch pool data
         let pool_data = solana
-            .get_account_data(&position_state.whirlpool)
+            .account_data(&position_state.whirlpool)
             .await
             .map_err(|e| OrcaError::Rpc(e.to_string()))?;
 
@@ -1588,7 +1588,7 @@ impl OrcaClient {
 
         // Get recent blockhash
         let recent_blockhash = solana
-            .get_latest_blockhash()
+            .latest_blockhash()
             .await
             .map_err(|e| OrcaError::Rpc(e.to_string()))?;
 
@@ -1655,7 +1655,7 @@ impl OrcaClient {
 
         // Fetch position data
         let position_data = solana
-            .get_account_data(position_address)
+            .account_data(position_address)
             .await
             .map_err(|e| OrcaError::Rpc(e.to_string()))?;
 
@@ -1663,7 +1663,7 @@ impl OrcaClient {
 
         // Fetch pool data
         let pool_data = solana
-            .get_account_data(&position_state.whirlpool)
+            .account_data(&position_state.whirlpool)
             .await
             .map_err(|e| OrcaError::Rpc(e.to_string()))?;
 
@@ -1706,7 +1706,7 @@ impl OrcaClient {
 
         // Get recent blockhash
         let recent_blockhash = solana
-            .get_latest_blockhash()
+            .latest_blockhash()
             .await
             .map_err(|e| OrcaError::Rpc(e.to_string()))?;
 
@@ -1766,7 +1766,7 @@ impl OrcaClient {
 
         // Fetch position data
         let position_data = solana
-            .get_account_data(position_address)
+            .account_data(position_address)
             .await
             .map_err(|e| OrcaError::Rpc(e.to_string()))?;
 
@@ -1774,7 +1774,7 @@ impl OrcaClient {
 
         // Fetch pool data
         let pool_data = solana
-            .get_account_data(&position_state.whirlpool)
+            .account_data(&position_state.whirlpool)
             .await
             .map_err(|e| OrcaError::Rpc(e.to_string()))?;
 
@@ -1817,7 +1817,7 @@ impl OrcaClient {
 
         // Get recent blockhash
         let recent_blockhash = solana
-            .get_latest_blockhash()
+            .latest_blockhash()
             .await
             .map_err(|e| OrcaError::Rpc(e.to_string()))?;
 
@@ -1873,7 +1873,7 @@ impl OrcaClient {
 
         // Fetch position data
         let position_data = solana
-            .get_account_data(position_address)
+            .account_data(position_address)
             .await
             .map_err(|e| OrcaError::Rpc(e.to_string()))?;
 
@@ -1881,7 +1881,7 @@ impl OrcaClient {
 
         // Fetch pool data
         let pool_data = solana
-            .get_account_data(&position_state.whirlpool)
+            .account_data(&position_state.whirlpool)
             .await
             .map_err(|e| OrcaError::Rpc(e.to_string()))?;
 
@@ -1964,7 +1964,7 @@ impl OrcaClient {
 
         // Get recent blockhash
         let recent_blockhash = solana
-            .get_latest_blockhash()
+            .latest_blockhash()
             .await
             .map_err(|e| OrcaError::Rpc(e.to_string()))?;
 
