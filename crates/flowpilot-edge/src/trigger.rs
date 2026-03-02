@@ -1,0 +1,314 @@
+//! Jupiter Trigger API client for on-chain limit orders.
+
+use std::sync::Arc;
+
+use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
+use rust_decimal_macros::dec;
+use serde::{Deserialize, Serialize};
+use solana_sdk::signer::keypair::Keypair;
+use tracing::debug;
+
+use crate::config::EdgeConfig;
+use crate::types::{
+    ExitTier, OrderSide, Position, TriggerManager, TriggerOrder, TriggerOrderStatus, USDC_MINT,
+};
+
+// ── Request / Response structs ──
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateOrderRequest {
+    input_mint: String,
+    output_mint: String,
+    maker: String,
+    payer: String,
+    making_amount: String,
+    taking_amount: String,
+    expired_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CreateOrderResponse {
+    order: Option<OrderInfo>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OrderInfo {
+    order_key: String,
+}
+
+#[derive(Serialize)]
+struct CancelOrderRequest {
+    maker: String,
+    orders: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct GetOrdersResponse {
+    orders: Vec<ApiTriggerOrder>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiTriggerOrder {
+    order_key: String,
+    input_mint: String,
+    #[allow(dead_code)]
+    output_mint: String,
+    making_amount: String,
+    taking_amount: String,
+    status: String,
+}
+
+// ── EdgeTriggerManager ──
+
+/// Jupiter Trigger API manager for on-chain limit orders.
+pub struct EdgeTriggerManager {
+    config: EdgeConfig,
+    http: reqwest::Client,
+    #[allow(dead_code)]
+    wallet: Arc<Keypair>,
+    wallet_pubkey: String,
+}
+
+impl EdgeTriggerManager {
+    /// Create a new trigger manager.
+    pub fn new(config: EdgeConfig, wallet: Arc<Keypair>) -> Self {
+        use solana_sdk::signer::Signer;
+        let wallet_pubkey = wallet.pubkey().to_string();
+        Self {
+            config,
+            http: reqwest::Client::new(),
+            wallet,
+            wallet_pubkey,
+        }
+    }
+
+    /// Base URL for Jupiter API: uses `api.jup.ag` if an API key is configured,
+    /// otherwise `lite-api.jup.ag`.
+    fn jupiter_base_url(&self) -> &str {
+        if self.config.jupiter_api_key.is_some() {
+            "https://api.jup.ag"
+        } else {
+            "https://lite-api.jup.ag"
+        }
+    }
+
+    /// Add the `x-api-key` header to a request if configured.
+    fn add_api_key(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.config.jupiter_api_key {
+            Some(key) => builder.header("x-api-key", key),
+            None => builder,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl TriggerManager for EdgeTriggerManager {
+    async fn place_take_profit(
+        &self,
+        mint: &str,
+        amount: u64,
+        target_price: Decimal,
+    ) -> anyhow::Result<TriggerOrder> {
+        let taking_amount = (Decimal::from(amount) * target_price).to_u64().unwrap_or(0);
+
+        let body = CreateOrderRequest {
+            input_mint: mint.to_string(),
+            output_mint: USDC_MINT.to_string(),
+            maker: self.wallet_pubkey.clone(),
+            payer: self.wallet_pubkey.clone(),
+            making_amount: amount.to_string(),
+            taking_amount: taking_amount.to_string(),
+            expired_at: None,
+        };
+
+        let url = format!("{}/trigger/v1/createOrder", self.jupiter_base_url());
+        let req = self.http.post(&url).json(&body);
+        let req = self.add_api_key(req);
+
+        debug!(mint, amount, %target_price, "placing take-profit trigger order");
+
+        let resp: CreateOrderResponse = req.send().await?.json().await?;
+        let order_info = resp
+            .order
+            .ok_or_else(|| anyhow::anyhow!("no order returned from Jupiter Trigger API"))?;
+
+        Ok(TriggerOrder {
+            order_id: order_info.order_key,
+            mint: mint.to_string(),
+            side: OrderSide::Sell,
+            amount,
+            target_price,
+            status: TriggerOrderStatus::Open,
+            tier: Some(ExitTier::TakeProfit1),
+            created_at: chrono::Utc::now().timestamp(),
+        })
+    }
+
+    async fn place_stop_loss(
+        &self,
+        mint: &str,
+        amount: u64,
+        floor_price: Decimal,
+    ) -> anyhow::Result<TriggerOrder> {
+        let taking_amount = (Decimal::from(amount) * floor_price).to_u64().unwrap_or(0);
+
+        let body = CreateOrderRequest {
+            input_mint: mint.to_string(),
+            output_mint: USDC_MINT.to_string(),
+            maker: self.wallet_pubkey.clone(),
+            payer: self.wallet_pubkey.clone(),
+            making_amount: amount.to_string(),
+            taking_amount: taking_amount.to_string(),
+            expired_at: None,
+        };
+
+        let url = format!("{}/trigger/v1/createOrder", self.jupiter_base_url());
+        let req = self.http.post(&url).json(&body);
+        let req = self.add_api_key(req);
+
+        debug!(mint, amount, %floor_price, "placing stop-loss trigger order");
+
+        let resp: CreateOrderResponse = req.send().await?.json().await?;
+        let order_info = resp
+            .order
+            .ok_or_else(|| anyhow::anyhow!("no order returned from Jupiter Trigger API"))?;
+
+        Ok(TriggerOrder {
+            order_id: order_info.order_key,
+            mint: mint.to_string(),
+            side: OrderSide::Sell,
+            amount,
+            target_price: floor_price,
+            status: TriggerOrderStatus::Open,
+            tier: Some(ExitTier::TrailingStop),
+            created_at: chrono::Utc::now().timestamp(),
+        })
+    }
+
+    async fn cancel_order(&self, order_id: &str) -> anyhow::Result<()> {
+        let body = CancelOrderRequest {
+            maker: self.wallet_pubkey.clone(),
+            orders: vec![order_id.to_string()],
+        };
+
+        let url = format!("{}/trigger/v1/cancelOrder", self.jupiter_base_url());
+        let req = self.http.post(&url).json(&body);
+        let req = self.add_api_key(req);
+
+        debug!(order_id, "cancelling trigger order");
+
+        let resp = req.send().await?;
+        if !resp.status().is_success() {
+            return Err(anyhow::anyhow!(
+                "cancel order failed: HTTP {}",
+                resp.status()
+            ));
+        }
+
+        Ok(())
+    }
+
+    async fn get_open_orders(&self) -> anyhow::Result<Vec<TriggerOrder>> {
+        let url = format!(
+            "{}/trigger/v1/getTriggerOrders?wallet={}&status=open",
+            self.jupiter_base_url(),
+            self.wallet_pubkey,
+        );
+        let req = self.http.get(&url);
+        let req = self.add_api_key(req);
+
+        let resp: GetOrdersResponse = req.send().await?.json().await?;
+
+        let orders = resp
+            .orders
+            .into_iter()
+            .map(|o| {
+                let amount = o.making_amount.parse::<u64>().unwrap_or(0);
+                let taking = o.taking_amount.parse::<u64>().unwrap_or(0);
+                let target_price = if amount > 0 {
+                    Decimal::from(taking) / Decimal::from(amount)
+                } else {
+                    Decimal::ZERO
+                };
+                let status = match o.status.as_str() {
+                    "open" => TriggerOrderStatus::Open,
+                    "filled" => TriggerOrderStatus::Filled,
+                    "cancelled" => TriggerOrderStatus::Cancelled,
+                    _ => TriggerOrderStatus::Open,
+                };
+                TriggerOrder {
+                    order_id: o.order_key,
+                    mint: o.input_mint,
+                    side: OrderSide::Sell,
+                    amount,
+                    target_price,
+                    status,
+                    tier: None,
+                    created_at: 0,
+                }
+            })
+            .collect();
+
+        Ok(orders)
+    }
+
+    async fn place_graduated_exits(
+        &self,
+        position: &Position,
+    ) -> anyhow::Result<Vec<TriggerOrder>> {
+        let tp1_pct = self.config.take_profit_tier1_pct;
+        let tp2_pct = self.config.take_profit_tier2_pct;
+        let tp3_pct = self.config.take_profit_tier3_pct;
+
+        let tier1_price = position.entry_price * (dec!(1) + tp1_pct / dec!(100));
+        let tier2_price = position.entry_price * (dec!(1) + tp2_pct / dec!(100));
+        let tier3_price = position.entry_price * (dec!(1) + tp3_pct / dec!(100));
+
+        let total = position.token_amount;
+        let tier1_amount = (total * dec!(33) / dec!(100)).to_u64().unwrap_or(0);
+        let tier2_amount = (total * dec!(33) / dec!(100)).to_u64().unwrap_or(0);
+        let tier3_amount = (total - Decimal::from(tier1_amount) - Decimal::from(tier2_amount))
+            .to_u64()
+            .unwrap_or(0);
+
+        debug!(
+            mint = %position.mint,
+            %tier1_price, %tier2_price, %tier3_price,
+            tier1_amount, tier2_amount, tier3_amount,
+            "placing graduated exit orders"
+        );
+
+        let (r1, r2, r3) = tokio::join!(
+            self.place_take_profit(&position.mint, tier1_amount, tier1_price),
+            self.place_take_profit(&position.mint, tier2_amount, tier2_price),
+            self.place_take_profit(&position.mint, tier3_amount, tier3_price),
+        );
+
+        let mut order1 = r1?;
+        let mut order2 = r2?;
+        let mut order3 = r3?;
+
+        order1.tier = Some(ExitTier::TakeProfit1);
+        order2.tier = Some(ExitTier::TakeProfit2);
+        order3.tier = Some(ExitTier::TakeProfit3);
+
+        Ok(vec![order1, order2, order3])
+    }
+
+    async fn update_trailing_stop(
+        &self,
+        old_order_id: &str,
+        mint: &str,
+        amount: u64,
+        new_floor: Decimal,
+    ) -> anyhow::Result<TriggerOrder> {
+        debug!(old_order_id, mint, amount, %new_floor, "updating trailing stop");
+
+        self.cancel_order(old_order_id).await?;
+        self.place_stop_loss(mint, amount, new_floor).await
+    }
+}

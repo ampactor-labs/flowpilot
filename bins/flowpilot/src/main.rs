@@ -250,6 +250,18 @@ fn log_startup_banner(config: &AppConfig) {
         );
     }
 
+    if let Some(ref alpha) = config.alpha
+        && alpha.enabled
+    {
+        tracing::info!(
+            budget = %alpha.total_budget_usd,
+            position_size = %alpha.position_size_usd,
+            max_positions = alpha.max_positions,
+            scan_interval = alpha.scan_interval_secs,
+            "strategy enabled: alpha"
+        );
+    }
+
     tracing::info!(
         max_drawdown_pct = %config.risk.max_drawdown_pct,
         daily_loss_limit = %config.risk.daily_loss_limit,

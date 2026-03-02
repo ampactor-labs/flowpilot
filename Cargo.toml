@@ -16,6 +16,8 @@ members = [
     "crates/flowpilot-analytics",
     "crates/flowpilot-api",
     "crates/flowpilot-web",
+    "crates/flowpilot-alpha",
+    "crates/flowpilot-edge",
     "bins/flowpilot",
 ]
 
@@ -38,6 +40,9 @@ tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
+
+# Binary serialization
+bincode = "1"
 
 # Crypto / signing
 hmac = "0.12"
@@ -110,6 +115,8 @@ flowpilot-backtest = { path = "crates/flowpilot-backtest" }
 flowpilot-analytics = { path = "crates/flowpilot-analytics" }
 flowpilot-api = { path = "crates/flowpilot-api" }
 flowpilot-web = { path = "crates/flowpilot-web" }
+flowpilot-alpha = { path = "crates/flowpilot-alpha" }
+flowpilot-edge = { path = "crates/flowpilot-edge" }
 
 [workspace.lints.rust]
 missing_docs = "warn"

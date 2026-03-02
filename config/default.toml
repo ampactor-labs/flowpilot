@@ -73,6 +73,27 @@ ws_url = "wss://stream.crypto.com/exchange/v1/market"
 # alert_on_error = true
 # daily_report_hour_utc = 0
 
+# --- Alpha Signal-Driven Trading Strategy ---
+# Scans Jupiter + DexScreener for trending Solana tokens, filters through
+# Tokensafe safety checks, and executes via Jupiter Ultra swap API.
+# Designed for micro-capital ($20) momentum trading.
+[alpha]
+enabled = true
+scan_interval_secs = 300           # 5 minutes between scan cycles
+max_positions = 4                  # Max simultaneous positions
+position_size_usd = "5.00"        # $5 per position
+total_budget_usd = "20.00"        # Total capital deployed
+min_liquidity_usd = 10000.0       # Skip tokens with < $10k liquidity
+min_volume_24h = 5000.0           # Skip tokens with < $5k daily volume
+min_price_change_1h = 2.0         # Min 1h price change to consider (%)
+max_risk_score = 30                # Tokensafe risk threshold (0-100, lower = safer)
+trailing_stop_pct = "15.0"        # Trailing stop from peak price
+take_profit_pct = "100.0"         # Take profit at 2x (100% gain)
+max_position_age_hours = 48        # Force close after 48 hours
+tokensafe_url = "http://localhost:3000"
+# jupiter_api_key = "${JUP_API_KEY}"  # Optional: unlocks higher rate limits
+data_dir = "data"
+
 # --- Solana Connection ---
 # Uncomment to enable arb/lp strategies
 # [solana]

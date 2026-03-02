@@ -65,6 +65,10 @@ pub struct AppConfig {
     pub solana: Option<SolanaConfig>,
     /// REST API and WebSocket server configuration.
     pub web: Option<WebConfig>,
+    /// Alpha signal-driven trading strategy configuration.
+    pub alpha: Option<AlphaConfig>,
+    /// Edge trading strategy configuration (on-chain exits, multi-source scoring).
+    pub edge: Option<EdgeConfig>,
 }
 
 fn default_log_level() -> String {
@@ -1023,6 +1027,246 @@ fn default_jito_url() -> String {
 
 fn default_commitment() -> String {
     "confirmed".into()
+}
+
+/// Configuration for the signal-driven alpha trading strategy.
+///
+/// Scans Jupiter/DexScreener for trending tokens, checks safety via Tokensafe,
+/// and executes swaps via Jupiter Ultra API. Designed for micro-capital portfolios ($20+).
+#[derive(Debug, Clone, Deserialize)]
+pub struct AlphaConfig {
+    /// Whether the alpha strategy is enabled.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Seconds between scanning cycles.
+    #[serde(default = "default_alpha_scan_interval")]
+    pub scan_interval_secs: u64,
+    /// Maximum simultaneous open positions.
+    #[serde(default = "default_alpha_max_positions")]
+    pub max_positions: usize,
+    /// USD amount per position.
+    #[serde(default = "default_alpha_position_size")]
+    pub position_size_usd: Decimal,
+    /// Total USD budget.
+    #[serde(default = "default_alpha_total_budget")]
+    pub total_budget_usd: Decimal,
+    /// Minimum liquidity in USD.
+    #[serde(default = "default_alpha_min_liquidity")]
+    pub min_liquidity_usd: f64,
+    /// Minimum 24h volume in USD.
+    #[serde(default = "default_alpha_min_volume")]
+    pub min_volume_24h: f64,
+    /// Minimum 1h price change (%).
+    #[serde(default = "default_alpha_min_price_change")]
+    pub min_price_change_1h: f64,
+    /// Maximum Tokensafe risk score (0-100).
+    #[serde(default = "default_alpha_max_risk_score")]
+    pub max_risk_score: u32,
+    /// Trailing stop-loss percentage from peak.
+    #[serde(default = "default_alpha_trailing_stop")]
+    pub trailing_stop_pct: Decimal,
+    /// Take-profit percentage.
+    #[serde(default = "default_alpha_take_profit")]
+    pub take_profit_pct: Decimal,
+    /// Maximum hours to hold a position.
+    #[serde(default = "default_alpha_max_age")]
+    pub max_position_age_hours: u64,
+    /// Tokensafe API base URL.
+    #[serde(default = "default_alpha_tokensafe_url")]
+    pub tokensafe_url: String,
+    /// Jupiter API key (optional; uses lite-api without).
+    pub jupiter_api_key: Option<String>,
+    /// Position data directory.
+    #[serde(default = "default_alpha_data_dir")]
+    pub data_dir: String,
+}
+
+fn default_alpha_scan_interval() -> u64 {
+    300
+}
+fn default_alpha_max_positions() -> usize {
+    4
+}
+fn default_alpha_position_size() -> Decimal {
+    rust_decimal_macros::dec!(5.00)
+}
+fn default_alpha_total_budget() -> Decimal {
+    rust_decimal_macros::dec!(20.00)
+}
+fn default_alpha_min_liquidity() -> f64 {
+    10_000.0
+}
+fn default_alpha_min_volume() -> f64 {
+    5_000.0
+}
+fn default_alpha_min_price_change() -> f64 {
+    2.0
+}
+fn default_alpha_max_risk_score() -> u32 {
+    30
+}
+fn default_alpha_trailing_stop() -> Decimal {
+    rust_decimal_macros::dec!(15.0)
+}
+fn default_alpha_take_profit() -> Decimal {
+    rust_decimal_macros::dec!(100.0)
+}
+fn default_alpha_max_age() -> u64 {
+    48
+}
+fn default_alpha_tokensafe_url() -> String {
+    "http://localhost:3000".into()
+}
+fn default_alpha_data_dir() -> String {
+    "data".into()
+}
+
+/// Configuration for the edge trading strategy.
+///
+/// On-chain limit orders (Jupiter Trigger API) for exits, multi-source signal
+/// scoring, triple safety gate, graduated take-profit tiers, and optional
+/// copy trading from smart-money wallets.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EdgeConfig {
+    /// Whether the edge strategy is enabled.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+
+    // ── Scanning ──
+    /// Seconds between scanning cycles.
+    #[serde(default = "default_edge_scan_interval")]
+    pub scan_interval_secs: u64,
+    /// Maximum simultaneous open positions.
+    #[serde(default = "default_edge_max_positions")]
+    pub max_positions: usize,
+    /// Total USD budget.
+    #[serde(default = "default_edge_total_budget")]
+    pub total_budget_usd: Decimal,
+
+    // ── Signal quality ──
+    /// Minimum multi-factor signal score (0.0 - 1.0) to consider a candidate.
+    #[serde(default = "default_edge_min_signal_score")]
+    pub min_signal_score: f64,
+    /// Minimum liquidity in USD.
+    #[serde(default = "default_edge_min_liquidity")]
+    pub min_liquidity_usd: f64,
+    /// Minimum 24h volume in USD.
+    #[serde(default = "default_edge_min_volume")]
+    pub min_volume_24h: f64,
+    /// Minimum 1h price change (%).
+    #[serde(default = "default_edge_min_price_change")]
+    pub min_price_change_1h: f64,
+    /// Maximum Tokensafe risk score (0-100).
+    #[serde(default = "default_edge_max_risk_score")]
+    pub max_risk_score: u32,
+
+    // ── Exit strategy (on-chain Trigger orders) ──
+    /// Trailing stop-loss percentage from peak.
+    #[serde(default = "default_edge_trailing_stop")]
+    pub trailing_stop_pct: Decimal,
+    /// Take-profit tier 1: sell 33% at this % gain.
+    #[serde(default = "default_edge_tp1")]
+    pub take_profit_tier1_pct: Decimal,
+    /// Take-profit tier 2: sell 50% of remainder at this % gain.
+    #[serde(default = "default_edge_tp2")]
+    pub take_profit_tier2_pct: Decimal,
+    /// Take-profit tier 3: sell all remaining at this % gain.
+    #[serde(default = "default_edge_tp3")]
+    pub take_profit_tier3_pct: Decimal,
+    /// Maximum hours to hold a position before force-closing.
+    #[serde(default = "default_edge_max_age")]
+    pub max_position_age_hours: u64,
+
+    // ── Risk ──
+    /// Circuit breaker: halt new entries at this % portfolio drawdown.
+    #[serde(default = "default_edge_circuit_breaker")]
+    pub circuit_breaker_pct: Decimal,
+    /// Maximum slippage in basis points.
+    #[serde(default = "default_edge_max_slippage")]
+    pub max_slippage_bps: u16,
+
+    // ── Copy trading ──
+    /// Enable copy trading from smart-money wallets.
+    #[serde(default)]
+    pub copy_trade_enabled: bool,
+    /// Smart-money wallet addresses to copy.
+    #[serde(default)]
+    pub copy_wallets: Vec<String>,
+    /// Fixed USD amount per copy-trade signal.
+    #[serde(default = "default_edge_copy_amount")]
+    pub copy_fixed_amount_usd: Decimal,
+
+    // ── Mode ──
+    /// Paper trading mode (default: true for safety).
+    #[serde(default = "default_true")]
+    pub paper_mode: bool,
+
+    // ── APIs ──
+    /// Tokensafe API base URL.
+    #[serde(default = "default_edge_tokensafe_url")]
+    pub tokensafe_url: String,
+    /// Jupiter API key (optional; uses lite-api without).
+    pub jupiter_api_key: Option<String>,
+    /// Helius API key (for copy trading / enhanced transactions).
+    pub helius_api_key: Option<String>,
+    /// Position data directory.
+    #[serde(default = "default_edge_data_dir")]
+    pub data_dir: String,
+}
+
+fn default_edge_scan_interval() -> u64 {
+    300
+}
+fn default_edge_max_positions() -> usize {
+    4
+}
+fn default_edge_total_budget() -> Decimal {
+    rust_decimal_macros::dec!(20.00)
+}
+fn default_edge_min_signal_score() -> f64 {
+    0.3
+}
+fn default_edge_min_liquidity() -> f64 {
+    10_000.0
+}
+fn default_edge_min_volume() -> f64 {
+    5_000.0
+}
+fn default_edge_min_price_change() -> f64 {
+    2.0
+}
+fn default_edge_max_risk_score() -> u32 {
+    30
+}
+fn default_edge_trailing_stop() -> Decimal {
+    rust_decimal_macros::dec!(15.0)
+}
+fn default_edge_tp1() -> Decimal {
+    rust_decimal_macros::dec!(50.0)
+}
+fn default_edge_tp2() -> Decimal {
+    rust_decimal_macros::dec!(100.0)
+}
+fn default_edge_tp3() -> Decimal {
+    rust_decimal_macros::dec!(200.0)
+}
+fn default_edge_max_age() -> u64 {
+    48
+}
+fn default_edge_circuit_breaker() -> Decimal {
+    rust_decimal_macros::dec!(25.0)
+}
+fn default_edge_max_slippage() -> u16 {
+    300
+}
+fn default_edge_copy_amount() -> Decimal {
+    rust_decimal_macros::dec!(5.00)
+}
+fn default_edge_tokensafe_url() -> String {
+    "https://tokensafe-production.up.railway.app".into()
+}
+fn default_edge_data_dir() -> String {
+    "data/edge".into()
 }
 
 impl AppConfig {

@@ -1445,11 +1445,13 @@ dependencies = [
  "chrono",
  "clap",
  "dotenvy",
+ "flowpilot-alpha",
  "flowpilot-analytics",
  "flowpilot-api",
  "flowpilot-arb",
  "flowpilot-core",
  "flowpilot-dca",
+ "flowpilot-edge",
  "flowpilot-exchange",
  "flowpilot-grid",
  "flowpilot-lp",
@@ -1466,6 +1468,30 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "flowpilot-alpha"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "bincode",
+ "chrono",
+ "flowpilot-core",
+ "flowpilot-solana",
+ "mockall",
+ "reqwest 0.13.1",
+ "rust_decimal",
+ "rust_decimal_macros",
+ "serde",
+ "serde_json",
+ "solana-sdk",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -1595,6 +1621,30 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "flowpilot-edge"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "bincode",
+ "chrono",
+ "flowpilot-core",
+ "flowpilot-solana",
+ "mockall",
+ "reqwest 0.13.1",
+ "rust_decimal",
+ "rust_decimal_macros",
+ "serde",
+ "serde_json",
+ "solana-sdk",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

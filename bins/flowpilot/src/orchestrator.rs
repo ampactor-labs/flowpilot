@@ -11,6 +11,7 @@ use flowpilot_grid::GridStrategy;
 use flowpilot_paper::PaperExchange;
 use flowpilot_risk::RiskManager;
 use rust_decimal::Decimal;
+use solana_sdk::signer::Signer;
 
 use crate::cli::StrategyChoice;
 use crate::lp_strategy::LpStrategy;
@@ -159,6 +160,69 @@ impl Orchestrator {
             info!(pair = %dca_config.pair, "dca strategy enabled");
         }
 
+        // Alpha strategy
+        if matches!(
+            self.strategy_choice,
+            StrategyChoice::Alpha | StrategyChoice::All
+        ) && let Some(ref alpha_config) = self.config.alpha
+            && alpha_config.enabled
+        {
+            if let Some(ref sol_config) = self.config.solana {
+                match self.create_alpha_strategy(alpha_config, sol_config) {
+                    Ok(alpha_strategy) => {
+                        strategies.push(alpha_strategy);
+                        info!(
+                            budget = %alpha_config.total_budget_usd,
+                            max_positions = alpha_config.max_positions,
+                            "alpha strategy enabled"
+                        );
+                    }
+                    Err(e) => {
+                        error!(error = %e, "failed to initialize alpha strategy");
+                        if let Some(ref n) = notifier {
+                            n.send_alert(Alert::critical("Alpha Init Failed", e.to_string()))
+                                .await
+                                .ok();
+                        }
+                    }
+                }
+            } else {
+                warn!("alpha strategy enabled but no solana config");
+            }
+        }
+
+        // Edge strategy
+        if matches!(
+            self.strategy_choice,
+            StrategyChoice::Edge | StrategyChoice::All
+        ) && let Some(ref edge_config) = self.config.edge
+            && edge_config.enabled
+        {
+            if let Some(ref sol_config) = self.config.solana {
+                match self.create_edge_strategy(edge_config, sol_config) {
+                    Ok(edge_strategy) => {
+                        strategies.push(edge_strategy);
+                        info!(
+                            budget = %edge_config.total_budget_usd,
+                            max_positions = edge_config.max_positions,
+                            paper = edge_config.paper_mode,
+                            "edge strategy enabled"
+                        );
+                    }
+                    Err(e) => {
+                        error!(error = %e, "failed to initialize edge strategy");
+                        if let Some(ref n) = notifier {
+                            n.send_alert(Alert::critical("Edge Init Failed", e.to_string()))
+                                .await
+                                .ok();
+                        }
+                    }
+                }
+            } else {
+                warn!("edge strategy enabled but no solana config");
+            }
+        }
+
         if strategies.is_empty() {
             warn!("no strategies enabled, nothing to do");
             return Ok(());
@@ -282,6 +346,90 @@ impl Orchestrator {
         );
 
         Ok(Box::new(strategy))
+    }
+
+    /// Create the alpha signal-driven strategy.
+    fn create_alpha_strategy(
+        &self,
+        alpha_config: &flowpilot_core::config::AlphaConfig,
+        sol_config: &flowpilot_core::config::SolanaConfig,
+    ) -> Result<Box<dyn Strategy>, anyhow::Error> {
+        let keypair = solana_sdk::signer::keypair::read_keypair_file(&sol_config.keypair_path)
+            .map_err(|e| anyhow::anyhow!("failed to load Solana keypair: {}", e))?;
+
+        info!(pubkey = %keypair.pubkey(), "solana wallet loaded for alpha");
+
+        let keypair = Arc::new(keypair);
+        let config = alpha_config.clone();
+
+        let scanner = Box::new(flowpilot_alpha::AlphaScanner::new(config.clone()));
+        let safety = Box::new(flowpilot_alpha::TokensafeClient::new(config.clone()));
+        let executor = Box::new(flowpilot_alpha::JupiterUltraExecutor::new(
+            config.clone(),
+            keypair,
+        ));
+        let positions = flowpilot_alpha::PositionManager::new(config.clone());
+
+        let strategy =
+            flowpilot_alpha::AlphaStrategy::new(config, scanner, safety, executor, positions);
+
+        Ok(Box::new(strategy))
+    }
+
+    /// Create the edge signal-driven strategy with on-chain exits.
+    fn create_edge_strategy(
+        &self,
+        edge_config: &flowpilot_core::config::EdgeConfig,
+        sol_config: &flowpilot_core::config::SolanaConfig,
+    ) -> Result<Box<dyn Strategy>, anyhow::Error> {
+        let keypair = solana_sdk::signer::keypair::read_keypair_file(&sol_config.keypair_path)
+            .map_err(|e| anyhow::anyhow!("failed to load Solana keypair: {}", e))?;
+
+        info!(pubkey = %keypair.pubkey(), "solana wallet loaded for edge");
+
+        let keypair = std::sync::Arc::new(keypair);
+        let config = edge_config.clone();
+
+        let scanner = Box::new(flowpilot_edge::EdgeScanner::new(config.clone()));
+        let safety = Box::new(flowpilot_edge::EdgeSafetyGate::new(config.clone()));
+        let positions = flowpilot_edge::EdgePositionManager::new(config.clone());
+        let copy_trader = flowpilot_edge::CopyTrader::new(config.clone());
+
+        if config.paper_mode {
+            let executor = Box::new(flowpilot_edge::PaperExecutor::new(config.clone()));
+            let trigger = Box::new(flowpilot_edge::PaperTriggerManager::new(config.clone()));
+
+            let strategy = flowpilot_edge::EdgeStrategy::new(
+                config,
+                scanner,
+                safety,
+                executor,
+                trigger,
+                positions,
+                copy_trader,
+            );
+            Ok(Box::new(strategy))
+        } else {
+            let executor = Box::new(flowpilot_edge::EdgeExecutor::new(
+                config.clone(),
+                keypair.clone(),
+            ));
+            let trigger = Box::new(flowpilot_edge::EdgeTriggerManager::new(
+                config.clone(),
+                keypair,
+            ));
+
+            let strategy = flowpilot_edge::EdgeStrategy::new(
+                config,
+                scanner,
+                safety,
+                executor,
+                trigger,
+                positions,
+                copy_trader,
+            );
+            Ok(Box::new(strategy))
+        }
     }
 
     /// Create the LP monitoring strategy.

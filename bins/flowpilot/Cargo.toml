@@ -8,7 +8,9 @@ name = "flowpilot"
 path = "src/main.rs"
 
 [dependencies]
+flowpilot-alpha = { workspace = true }
 flowpilot-analytics = { workspace = true }
+flowpilot-edge = { workspace = true }
 flowpilot-api = { workspace = true }
 flowpilot-arb = { workspace = true }
 flowpilot-core = { workspace = true }

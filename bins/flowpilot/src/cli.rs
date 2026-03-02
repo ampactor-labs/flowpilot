@@ -188,5 +188,7 @@ pub enum StrategyChoice {
     Arb,
     Lp,
     Dca,
+    Alpha,
+    Edge,
     All,
 }
