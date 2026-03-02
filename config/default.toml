@@ -30,23 +30,6 @@ use_jito = true
 jito_tip_lamports = 10000
 scan_interval_ms = 500
 
-# --- Liquidity Provision (Concentrated LP) Strategy ---
-# Uncomment to enable LP autopilot
-# [lp]
-# enabled = true
-# pool_address = ""            # Pool address (e.g., Orca Whirlpool address)
-# dex = "orca"                 # "orca", "raydium", or "jupiter"
-# token_a_mint = ""            # Token A mint address
-# token_b_mint = ""            # Token B mint address
-# rebalance_strategy = "hold"  # "hold", "rebalance", or "range_shift"
-# range_lower_pct = "10"       # Lower bound: current price - 10%
-# range_upper_pct = "10"       # Upper bound: current price + 10%
-# rebalance_threshold_pct = "5" # Rebalance when price moves 5% from center
-# max_slippage_bps = 50        # Max slippage: 0.5%
-# compound_fees = true         # Auto-compound collected fees
-# compound_threshold = "10"    # Minimum USD value to trigger compound
-# monitor_interval_secs = 60   # Position monitoring interval
-
 # --- Risk Management ---
 [risk]
 max_drawdown_pct = "10"        # Circuit breaker at 10% drawdown
@@ -94,8 +77,57 @@ tokensafe_url = "http://localhost:3000"
 # jupiter_api_key = "${JUP_API_KEY}"  # Optional: unlocks higher rate limits
 data_dir = "data"
 
+# --- Edge Signal-Driven Trading Strategy ---
+# Multi-source scoring + triple safety gate + on-chain exit orders via Jupiter Trigger API.
+# Designed for micro-capital ($20+) on Solana. paper_mode = true by default for safety.
+# [edge]
+# enabled = true
+# paper_mode = true                  # Set to false only for live trading
+# scan_interval_secs = 300
+# max_positions = 4
+# total_budget_usd = "20.00"
+# min_signal_score = 0.3             # Composite signal threshold (0.0-1.0)
+# min_liquidity_usd = 10000.0
+# min_volume_24h = 5000.0
+# min_price_change_1h = 2.0
+# max_risk_score = 30                # Tokensafe threshold (0-100)
+# trailing_stop_pct = "15.0"
+# take_profit_tier1_pct = "50.0"    # Sell 33% at +50%
+# take_profit_tier2_pct = "100.0"   # Sell 50% of remainder at +100%
+# take_profit_tier3_pct = "200.0"   # Sell all at +200%
+# max_position_age_hours = 48
+# circuit_breaker_pct = "25.0"      # Halt new entries at this portfolio drawdown %
+# max_slippage_bps = 300
+# copy_trade_enabled = false
+# copy_wallets = []
+# copy_fixed_amount_usd = "5.00"
+# tokensafe_url = "https://tokensafe-production.up.railway.app"
+# jupiter_api_key = "${JUP_API_KEY}"
+# helius_api_key = "${HELIUS_API_KEY}"  # Required for copy trading
+# data_dir = "data/edge"
+
+# --- Liquidity Provision (Concentrated LP) Strategy ---
+# Manages positions on Orca Whirlpools (or Raydium CLMM). Supports multiple
+# rebalancing strategies: "hold", "centered", "asymmetric", "fee_aware",
+# "volatility_adaptive". Fee compounding and performance fee model included.
+# [lp]
+# enabled = true
+# pool_address = ""            # Pool address (e.g., Orca Whirlpool address)
+# dex = "orca"                 # "orca" or "raydium"
+# token_a_mint = ""            # Token A mint address
+# token_b_mint = ""            # Token B mint address
+# rebalance_strategy = "hold"  # "hold", "centered", "asymmetric", "fee_aware", "volatility_adaptive"
+# range_lower_pct = "10"       # Lower bound: current price - 10%
+# range_upper_pct = "10"       # Upper bound: current price + 10%
+# rebalance_threshold_pct = "5" # Rebalance when price moves 5% from center
+# max_slippage_bps = 50        # Max slippage: 0.5%
+# compound_fees = true         # Auto-compound collected fees
+# compound_threshold = "10"    # Minimum USD value to trigger compound
+# monitor_interval_secs = 60   # Position monitoring interval
+# fee_threshold = "5"          # Collect fees when unclaimed value exceeds this USD
+
 # --- Solana Connection ---
-# Uncomment to enable arb/lp strategies
+# Uncomment to enable arb/lp/alpha/edge strategies
 # [solana]
 # rpc_url = "https://api.mainnet-beta.solana.com"
 # ws_url = "wss://api.mainnet-beta.solana.com"
