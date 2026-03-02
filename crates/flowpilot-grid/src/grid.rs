@@ -18,17 +18,17 @@ pub struct GridLevel {
 /// For **geometric** grids: ratio = (upper/lower)^(1/count), levels at lower * ratio^i
 ///
 /// Returns levels sorted from lowest to highest price.
-pub fn compute_grid_levels(
+pub fn calculate_grid_levels(
     lower: Decimal,
     upper: Decimal,
     count: u32,
     grid_type: &GridType,
-    total_investment: Decimal,
+    total_investment_usd: Decimal,
     quantity_precision: u32,
 ) -> Vec<GridLevel> {
     let prices = match grid_type {
-        GridType::Arithmetic => compute_arithmetic_prices(lower, upper, count),
-        GridType::Geometric => compute_geometric_prices(lower, upper, count),
+        GridType::Arithmetic => calculate_arithmetic_prices(lower, upper, count),
+        GridType::Geometric => calculate_geometric_prices(lower, upper, count),
     };
 
     if prices.is_empty() {
@@ -41,7 +41,7 @@ pub fn compute_grid_levels(
         Decimal::ZERO
     } else {
         floor_to_precision(
-            total_investment / Decimal::from(count) / avg_price,
+            total_investment_usd / Decimal::from(count) / avg_price,
             quantity_precision,
         )
     };
@@ -57,7 +57,7 @@ pub fn compute_grid_levels(
         .collect()
 }
 
-fn compute_arithmetic_prices(lower: Decimal, upper: Decimal, count: u32) -> Vec<Decimal> {
+fn calculate_arithmetic_prices(lower: Decimal, upper: Decimal, count: u32) -> Vec<Decimal> {
     if count == 0 {
         return vec![];
     }
@@ -67,7 +67,7 @@ fn compute_arithmetic_prices(lower: Decimal, upper: Decimal, count: u32) -> Vec<
         .collect()
 }
 
-fn compute_geometric_prices(lower: Decimal, upper: Decimal, count: u32) -> Vec<Decimal> {
+fn calculate_geometric_prices(lower: Decimal, upper: Decimal, count: u32) -> Vec<Decimal> {
     if count == 0 || lower.is_zero() {
         return vec![];
     }
@@ -157,7 +157,7 @@ mod tests {
 
     #[test]
     fn test_arithmetic_grid_levels() {
-        let levels = compute_grid_levels(
+        let levels = calculate_grid_levels(
             dec!(100),
             dec!(200),
             5,
@@ -177,7 +177,7 @@ mod tests {
 
     #[test]
     fn test_arithmetic_grid_quantity() {
-        let levels = compute_grid_levels(
+        let levels = calculate_grid_levels(
             dec!(100),
             dec!(200),
             5,
@@ -199,7 +199,7 @@ mod tests {
     #[test]
     fn test_geometric_grid_levels() {
         let levels =
-            compute_grid_levels(dec!(100), dec!(400), 2, &GridType::Geometric, dec!(1000), 4);
+            calculate_grid_levels(dec!(100), dec!(400), 2, &GridType::Geometric, dec!(1000), 4);
         // ratio = (400/100)^(1/2) = 2
         // levels: 100, 200, 400
         assert_eq!(levels.len(), 3);
@@ -214,7 +214,7 @@ mod tests {
 
     #[test]
     fn test_zero_count() {
-        let levels = compute_grid_levels(
+        let levels = calculate_grid_levels(
             dec!(100),
             dec!(200),
             0,

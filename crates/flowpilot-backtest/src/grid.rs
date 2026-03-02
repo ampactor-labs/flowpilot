@@ -128,8 +128,8 @@ impl GridBacktester {
     /// Initialize grid levels based on config.
     fn init_levels(&mut self) {
         let prices = match self.config.grid_type {
-            GridType::Arithmetic => self.compute_arithmetic_prices(),
-            GridType::Geometric => self.compute_geometric_prices(),
+            GridType::Arithmetic => self.calculate_arithmetic_prices(),
+            GridType::Geometric => self.calculate_geometric_prices(),
         };
 
         if prices.is_empty() {
@@ -141,7 +141,7 @@ impl GridBacktester {
         let quantity_per_level = if avg_price.is_zero() || self.config.grid_count == 0 {
             Decimal::ZERO
         } else {
-            self.config.total_investment / Decimal::from(self.config.grid_count) / avg_price
+            self.config.total_investment_usd / Decimal::from(self.config.grid_count) / avg_price
         };
 
         self.levels.clear();
@@ -151,7 +151,7 @@ impl GridBacktester {
         }
     }
 
-    fn compute_arithmetic_prices(&self) -> Vec<Decimal> {
+    fn calculate_arithmetic_prices(&self) -> Vec<Decimal> {
         let count = self.config.grid_count;
         if count == 0 {
             return vec![];
@@ -162,7 +162,7 @@ impl GridBacktester {
             .collect()
     }
 
-    fn compute_geometric_prices(&self) -> Vec<Decimal> {
+    fn calculate_geometric_prices(&self) -> Vec<Decimal> {
         let count = self.config.grid_count;
         if count == 0 || self.config.lower_price.is_zero() {
             return vec![];
@@ -458,9 +458,9 @@ mod tests {
             lower_price: dec!(100),
             grid_count: 5,
             grid_type: GridType::Arithmetic,
-            total_investment: dec!(1000),
-            take_profit: None,
-            stop_loss: None,
+            total_investment_usd: dec!(1000),
+            take_profit_price: None,
+            stop_loss_price: None,
         }
     }
 
@@ -545,9 +545,9 @@ mod tests {
             lower_price: dec!(100),
             grid_count: 1,
             grid_type: GridType::Arithmetic,
-            total_investment: dec!(100),
-            take_profit: None,
-            stop_loss: None,
+            total_investment_usd: dec!(100),
+            take_profit_price: None,
+            stop_loss_price: None,
         };
         let backtest_config = BacktestConfig::grid(config.clone(), dec!(1000))
             .with_fee_bps(Decimal::ZERO)
@@ -594,9 +594,9 @@ mod tests {
             lower_price: dec!(100),
             grid_count: 2,
             grid_type: GridType::Geometric,
-            total_investment: dec!(1000),
-            take_profit: None,
-            stop_loss: None,
+            total_investment_usd: dec!(1000),
+            take_profit_price: None,
+            stop_loss_price: None,
         };
         let backtest_config = make_backtest_config(config.clone());
         let mut backtester = GridBacktester::new(config, backtest_config);

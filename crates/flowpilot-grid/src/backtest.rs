@@ -4,7 +4,7 @@ use tracing::info;
 use flowpilot_core::config::{GridConfig, GridType};
 use flowpilot_core::types::TickerPrice;
 
-use crate::grid::compute_grid_levels;
+use crate::grid::calculate_grid_levels;
 use crate::state::{GridState, LevelState};
 
 /// Result of a backtest run.
@@ -23,12 +23,12 @@ pub struct BacktestResult {
 /// Simulates the grid strategy by iterating over price ticks and checking
 /// if any grid level's buy or sell price is crossed.
 pub fn run_backtest(config: &GridConfig, prices: &[TickerPrice]) -> BacktestResult {
-    let levels = compute_grid_levels(
+    let levels = calculate_grid_levels(
         config.lower_price,
         config.upper_price,
         config.grid_count,
         &config.grid_type,
-        config.total_investment,
+        config.total_investment_usd,
         4, // quantity precision
     );
 
@@ -190,9 +190,9 @@ mod tests {
             lower_price: dec!(100),
             grid_count: 5,
             grid_type: GridType::Arithmetic,
-            total_investment: dec!(1000),
-            take_profit: None,
-            stop_loss: None,
+            total_investment_usd: dec!(1000),
+            take_profit_price: None,
+            stop_loss_price: None,
         }
     }
 
@@ -261,9 +261,9 @@ mod tests {
             lower_price: dec!(100),
             grid_count: 1,
             grid_type: GridType::Arithmetic,
-            total_investment: dec!(100),
-            take_profit: None,
-            stop_loss: None,
+            total_investment_usd: dec!(100),
+            take_profit_price: None,
+            stop_loss_price: None,
         };
 
         // Start above, drop to buy level, rise to sell level

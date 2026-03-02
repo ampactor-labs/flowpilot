@@ -9,7 +9,7 @@ use flowpilot_core::error::FlowpilotError;
 use flowpilot_core::traits::{Exchange, RiskGate, Strategy};
 use flowpilot_core::types::*;
 
-use crate::grid::{self, compute_grid_levels};
+use crate::grid::{self, calculate_grid_levels};
 use crate::state::{GridState, LevelState};
 
 /// Price precision (decimal places) for order prices.
@@ -295,12 +295,12 @@ impl GridStrategy {
 
     /// Check stop-loss and take-profit conditions.
     fn check_exit_conditions(&self, current_price: Decimal) -> Option<&'static str> {
-        if let Some(sl) = self.config.stop_loss
+        if let Some(sl) = self.config.stop_loss_price
             && current_price <= sl
         {
             return Some("stop-loss triggered");
         }
-        if let Some(tp) = self.config.take_profit
+        if let Some(tp) = self.config.take_profit_price
             && current_price >= tp
         {
             return Some("take-profit triggered");
@@ -363,16 +363,16 @@ impl Strategy for GridStrategy {
             upper = %self.config.upper_price,
             count = self.config.grid_count,
             grid_type = ?self.config.grid_type,
-            investment = %self.config.total_investment,
+            investment = %self.config.total_investment_usd,
             "initializing grid strategy"
         );
 
-        let levels = compute_grid_levels(
+        let levels = calculate_grid_levels(
             self.config.lower_price,
             self.config.upper_price,
             self.config.grid_count,
             &self.config.grid_type,
-            self.config.total_investment,
+            self.config.total_investment_usd,
             QUANTITY_PRECISION,
         );
 
@@ -477,9 +477,9 @@ mod tests {
             lower_price: dec!(100),
             grid_count: 5,
             grid_type: GridType::Arithmetic,
-            total_investment: dec!(1000),
-            take_profit: Some(dec!(250)),
-            stop_loss: Some(dec!(80)),
+            total_investment_usd: dec!(1000),
+            take_profit_price: Some(dec!(250)),
+            stop_loss_price: Some(dec!(80)),
         }
     }
 
