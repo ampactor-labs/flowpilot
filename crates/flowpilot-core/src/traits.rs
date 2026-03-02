@@ -246,3 +246,87 @@ pub trait StrategyModifier: Send + Sync {
     /// Reset the modifier to its initial state.
     fn reset(&mut self) {}
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal::Decimal;
+    use rust_decimal_macros::dec;
+
+    #[test]
+    fn new_initializes_defaults() {
+        let state = ModifierState::new();
+        assert_eq!(state.state, StrategyState::Initializing);
+        assert_eq!(state.high_watermark, Decimal::ZERO);
+        assert_eq!(state.low_watermark, Decimal::MAX);
+        assert_eq!(state.tick_count, 0);
+        assert!(state.last_price.is_none());
+    }
+
+    #[test]
+    fn update_price_tracks_watermarks() {
+        let mut state = ModifierState::new();
+
+        state.update_price(dec!(100));
+        assert_eq!(state.high_watermark, dec!(100));
+        assert_eq!(state.low_watermark, dec!(100));
+        assert_eq!(state.tick_count, 1);
+        assert_eq!(state.last_price, Some(dec!(100)));
+
+        state.update_price(dec!(120));
+        assert_eq!(state.high_watermark, dec!(120));
+        assert_eq!(state.low_watermark, dec!(100));
+        assert_eq!(state.tick_count, 2);
+
+        state.update_price(dec!(80));
+        assert_eq!(state.high_watermark, dec!(120));
+        assert_eq!(state.low_watermark, dec!(80));
+        assert_eq!(state.tick_count, 3);
+    }
+
+    #[test]
+    fn update_price_no_lower_high_watermark() {
+        let mut state = ModifierState::new();
+
+        state.update_price(dec!(100));
+        assert_eq!(state.high_watermark, dec!(100));
+
+        state.update_price(dec!(80));
+        assert_eq!(state.high_watermark, dec!(100));
+        assert_eq!(state.last_price, Some(dec!(80)));
+    }
+
+    #[test]
+    fn price_drawdown_pct_calculation() {
+        let mut state = ModifierState::new();
+
+        // Establish high watermark at 200
+        state.update_price(dec!(200));
+        assert_eq!(state.price_drawdown_pct(), dec!(0));
+
+        // Drop to 150: drawdown = (200 - 150) / 200 * 100 = 25
+        state.update_price(dec!(150));
+        assert_eq!(state.price_drawdown_pct(), dec!(25));
+
+        // Drop to 100: drawdown = (200 - 100) / 200 * 100 = 50
+        state.update_price(dec!(100));
+        assert_eq!(state.price_drawdown_pct(), dec!(50));
+    }
+
+    #[test]
+    fn price_drawdown_pct_zero_when_no_price() {
+        let state = ModifierState::new();
+        assert!(state.last_price.is_none());
+        assert_eq!(state.price_drawdown_pct(), Decimal::ZERO);
+    }
+
+    #[test]
+    fn price_drawdown_pct_zero_when_watermark_zero() {
+        let mut state = ModifierState::new();
+        // Manually set last_price without touching high_watermark (which starts at ZERO)
+        state.last_price = Some(dec!(50));
+        // high_watermark is still ZERO from new()
+        assert_eq!(state.high_watermark, Decimal::ZERO);
+        assert_eq!(state.price_drawdown_pct(), Decimal::ZERO);
+    }
+}

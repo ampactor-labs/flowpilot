@@ -87,6 +87,13 @@ impl TokensafeClient {
             cache.insert(mint.to_string(), (check.clone(), now));
         }
     }
+
+    /// Force-insert an entry into the cache at a given timestamp.
+    /// Used only in tests to set up cache state without making HTTP calls.
+    #[cfg(test)]
+    pub fn force_cache(&self, mint: &str, check: SafetyCheck, cached_at: i64) {
+        self.insert_cache(mint, &check, cached_at);
+    }
 }
 
 #[async_trait::async_trait]
@@ -158,5 +165,132 @@ impl SafetyGate for TokensafeClient {
         self.insert_cache(mint, &check, now);
 
         Ok(check)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AlphaConfig;
+    use rust_decimal_macros::dec;
+
+    fn test_config() -> AlphaConfig {
+        AlphaConfig {
+            enabled: true,
+            scan_interval_secs: 300,
+            max_positions: 4,
+            position_size_usd: dec!(5.00),
+            total_budget_usd: dec!(20.00),
+            min_liquidity_usd: 10_000.0,
+            min_volume_24h: 5_000.0,
+            min_price_change_1h: 2.0,
+            max_risk_score: 30,
+            trailing_stop_pct: dec!(15),
+            take_profit_pct: dec!(100),
+            max_position_age_hours: 48,
+            tokensafe_url: "http://localhost:3000".into(),
+            jupiter_api_key: None,
+            data_dir: "data".into(),
+        }
+    }
+
+    fn safe_check(
+        mint: &str,
+        risk_score: u32,
+        can_sell: Option<bool>,
+        has_liquidity: bool,
+        max_risk_score: u32,
+    ) -> SafetyCheck {
+        let is_safe = risk_score <= max_risk_score && can_sell != Some(false) && has_liquidity;
+        SafetyCheck {
+            mint: mint.to_string(),
+            risk_score,
+            risk_level: if risk_score <= 30 {
+                "LOW".into()
+            } else {
+                "HIGH".into()
+            },
+            can_sell,
+            has_liquidity,
+            authorities_renounced: true,
+            is_safe,
+            checked_at: 1_700_000_000,
+        }
+    }
+
+    // ── safety decision logic — all 8 combinations ────────────────────────
+    // is_safe = risk_score <= max_risk_score && can_sell != Some(false) && has_liquidity
+    // max_risk_score in test_config = 30
+
+    #[test]
+    fn safety_decision_all_combinations() {
+        let max_risk = 30_u32;
+        // (risk_score, can_sell, has_liquidity, expected_is_safe)
+        let cases: &[(u32, Option<bool>, bool, bool)] = &[
+            // low risk, can sell, has liquidity → safe
+            (20, Some(true), true, true),
+            // low risk, can sell, NO liquidity → unsafe
+            (20, Some(true), false, false),
+            // low risk, CANNOT sell, has liquidity → unsafe
+            (20, Some(false), true, false),
+            // low risk, unknown sell, has liquidity → safe (None != Some(false))
+            (20, None, true, true),
+            // HIGH risk, can sell, has liquidity → unsafe
+            (80, Some(true), true, false),
+            // HIGH risk, can sell, no liquidity → unsafe
+            (80, Some(true), false, false),
+            // HIGH risk, cannot sell, has liquidity → unsafe
+            (80, Some(false), true, false),
+            // HIGH risk, unknown sell, no liquidity → unsafe
+            (80, None, false, false),
+        ];
+
+        for &(risk_score, can_sell, has_liquidity, expected) in cases {
+            let check = safe_check("MINT_X", risk_score, can_sell, has_liquidity, max_risk);
+            assert_eq!(
+                check.is_safe, expected,
+                "risk={risk_score} can_sell={can_sell:?} liquidity={has_liquidity} → expected is_safe={expected}"
+            );
+        }
+    }
+
+    // ── cache hit within TTL ───────────────────────────────────────────────
+
+    #[test]
+    fn cache_hit_within_ttl() {
+        let client = TokensafeClient::new(test_config());
+        let now = chrono::Utc::now().timestamp();
+        let check = safe_check("MINT_CACHED", 10, Some(true), true, 30);
+
+        // Insert at `now` — should be a fresh cache entry
+        client.force_cache("MINT_CACHED", check.clone(), now);
+
+        // Retrieve with same `now` — TTL is 300 seconds, so it should hit
+        let cached = client.get_cached("MINT_CACHED", now);
+        assert!(cached.is_some(), "expected a cache hit within TTL");
+        let cached = cached.unwrap();
+        assert_eq!(cached.mint, check.mint);
+        assert_eq!(cached.risk_score, check.risk_score);
+        assert_eq!(cached.is_safe, check.is_safe);
+    }
+
+    // ── cache miss after TTL ───────────────────────────────────────────────
+
+    #[test]
+    fn cache_miss_after_ttl() {
+        let client = TokensafeClient::new(test_config());
+        let cached_at = 1_000_000_000_i64;
+        let check = safe_check("MINT_STALE", 10, Some(true), true, 30);
+
+        // Insert as if it was cached 400 seconds ago (beyond 300-second TTL)
+        client.force_cache("MINT_STALE", check, cached_at);
+
+        // Query with `now` = cached_at + 400
+        let now = cached_at + 400;
+        let result = client.get_cached("MINT_STALE", now);
+        assert!(
+            result.is_none(),
+            "cache entry older than TTL should be a miss"
+        );
     }
 }

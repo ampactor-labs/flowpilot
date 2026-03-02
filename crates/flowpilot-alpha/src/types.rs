@@ -1,5 +1,8 @@
 //! Shared types for the alpha trading strategy.
 
+#[cfg(test)]
+use mockall::automock;
+
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -163,6 +166,7 @@ pub enum PositionStatus {
 // ── Traits ──
 
 /// Scans for tradeable token candidates from various data sources.
+#[cfg_attr(test, automock)]
 #[async_trait::async_trait]
 pub trait TokenScanner: Send + Sync {
     /// Discover trending/momentum tokens.
@@ -170,6 +174,7 @@ pub trait TokenScanner: Send + Sync {
 }
 
 /// Safety gate that checks tokens before trading.
+#[cfg_attr(test, automock)]
 #[async_trait::async_trait]
 pub trait SafetyGate: Send + Sync {
     /// Check a token's safety (rug risk, honeypot, liquidity).
@@ -177,10 +182,105 @@ pub trait SafetyGate: Send + Sync {
 }
 
 /// Executes swaps on-chain via Jupiter.
+#[cfg_attr(test, automock)]
 #[async_trait::async_trait]
 pub trait SwapExecutor: Send + Sync {
     /// Execute a token swap.
     async fn execute_swap(&self, order: &SwapOrder) -> anyhow::Result<SwapResult>;
     /// Get the current USD price of a token.
     async fn get_price(&self, mint: &str) -> anyhow::Result<f64>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+
+    fn make_token_candidate() -> TokenCandidate {
+        TokenCandidate {
+            mint: "TokenMintAddr1111111111111111111111111111".to_string(),
+            symbol: "TST".to_string(),
+            name: "Test Token".to_string(),
+            price_usd: 1.23,
+            price_change_1h: 5.5,
+            price_change_24h: -2.1,
+            volume_24h: 100_000.0,
+            liquidity_usd: 50_000.0,
+            market_cap: Some(1_000_000.0),
+            organic_score: Some(72.5),
+            source: SignalSource::JupiterTrending,
+            discovered_at: 1_700_000_000,
+        }
+    }
+
+    fn make_position() -> Position {
+        Position {
+            id: "pos-001".to_string(),
+            mint: "TokenMintAddr1111111111111111111111111111".to_string(),
+            symbol: "TST".to_string(),
+            entry_price: dec!(1.00),
+            entry_amount_usd: dec!(5.00),
+            token_amount: dec!(5.0),
+            current_price: dec!(1.10),
+            highest_price: dec!(1.10),
+            pnl_pct: dec!(10),
+            trailing_stop_pct: dec!(15),
+            take_profit_pct: dec!(100),
+            opened_at: 1_700_000_000,
+            status: PositionStatus::Open,
+        }
+    }
+
+    #[test]
+    fn token_candidate_serde_round_trip() {
+        let original = make_token_candidate();
+        let json = serde_json::to_string(&original).expect("serialize failed");
+        let restored: TokenCandidate = serde_json::from_str(&json).expect("deserialize failed");
+        assert_eq!(restored.mint, original.mint);
+        assert_eq!(restored.symbol, original.symbol);
+        assert_eq!(restored.name, original.name);
+        assert_eq!(restored.source, original.source);
+        assert_eq!(restored.discovered_at, original.discovered_at);
+        // f64 fields — compare via bit-identical representation
+        assert_eq!(
+            restored.price_change_1h.to_bits(),
+            original.price_change_1h.to_bits()
+        );
+        assert_eq!(restored.volume_24h.to_bits(), original.volume_24h.to_bits());
+        assert_eq!(restored.organic_score, original.organic_score);
+    }
+
+    #[test]
+    fn position_serde_round_trip() {
+        let original = make_position();
+        let json = serde_json::to_string(&original).expect("serialize failed");
+        let restored: Position = serde_json::from_str(&json).expect("deserialize failed");
+        assert_eq!(restored.id, original.id);
+        assert_eq!(restored.mint, original.mint);
+        assert_eq!(restored.entry_price, original.entry_price);
+        assert_eq!(restored.entry_amount_usd, original.entry_amount_usd);
+        assert_eq!(restored.token_amount, original.token_amount);
+        assert_eq!(restored.pnl_pct, original.pnl_pct);
+        assert_eq!(restored.trailing_stop_pct, original.trailing_stop_pct);
+        assert_eq!(restored.take_profit_pct, original.take_profit_pct);
+        assert_eq!(restored.status, original.status);
+    }
+
+    #[test]
+    fn position_status_variants_serialize() {
+        let cases = [
+            (PositionStatus::Open, "\"Open\""),
+            (PositionStatus::TakeProfitHit, "\"TakeProfitHit\""),
+            (PositionStatus::StopLossHit, "\"StopLossHit\""),
+            (PositionStatus::TrailingStopHit, "\"TrailingStopHit\""),
+            (PositionStatus::AgeExpired, "\"AgeExpired\""),
+            (PositionStatus::ManualClose, "\"ManualClose\""),
+        ];
+        for (variant, expected_json) in cases {
+            let json = serde_json::to_string(&variant).expect("serialize failed");
+            assert_eq!(json, expected_json);
+            let restored: PositionStatus = serde_json::from_str(&json).expect("deserialize failed");
+            assert_eq!(restored, variant);
+        }
+    }
 }

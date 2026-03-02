@@ -1,6 +1,6 @@
 //! Risk management for flowpilot trading strategies.
 //!
-//! This crate implements the [`RiskGate`](flowpilot_core::traits::RiskGate) trait via
+//! This crate implements the [`RiskGate`] trait via
 //! [`RiskManager`], which is shared across all strategies. Every order passes through
 //! the risk gate before submission to enforce position limits, daily loss limits,
 //! and drawdown circuit breakers.

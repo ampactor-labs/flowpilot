@@ -670,7 +670,7 @@ mod tests {
     fn test_max_hops_bounds() {
         let config = sample_config_multi_hop();
         // max_hops should be clamped between 2 and 4
-        let clamped = config.max_hops.min(4).max(2);
-        assert!(clamped >= 2 && clamped <= 4);
+        let clamped = config.max_hops.clamp(2, 4);
+        assert!((2..=4).contains(&clamped));
     }
 }

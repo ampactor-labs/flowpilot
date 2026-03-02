@@ -1354,17 +1354,15 @@ mod complete_workflow {
         };
 
         let action_out_of_range = strategy.evaluate(&ctx_out_of_range);
-        match &action_out_of_range {
-            RebalanceAction::Rebalance {
-                new_lower_tick,
-                new_upper_tick,
-            } => {
-                let new_lower_price = tick_to_price(*new_lower_tick);
-                let new_upper_price = tick_to_price(*new_upper_tick);
-                assert!(new_lower_price < dec!(85));
-                assert!(new_upper_price > dec!(85));
-            }
-            _ => {}
+        if let RebalanceAction::Rebalance {
+            new_lower_tick,
+            new_upper_tick,
+        } = &action_out_of_range
+        {
+            let new_lower_price = tick_to_price(*new_lower_tick);
+            let new_upper_price = tick_to_price(*new_upper_tick);
+            assert!(new_lower_price < dec!(85));
+            assert!(new_upper_price > dec!(85));
         }
 
         // Check for out-of-range alert

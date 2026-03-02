@@ -443,3 +443,92 @@ fn composite_score(candidate: &TokenCandidate, volume_rank: f64) -> f64 {
     let volume_component = volume_rank * 0.3;
     price_component + organic_component + volume_component
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::SignalSource;
+
+    fn make_candidate(
+        mint: &str,
+        price_change_1h: f64,
+        volume_24h: f64,
+        organic_score: Option<f64>,
+    ) -> TokenCandidate {
+        TokenCandidate {
+            mint: mint.to_string(),
+            symbol: "TST".to_string(),
+            name: "Test Token".to_string(),
+            price_usd: 1.0,
+            price_change_1h,
+            price_change_24h: 0.0,
+            volume_24h,
+            liquidity_usd: 50_000.0,
+            market_cap: None,
+            organic_score,
+            source: SignalSource::JupiterTrending,
+            discovered_at: 1_700_000_000,
+        }
+    }
+
+    // ── composite_score ────────────────────────────────────────────────────
+
+    #[test]
+    fn composite_score_balanced_inputs() {
+        // price_change_1h = 10 → price_component = 10 * 0.4 = 4.0
+        // organic_score = 100 → organic_component = 100/100 * 0.3 * 100 = 30.0
+        // volume_rank = 100 → volume_component = 100 * 0.3 = 30.0
+        // expected total = 64.0
+        let c = make_candidate("MINT1", 10.0, 1_000.0, Some(100.0));
+        let score = composite_score(&c, 100.0);
+        assert!((score - 64.0).abs() < 1e-9, "expected 64.0, got {score}");
+    }
+
+    #[test]
+    fn composite_score_zero_organic() {
+        // organic_score = None → falls back to 50.0
+        // organic_component = 50/100 * 0.3 * 100 = 15.0
+        // price_change_1h = 0 → price_component = 0.0
+        // volume_rank = 0 → volume_component = 0.0
+        // expected total = 15.0
+        let c = make_candidate("MINT2", 0.0, 500.0, None);
+        let score = composite_score(&c, 0.0);
+        assert!(
+            (score - 15.0).abs() < 1e-9,
+            "expected 15.0 fallback for None organic, got {score}"
+        );
+    }
+
+    // ── dedup_keeps_highest_change ─────────────────────────────────────────
+    // The deduplication logic lives inside `scan()` which calls external APIs,
+    // so we reproduce the same logic inline to unit-test it in isolation.
+
+    #[test]
+    fn dedup_keeps_highest_change() {
+        let c1 = make_candidate("SAME_MINT", 5.0, 100_000.0, Some(60.0));
+        let c2 = make_candidate("SAME_MINT", 20.0, 80_000.0, Some(40.0)); // bigger |price_change_1h|
+
+        let all_candidates = vec![c1, c2];
+
+        // Reproduce the dedup logic from AlphaScanner::scan
+        let mut deduped: HashMap<String, TokenCandidate> = HashMap::new();
+        for candidate in all_candidates {
+            deduped
+                .entry(candidate.mint.clone())
+                .and_modify(|existing| {
+                    if candidate.price_change_1h.abs() > existing.price_change_1h.abs() {
+                        *existing = candidate.clone();
+                    }
+                })
+                .or_insert(candidate);
+        }
+
+        assert_eq!(deduped.len(), 1, "should deduplicate to a single entry");
+        let kept = &deduped["SAME_MINT"];
+        assert!(
+            (kept.price_change_1h - 20.0).abs() < f64::EPSILON,
+            "should keep the candidate with larger |price_change_1h|, got {}",
+            kept.price_change_1h
+        );
+    }
+}

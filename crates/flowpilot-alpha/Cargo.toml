@@ -24,6 +24,7 @@ bincode = { workspace = true }
 
 [dev-dependencies]
 mockall = { workspace = true }
+tempfile = "3"
 
 [lints]
 workspace = true

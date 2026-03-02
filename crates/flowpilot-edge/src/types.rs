@@ -1,5 +1,7 @@
 //! Core types and traits for the edge trading strategy.
 
+#[cfg(test)]
+use mockall::automock;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 
@@ -262,6 +264,7 @@ pub enum CloseReason {
 // ── Traits ──
 
 /// Scans for tradeable token candidates from multiple data sources.
+#[cfg_attr(test, automock)]
 #[async_trait::async_trait]
 pub trait TokenScanner: Send + Sync {
     /// Discover trending/momentum tokens.
@@ -281,6 +284,7 @@ pub trait SafetyGate: Send + Sync {
 }
 
 /// Executes swaps on-chain via Jupiter Ultra.
+#[cfg_attr(test, automock)]
 #[async_trait::async_trait]
 pub trait SwapExecutor: Send + Sync {
     /// Execute a token swap.
@@ -290,6 +294,7 @@ pub trait SwapExecutor: Send + Sync {
 }
 
 /// Manages on-chain Jupiter Trigger limit orders.
+#[cfg_attr(test, automock)]
 #[async_trait::async_trait]
 pub trait TriggerManager: Send + Sync {
     /// Place a take-profit sell order at target_price.
@@ -326,4 +331,134 @@ pub trait TriggerManager: Send + Sync {
         amount: u64,
         new_floor: Decimal,
     ) -> anyhow::Result<TriggerOrder>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+
+    fn make_candidate() -> EdgeCandidate {
+        EdgeCandidate {
+            mint: "TokenMintAAA".to_string(),
+            symbol: "TKN".to_string(),
+            name: "Test Token".to_string(),
+            price_usd: 1.5,
+            price_change_5m: 2.0,
+            price_change_1h: 10.0,
+            price_change_24h: 30.0,
+            volume_24h: 50_000.0,
+            liquidity_usd: 100_000.0,
+            market_cap: Some(1_000_000.0),
+            organic_score: Some(75.0),
+            holder_count: Some(1000),
+            audit_mint_disabled: Some(true),
+            audit_freeze_disabled: Some(true),
+            source: SignalSource::JupiterTrending,
+            signal_score: 0.8,
+            discovered_at: 1_700_000_000,
+        }
+    }
+
+    fn make_trigger_order() -> TriggerOrder {
+        TriggerOrder {
+            order_id: "ORDER-001".to_string(),
+            mint: "TokenMintAAA".to_string(),
+            side: OrderSide::Sell,
+            amount: 1_000_000_000,
+            target_price: dec!(2.50),
+            status: TriggerOrderStatus::Open,
+            tier: Some(ExitTier::TakeProfit1),
+            created_at: 1_700_000_000,
+        }
+    }
+
+    fn make_partial_exit() -> PartialExit {
+        PartialExit {
+            tier: ExitTier::TakeProfit1,
+            amount_sold: dec!(330),
+            usd_received: dec!(495.0),
+            signature: "SIG-001".to_string(),
+            timestamp: 1_700_001_000,
+        }
+    }
+
+    fn make_position() -> Position {
+        Position {
+            id: "pos-1".to_string(),
+            mint: "TokenMintAAA".to_string(),
+            symbol: "TKN".to_string(),
+            entry_price: dec!(1.00),
+            entry_amount_usd: dec!(100.00),
+            token_amount: dec!(1000),
+            remaining_tokens: dec!(670),
+            current_price: dec!(1.50),
+            highest_price: dec!(1.60),
+            pnl_pct: dec!(50.0),
+            trigger_orders: vec![make_trigger_order()],
+            partial_exits: vec![make_partial_exit()],
+            opened_at: 1_700_000_000,
+            status: PositionStatus::PartiallyExited,
+        }
+    }
+
+    // ── Step 6: Serde round-trip tests ──
+
+    #[test]
+    fn edge_candidate_serde_round_trip() {
+        let original = make_candidate();
+        let json = serde_json::to_string(&original).expect("serialize");
+        let restored: EdgeCandidate = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(restored.mint, original.mint);
+        assert_eq!(restored.symbol, original.symbol);
+        assert_eq!(restored.signal_score, original.signal_score);
+        assert_eq!(restored.source, original.source);
+        assert_eq!(restored.audit_mint_disabled, original.audit_mint_disabled);
+        assert_eq!(
+            restored.audit_freeze_disabled,
+            original.audit_freeze_disabled
+        );
+        assert_eq!(restored.holder_count, original.holder_count);
+    }
+
+    #[test]
+    fn position_with_partial_exits_round_trip() {
+        let original = make_position();
+        let json = serde_json::to_string_pretty(&original).expect("serialize");
+        let restored: Position = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(restored.id, original.id);
+        assert_eq!(restored.entry_price, original.entry_price);
+        assert_eq!(restored.remaining_tokens, original.remaining_tokens);
+        assert_eq!(restored.partial_exits.len(), 1);
+        assert_eq!(restored.partial_exits[0].usd_received, dec!(495.0));
+        assert_eq!(restored.trigger_orders.len(), 1);
+        assert_eq!(restored.trigger_orders[0].target_price, dec!(2.50));
+        assert_eq!(restored.status, PositionStatus::PartiallyExited);
+    }
+
+    #[test]
+    fn trigger_order_status_variants() {
+        // Each variant round-trips through JSON correctly.
+        for status in [
+            TriggerOrderStatus::Open,
+            TriggerOrderStatus::Filled,
+            TriggerOrderStatus::Cancelled,
+        ] {
+            let json = serde_json::to_string(&status).expect("serialize");
+            let restored: TriggerOrderStatus = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(restored, status);
+        }
+
+        // Ensure the Exit tiers also round-trip.
+        for tier in [
+            ExitTier::TakeProfit1,
+            ExitTier::TakeProfit2,
+            ExitTier::TakeProfit3,
+            ExitTier::TrailingStop,
+        ] {
+            let json = serde_json::to_string(&tier).expect("serialize tier");
+            let restored: ExitTier = serde_json::from_str(&json).expect("deserialize tier");
+            assert_eq!(restored, tier);
+        }
+    }
 }

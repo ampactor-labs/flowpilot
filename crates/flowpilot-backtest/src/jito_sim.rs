@@ -268,8 +268,8 @@ mod tests {
         let prob_zero = sim.calculate_inclusion_probability(0);
         let prob_high = sim.calculate_inclusion_probability(1_000_000);
 
-        assert!(prob_zero >= 0.0 && prob_zero <= 1.0);
-        assert!(prob_high >= 0.0 && prob_high <= 1.0);
+        assert!((0.0..=1.0).contains(&prob_zero));
+        assert!((0.0..=1.0).contains(&prob_high));
     }
 
     #[test]

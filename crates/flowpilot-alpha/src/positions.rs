@@ -197,3 +197,294 @@ impl PositionManager {
         (total_pnl, open_count, closed_count, win_rate)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_decimal_macros::dec;
+
+    /// Build a minimal `AlphaConfig` suitable for unit tests.
+    fn test_config() -> AlphaConfig {
+        AlphaConfig {
+            enabled: true,
+            scan_interval_secs: 300,
+            max_positions: 4,
+            position_size_usd: dec!(5.00),
+            total_budget_usd: dec!(20.00),
+            min_liquidity_usd: 10_000.0,
+            min_volume_24h: 5_000.0,
+            min_price_change_1h: 2.0,
+            max_risk_score: 30,
+            trailing_stop_pct: dec!(15),
+            take_profit_pct: dec!(100),
+            max_position_age_hours: 48,
+            tokensafe_url: "http://localhost:3000".into(),
+            jupiter_api_key: None,
+            data_dir: "data".into(),
+        }
+    }
+
+    fn open_one_position(mgr: &mut PositionManager) -> Position {
+        mgr.open_position(
+            "MINT_A".to_string(),
+            "AAA".to_string(),
+            dec!(1.00),
+            dec!(5.00),
+            dec!(5.0),
+        )
+    }
+
+    // ── open_position ──────────────────────────────────────────────────────
+
+    #[test]
+    fn open_position_initial_state() {
+        let mut mgr = PositionManager::new(test_config());
+        let pos = open_one_position(&mut mgr);
+
+        assert_eq!(pos.status, PositionStatus::Open);
+        assert_eq!(pos.pnl_pct, dec!(0));
+        assert_eq!(pos.highest_price, pos.entry_price);
+        assert_eq!(pos.current_price, pos.entry_price);
+    }
+
+    // ── update_price ───────────────────────────────────────────────────────
+
+    #[test]
+    fn update_price_tracks_pnl_and_watermark() {
+        let mut mgr = PositionManager::new(test_config());
+        let pos = open_one_position(&mut mgr);
+
+        // Price goes up 50 %
+        mgr.update_price(&pos.mint, dec!(1.50));
+        let updated = mgr.open_positions();
+        let p = updated[0];
+
+        assert_eq!(p.current_price, dec!(1.50));
+        assert_eq!(p.highest_price, dec!(1.50));
+        // pnl_pct = (1.50 - 1.00) / 1.00 * 100 = 50
+        assert_eq!(p.pnl_pct, dec!(50));
+    }
+
+    #[test]
+    fn update_price_no_lower_high_on_pullback() {
+        let mut mgr = PositionManager::new(test_config());
+        let pos = open_one_position(&mut mgr);
+
+        // Pump to peak
+        mgr.update_price(&pos.mint, dec!(2.00));
+        // Pull back
+        mgr.update_price(&pos.mint, dec!(1.60));
+
+        let updated = mgr.open_positions();
+        let p = updated[0];
+        assert_eq!(
+            p.highest_price,
+            dec!(2.00),
+            "highest_price must not decrease"
+        );
+        assert_eq!(p.current_price, dec!(1.60));
+    }
+
+    // ── check_exits — trailing stop ────────────────────────────────────────
+
+    #[test]
+    fn trailing_stop_triggers() {
+        let mut mgr = PositionManager::new(test_config());
+        let pos = open_one_position(&mut mgr);
+
+        // Peak at 2.00
+        mgr.update_price(&pos.mint, dec!(2.00));
+
+        // Price drops 20% from peak: 2.00 * (1 - 0.20) = 1.60
+        // trailing_stop_pct = 15, threshold = 2.00 * 0.85 = 1.70
+        // 1.60 < 1.70 => should trigger
+        mgr.update_price(&pos.mint, dec!(1.60));
+
+        let exits = mgr.check_exits();
+        assert_eq!(exits.len(), 1);
+        assert_eq!(exits[0].1, PositionStatus::TrailingStopHit);
+    }
+
+    #[test]
+    fn trailing_stop_no_trigger_above_threshold() {
+        let mut mgr = PositionManager::new(test_config());
+        let pos = open_one_position(&mut mgr);
+
+        // Peak at 2.00
+        mgr.update_price(&pos.mint, dec!(2.00));
+
+        // Price drops to 1.75 — still above threshold (2.00 * 0.85 = 1.70)
+        mgr.update_price(&pos.mint, dec!(1.75));
+
+        let exits = mgr.check_exits();
+        assert!(
+            exits.is_empty(),
+            "trailing stop should not trigger above threshold"
+        );
+    }
+
+    // ── check_exits — take profit ─────────────────────────────────────────
+
+    #[test]
+    fn take_profit_triggers() {
+        let mut mgr = PositionManager::new(test_config());
+        let pos = open_one_position(&mut mgr);
+
+        // Exactly 100 % gain
+        mgr.update_price(&pos.mint, dec!(2.00));
+
+        let exits = mgr.check_exits();
+        assert_eq!(exits.len(), 1);
+        assert_eq!(exits[0].1, PositionStatus::TakeProfitHit);
+    }
+
+    // ── check_exits — age expired ──────────────────────────────────────────
+
+    #[test]
+    fn age_expired_triggers() {
+        // Use a 1-hour max age. We'll backdated opened_at by 2 hours via
+        // JSON persistence, which is the only way to inject an old timestamp
+        // without exposing private internals.
+        let config = AlphaConfig {
+            max_position_age_hours: 1,
+            ..test_config()
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().to_str().expect("utf8 path").to_string();
+
+        // Open a position, then persist it.
+        let mut mgr = PositionManager::new(config.clone());
+        open_one_position(&mut mgr);
+        mgr.save(&data_dir).expect("save failed");
+
+        // Manually backdate opened_at by 7200 seconds (2 hours) in the JSON.
+        let path = dir.path().join("alpha_positions.json");
+        let json = std::fs::read_to_string(&path).expect("read json");
+        let now = chrono::Utc::now().timestamp();
+        let two_hours_ago = now - 7200;
+        // Replace the "opened_at": <timestamp> field in the JSON.
+        let json = {
+            let mut positions: Vec<serde_json::Value> =
+                serde_json::from_str(&json).expect("parse json");
+            for p in &mut positions {
+                p["opened_at"] = serde_json::Value::Number(two_hours_ago.into());
+            }
+            serde_json::to_string_pretty(&positions).expect("re-serialize")
+        };
+        std::fs::write(&path, json).expect("write backdated json");
+
+        // Reload into a fresh manager and verify age expiry triggers.
+        let mut mgr2 = PositionManager::new(config);
+        mgr2.load(&data_dir).expect("load failed");
+
+        let exits = mgr2.check_exits();
+        assert_eq!(exits.len(), 1, "expected exactly one age-expired exit");
+        assert_eq!(exits[0].1, PositionStatus::AgeExpired);
+    }
+
+    // ── available_budget ──────────────────────────────────────────────────
+
+    #[test]
+    fn available_budget_decreases() {
+        let mut mgr = PositionManager::new(test_config());
+        let initial = mgr.available_budget();
+        assert_eq!(initial, dec!(20.00));
+
+        // Open a $5 position
+        open_one_position(&mut mgr);
+        assert_eq!(mgr.available_budget(), dec!(15.00));
+
+        // Open another $5 position with a different mint
+        mgr.open_position(
+            "MINT_B".to_string(),
+            "BBB".to_string(),
+            dec!(1.00),
+            dec!(5.00),
+            dec!(5.0),
+        );
+        assert_eq!(mgr.available_budget(), dec!(10.00));
+    }
+
+    // ── close_position ────────────────────────────────────────────────────
+
+    #[test]
+    fn close_position_changes_status() {
+        let mut mgr = PositionManager::new(test_config());
+        let pos = open_one_position(&mut mgr);
+
+        assert_eq!(mgr.open_positions().len(), 1);
+
+        mgr.close_position(&pos.id, PositionStatus::ManualClose);
+
+        assert_eq!(
+            mgr.open_positions().len(),
+            0,
+            "closed position must not appear in open_positions()"
+        );
+    }
+
+    // ── save / load round-trip ─────────────────────────────────────────────
+
+    #[test]
+    fn save_load_round_trip() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let data_dir = dir.path().to_str().expect("utf8 path").to_string();
+
+        let mut mgr = PositionManager::new(test_config());
+        let pos = open_one_position(&mut mgr);
+
+        mgr.save(&data_dir).expect("save failed");
+
+        // Load into a fresh manager
+        let mut mgr2 = PositionManager::new(test_config());
+        mgr2.load(&data_dir).expect("load failed");
+
+        let loaded = mgr2.open_positions();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, pos.id);
+        assert_eq!(loaded[0].mint, pos.mint);
+        assert_eq!(loaded[0].entry_price, pos.entry_price);
+        assert_eq!(loaded[0].entry_amount_usd, pos.entry_amount_usd);
+        assert_eq!(loaded[0].status, PositionStatus::Open);
+    }
+
+    // ── summary ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn summary_calculates_win_rate() {
+        let mut mgr = PositionManager::new(test_config());
+
+        // Open two positions at $1.00
+        let p1 = mgr.open_position(
+            "MINT_WIN".to_string(),
+            "WIN".to_string(),
+            dec!(1.00),
+            dec!(5.00),
+            dec!(5.0),
+        );
+        let p2 = mgr.open_position(
+            "MINT_LOSE".to_string(),
+            "LOSE".to_string(),
+            dec!(1.00),
+            dec!(5.00),
+            dec!(5.0),
+        );
+
+        // Winner: price went up
+        mgr.update_price(&p1.mint, dec!(1.50));
+        mgr.close_position(&p1.id, PositionStatus::TakeProfitHit);
+
+        // Loser: price went down
+        mgr.update_price(&p2.mint, dec!(0.80));
+        mgr.close_position(&p2.id, PositionStatus::TrailingStopHit);
+
+        let (_pnl, open_count, closed_count, win_rate) = mgr.summary();
+        assert_eq!(open_count, 0);
+        assert_eq!(closed_count, 2);
+        // 1 winner out of 2 closed = 0.5
+        assert!(
+            (win_rate - 0.5_f64).abs() < f64::EPSILON,
+            "expected win_rate 0.5, got {win_rate}"
+        );
+    }
+}

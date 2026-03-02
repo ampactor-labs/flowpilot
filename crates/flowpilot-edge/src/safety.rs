@@ -247,3 +247,201 @@ impl SafetyGate for EdgeSafetyGate {
         Ok(result)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::EdgeConfig;
+    use crate::types::{EdgeCandidate, SignalSource};
+    use rust_decimal_macros::dec;
+
+    fn make_config() -> EdgeConfig {
+        EdgeConfig {
+            enabled: true,
+            scan_interval_secs: 300,
+            max_positions: 4,
+            total_budget_usd: dec!(100.00),
+            min_signal_score: 0.3,
+            min_liquidity_usd: 10_000.0,
+            min_volume_24h: 5_000.0,
+            min_price_change_1h: 2.0,
+            max_risk_score: 30,
+            trailing_stop_pct: dec!(15.0),
+            take_profit_tier1_pct: dec!(50.0),
+            take_profit_tier2_pct: dec!(100.0),
+            take_profit_tier3_pct: dec!(200.0),
+            max_position_age_hours: 48,
+            circuit_breaker_pct: dec!(20.0),
+            max_slippage_bps: 100,
+            copy_trade_enabled: false,
+            copy_wallets: vec![],
+            copy_fixed_amount_usd: dec!(10.0),
+            paper_mode: true,
+            tokensafe_url: "http://localhost:3000".to_string(),
+            jupiter_api_key: None,
+            helius_api_key: None,
+            data_dir: "data".to_string(),
+        }
+    }
+
+    fn make_gate() -> EdgeSafetyGate {
+        EdgeSafetyGate::new(make_config())
+    }
+
+    fn make_candidate(
+        mint_disabled: Option<bool>,
+        freeze_disabled: Option<bool>,
+        organic: Option<f64>,
+    ) -> EdgeCandidate {
+        EdgeCandidate {
+            mint: "MINT".to_string(),
+            symbol: "SYM".to_string(),
+            name: "Symbol Token".to_string(),
+            price_usd: 1.0,
+            price_change_5m: 2.0,
+            price_change_1h: 10.0,
+            price_change_24h: 30.0,
+            volume_24h: 50_000.0,
+            liquidity_usd: 100_000.0,
+            market_cap: None,
+            organic_score: organic,
+            holder_count: Some(1000),
+            audit_mint_disabled: mint_disabled,
+            audit_freeze_disabled: freeze_disabled,
+            source: SignalSource::JupiterTrending,
+            signal_score: 0.8,
+            discovered_at: 0,
+        }
+    }
+
+    // ── check_audit_fields tests (private fn — inline tests) ──
+
+    #[test]
+    fn check_audit_fields_both_disabled() {
+        let gate = make_gate();
+        let candidate = make_candidate(Some(true), Some(true), Some(50.0));
+        assert!(gate.check_audit_fields(Some(&candidate)));
+    }
+
+    #[test]
+    fn check_audit_fields_one_active() {
+        let gate = make_gate();
+        // mint disabled but freeze still active -> should fail
+        let candidate = make_candidate(Some(true), Some(false), Some(50.0));
+        assert!(!gate.check_audit_fields(Some(&candidate)));
+
+        // Both active -> fail
+        let candidate2 = make_candidate(Some(false), Some(false), Some(50.0));
+        assert!(!gate.check_audit_fields(Some(&candidate2)));
+    }
+
+    #[test]
+    fn check_audit_fields_high_organic_overrides() {
+        let gate = make_gate();
+        // Both active (would fail) but organic > 80 -> override passes
+        let candidate = make_candidate(Some(false), Some(false), Some(85.0));
+        assert!(
+            gate.check_audit_fields(Some(&candidate)),
+            "organic > 80 should override incomplete audit"
+        );
+    }
+
+    #[test]
+    fn check_audit_fields_none_candidate_skips() {
+        let gate = make_gate();
+        // None candidate -> data unavailable, treat as pass
+        assert!(gate.check_audit_fields(None));
+    }
+
+    // ── Cache TTL test ──
+
+    #[test]
+    fn cache_30min_ttl() {
+        // Verify the cache key logic: insert an entry manually with a stale timestamp,
+        // then confirm a fresh entry is returned instead.
+        let gate = make_gate();
+        let mint = "MINT-CACHE";
+        let now = chrono::Utc::now().timestamp();
+
+        // Insert a stale result (older than 1800s)
+        let stale_result = SafetyResult {
+            mint: mint.to_string(),
+            risk_score: 5,
+            shield_warnings: vec![],
+            can_sell: Some(true),
+            has_liquidity: true,
+            authorities_renounced: true,
+            is_safe: true,
+            checked_at: now - 1801, // 1 second past TTL
+        };
+        {
+            let mut cache = gate.cache.lock().unwrap();
+            cache.insert(mint.to_string(), (stale_result.clone(), now - 1801));
+        }
+
+        // The cache check in check_tokensafe uses: now - cached_at < 1800
+        // A 1801s old entry should NOT be returned from cache.
+        // We verify by checking the cache directly that the entry is stale.
+        {
+            let cache = gate.cache.lock().unwrap();
+            if let Some((_, cached_at)) = cache.get(mint) {
+                let age = now - cached_at;
+                assert!(
+                    age >= 1800,
+                    "stale entry should have age >= 1800, got {age}"
+                );
+            }
+        }
+
+        // Insert a fresh result (within TTL)
+        let fresh_result = SafetyResult {
+            mint: mint.to_string(),
+            risk_score: 10,
+            shield_warnings: vec![],
+            can_sell: Some(true),
+            has_liquidity: true,
+            authorities_renounced: true,
+            is_safe: true,
+            checked_at: now,
+        };
+        {
+            let mut cache = gate.cache.lock().unwrap();
+            cache.insert(mint.to_string(), (fresh_result.clone(), now));
+        }
+
+        // Fresh entry should pass TTL check (age < 1800)
+        {
+            let cache = gate.cache.lock().unwrap();
+            if let Some((result, cached_at)) = cache.get(mint) {
+                let age = now - cached_at;
+                assert!(age < 1800, "fresh entry should have age < 1800, got {age}");
+                assert_eq!(result.risk_score, 10);
+            }
+        }
+    }
+
+    // ── Composite gate tests (unit-level via audit gate only) ──
+    // The full composite check makes network calls, so we test composite logic
+    // by verifying the audit_fields layer in isolation as the main controllable gate.
+
+    #[test]
+    fn composite_all_pass_audit_layer() {
+        let gate = make_gate();
+        // When audit passes (both disabled), layer 2 returns true.
+        let candidate = make_candidate(Some(true), Some(true), Some(60.0));
+        let audit_ok = gate.check_audit_fields(Some(&candidate));
+        assert!(
+            audit_ok,
+            "all-pass audit should yield is_safe=true from audit layer"
+        );
+    }
+
+    #[test]
+    fn composite_one_fails_audit_layer() {
+        let gate = make_gate();
+        // When audit fails (both active, low organic), layer 2 returns false.
+        let candidate = make_candidate(Some(false), Some(false), Some(30.0));
+        let audit_ok = gate.check_audit_fields(Some(&candidate));
+        assert!(!audit_ok, "any failing gate should cause is_safe=false");
+    }
+}

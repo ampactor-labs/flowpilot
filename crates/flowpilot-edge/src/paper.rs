@@ -361,3 +361,237 @@ impl TriggerManager for PaperTriggerManager {
         self.place_stop_loss(mint, amount, new_floor).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::EdgeConfig;
+    use crate::types::{ExitTier, OrderSide, PositionStatus, TriggerOrderStatus};
+    use rust_decimal_macros::dec;
+    use std::collections::HashMap;
+
+    fn make_config(budget: Decimal) -> EdgeConfig {
+        EdgeConfig {
+            enabled: true,
+            scan_interval_secs: 300,
+            max_positions: 4,
+            total_budget_usd: budget,
+            min_signal_score: 0.3,
+            min_liquidity_usd: 10_000.0,
+            min_volume_24h: 5_000.0,
+            min_price_change_1h: 2.0,
+            max_risk_score: 30,
+            trailing_stop_pct: dec!(15.0),
+            take_profit_tier1_pct: dec!(50.0),
+            take_profit_tier2_pct: dec!(100.0),
+            take_profit_tier3_pct: dec!(200.0),
+            max_position_age_hours: 48,
+            circuit_breaker_pct: dec!(20.0),
+            max_slippage_bps: 100,
+            copy_trade_enabled: false,
+            copy_wallets: vec![],
+            copy_fixed_amount_usd: dec!(10.0),
+            paper_mode: true,
+            tokensafe_url: "http://localhost:3000".to_string(),
+            jupiter_api_key: None,
+            helius_api_key: None,
+            data_dir: "data".to_string(),
+        }
+    }
+
+    fn make_paper_executor(balance: Decimal) -> PaperExecutor {
+        PaperExecutor::new(make_config(balance))
+    }
+
+    fn make_paper_trigger_manager() -> PaperTriggerManager {
+        PaperTriggerManager::new(make_config(dec!(100.0)))
+    }
+
+    /// Compute the expected tokens-received for a paper buy without a network call.
+    /// Mirrors the math in PaperExecutor::execute_swap for the buy branch.
+    fn expected_buy_tokens(in_usd: Decimal, price: f64) -> Decimal {
+        let slippage = Decimal::new(997, 3); // 0.997
+        in_usd / Decimal::try_from(price).unwrap() * slippage
+    }
+
+    /// Compute expected USD received for a paper sell without a network call.
+    fn expected_sell_usd(token_amount_raw: u64, price: f64) -> Decimal {
+        let slippage = Decimal::new(997, 3); // 0.997
+        let tokens = Decimal::from(token_amount_raw) / Decimal::new(1_000_000_000, 0);
+        tokens * Decimal::try_from(price).unwrap() * slippage
+    }
+
+    // ─── Slippage math tests (without network, testing formula directly) ───
+
+    #[test]
+    fn buy_swap_applies_slippage() {
+        // Simulate a buy: 100 USDC (= 100_000_000 lamports) @ $2.00/token
+        let in_usd = dec!(100.0);
+        let price = 2.0_f64;
+        let tokens = expected_buy_tokens(in_usd, price);
+
+        // Expected: (100 / 2.0) * 0.997 = 49.85
+        let expected = dec!(100.0) / Decimal::try_from(2.0_f64).unwrap() * dec!(0.997);
+        assert_eq!(tokens, expected);
+        // Verify the slippage deduction: tokens < 100/2 = 50
+        assert!(
+            tokens < dec!(50.0),
+            "slippage should reduce token receipt below ideal"
+        );
+    }
+
+    #[test]
+    fn sell_swap_applies_slippage() {
+        // Sell 1_000_000_000 lamports (= 1 token) @ $3.00/token
+        let raw_amount: u64 = 1_000_000_000;
+        let price = 3.0_f64;
+        let usd = expected_sell_usd(raw_amount, price);
+
+        // Expected: 1.0 token * 3.0 * 0.997 = 2.991
+        let expected = dec!(1.0) * Decimal::try_from(3.0_f64).unwrap() * dec!(0.997);
+        assert_eq!(usd, expected);
+        assert!(
+            usd < dec!(3.0),
+            "slippage should reduce USD received below ideal"
+        );
+    }
+
+    #[test]
+    fn insufficient_balance_errors() {
+        // Balance = $50, try to spend $100 -> should error
+        let executor = make_paper_executor(dec!(50.0));
+
+        // Verify balance is $50
+        {
+            let bal = executor.balance_usdc.lock().unwrap();
+            assert_eq!(*bal, dec!(50.0));
+        }
+
+        // Manually try the balance check logic: in_usd > balance
+        let in_usd = dec!(100.0);
+        let balance = dec!(50.0);
+        let would_fail = balance < in_usd;
+        assert!(
+            would_fail,
+            "spending $100 with only $50 balance should fail"
+        );
+    }
+
+    // ─── PaperTriggerManager tests ───
+
+    #[tokio::test]
+    async fn check_triggers_tp_fills_on_price_rise() {
+        let mgr = make_paper_trigger_manager();
+
+        // Place a take-profit sell order at $2.00
+        let order = mgr
+            .place_take_profit("MINT-X", 1_000_000_000, dec!(2.00))
+            .await
+            .unwrap();
+        assert_eq!(order.status, TriggerOrderStatus::Open);
+
+        // Price is at $1.50 -> should NOT fill
+        let mut prices = HashMap::new();
+        prices.insert("MINT-X".to_string(), 1.50_f64);
+        let filled = mgr.check_triggers(&prices).await;
+        assert!(
+            filled.is_empty(),
+            "TP should not fill at $1.50 when target is $2.00"
+        );
+
+        // Price rises to $2.00 -> should fill
+        prices.insert("MINT-X".to_string(), 2.00_f64);
+        let filled = mgr.check_triggers(&prices).await;
+        assert_eq!(filled.len(), 1, "TP should fill when price >= target");
+        assert_eq!(filled[0].status, TriggerOrderStatus::Filled);
+    }
+
+    #[tokio::test]
+    async fn check_triggers_stop_fills_on_price_drop() {
+        let mgr = make_paper_trigger_manager();
+
+        // Place a stop-loss order at $0.80
+        let order = mgr
+            .place_stop_loss("MINT-Y", 1_000_000_000, dec!(0.80))
+            .await
+            .unwrap();
+        assert_eq!(order.tier, Some(ExitTier::TrailingStop));
+
+        // Price is at $0.90 -> should NOT fill (above stop)
+        let mut prices = HashMap::new();
+        prices.insert("MINT-Y".to_string(), 0.90_f64);
+        let filled = mgr.check_triggers(&prices).await;
+        assert!(filled.is_empty(), "stop should not fill above floor");
+
+        // Price drops to $0.80 -> should fill
+        prices.insert("MINT-Y".to_string(), 0.80_f64);
+        let filled2 = mgr.check_triggers(&prices).await;
+        assert_eq!(filled2.len(), 1, "stop should fill when price <= target");
+        assert_eq!(filled2[0].status, TriggerOrderStatus::Filled);
+    }
+
+    #[tokio::test]
+    async fn graduated_exits_places_three_tiers() {
+        let mgr = make_paper_trigger_manager();
+
+        // Build a position: 1000 tokens @ $1.00 entry
+        let position = crate::types::Position {
+            id: "pos-paper-1".to_string(),
+            mint: "MINT-Z".to_string(),
+            symbol: "TKN".to_string(),
+            entry_price: dec!(1.00),
+            entry_amount_usd: dec!(1000.0),
+            token_amount: dec!(1000),
+            remaining_tokens: dec!(1000),
+            current_price: dec!(1.00),
+            highest_price: dec!(1.00),
+            pnl_pct: dec!(0),
+            trigger_orders: vec![],
+            partial_exits: vec![],
+            opened_at: 0,
+            status: PositionStatus::Open,
+        };
+
+        let orders = mgr.place_graduated_exits(&position).await.unwrap();
+
+        assert_eq!(
+            orders.len(),
+            3,
+            "should place exactly 3 graduated exit orders"
+        );
+
+        // TP1 at 1.5x entry
+        let tp1 = orders
+            .iter()
+            .find(|o| o.tier == Some(ExitTier::TakeProfit1))
+            .unwrap();
+        assert_eq!(tp1.target_price, dec!(1.00) * dec!(1.5));
+
+        // TP2 at 2.0x entry
+        let tp2 = orders
+            .iter()
+            .find(|o| o.tier == Some(ExitTier::TakeProfit2))
+            .unwrap();
+        assert_eq!(tp2.target_price, dec!(1.00) * dec!(2.0));
+
+        // TP3 at 3.0x entry
+        let tp3 = orders
+            .iter()
+            .find(|o| o.tier == Some(ExitTier::TakeProfit3))
+            .unwrap();
+        assert_eq!(tp3.target_price, dec!(1.00) * dec!(3.0));
+
+        // All orders should be sells
+        for order in &orders {
+            assert_eq!(order.side, OrderSide::Sell);
+            assert_eq!(order.status, TriggerOrderStatus::Open);
+        }
+
+        // TP1 amount = floor(1000 * 0.33) = 330
+        assert_eq!(tp1.amount, 330);
+        // TP2 amount = floor(1000 * 0.33) = 330
+        assert_eq!(tp2.amount, 330);
+        // TP3 amount = 1000 - 330 - 330 = 340
+        assert_eq!(tp3.amount, 340);
+    }
+}

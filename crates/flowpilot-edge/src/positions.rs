@@ -329,3 +329,377 @@ impl EdgePositionManager {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::EdgeConfig;
+    use rust_decimal_macros::dec;
+    use tempfile::TempDir;
+
+    fn make_config(max_positions: usize, tmp_dir: &TempDir) -> EdgeConfig {
+        EdgeConfig {
+            enabled: true,
+            scan_interval_secs: 300,
+            max_positions,
+            total_budget_usd: dec!(100.00),
+            min_signal_score: 0.3,
+            min_liquidity_usd: 10_000.0,
+            min_volume_24h: 5_000.0,
+            min_price_change_1h: 2.0,
+            max_risk_score: 30,
+            trailing_stop_pct: dec!(15.0),
+            take_profit_tier1_pct: dec!(50.0),
+            take_profit_tier2_pct: dec!(100.0),
+            take_profit_tier3_pct: dec!(200.0),
+            max_position_age_hours: 48,
+            circuit_breaker_pct: dec!(20.0),
+            max_slippage_bps: 100,
+            copy_trade_enabled: false,
+            copy_wallets: vec![],
+            copy_fixed_amount_usd: dec!(10.0),
+            paper_mode: true,
+            tokensafe_url: "http://localhost:3000".to_string(),
+            jupiter_api_key: None,
+            helius_api_key: None,
+            data_dir: tmp_dir.path().to_str().unwrap().to_string(),
+        }
+    }
+
+    fn make_trigger_order(
+        order_id: &str,
+        tier: ExitTier,
+        amount: u64,
+        target_price: Decimal,
+    ) -> TriggerOrder {
+        TriggerOrder {
+            order_id: order_id.to_string(),
+            mint: "MINT-A".to_string(),
+            side: crate::types::OrderSide::Sell,
+            amount,
+            target_price,
+            status: TriggerOrderStatus::Open,
+            tier: Some(tier),
+            created_at: 0,
+        }
+    }
+
+    #[test]
+    fn open_position_with_triggers() {
+        let tmp = TempDir::new().unwrap();
+        let mut mgr = EdgePositionManager::new(make_config(4, &tmp));
+
+        let orders = vec![
+            make_trigger_order("ORD-1", ExitTier::TakeProfit1, 330, dec!(1.50)),
+            make_trigger_order("ORD-2", ExitTier::TrailingStop, 1000, dec!(0.85)),
+        ];
+        let pos = mgr.open_position(
+            "MINT-A".to_string(),
+            "TKN".to_string(),
+            dec!(1.00),
+            dec!(100.00),
+            dec!(1000),
+            orders.clone(),
+        );
+
+        assert_eq!(pos.trigger_orders.len(), 2);
+        assert_eq!(pos.remaining_tokens, dec!(1000));
+        assert_eq!(pos.status, PositionStatus::Open);
+        assert_eq!(mgr.open_count(), 1);
+    }
+
+    #[test]
+    fn update_price_open_and_partially_exited() {
+        let tmp = TempDir::new().unwrap();
+        let mut mgr = EdgePositionManager::new(make_config(4, &tmp));
+
+        // Open position
+        let pos = mgr.open_position(
+            "MINT-B".to_string(),
+            "TKN".to_string(),
+            dec!(1.00),
+            dec!(100.00),
+            dec!(1000),
+            vec![],
+        );
+        let id = pos.id.clone();
+
+        // Update price while Open
+        mgr.update_price("MINT-B", dec!(1.50));
+        let updated = mgr.open_positions();
+        assert_eq!(updated[0].current_price, dec!(1.50));
+        assert_eq!(updated[0].highest_price, dec!(1.50));
+
+        // Transition to PartiallyExited by recording a fill
+        drop(updated);
+        // Add a trigger order first so record_trigger_fill can find it
+        {
+            let pos_mut = mgr.positions.iter_mut().find(|p| p.id == id).unwrap();
+            pos_mut.trigger_orders.push(make_trigger_order(
+                "ORD-X",
+                ExitTier::TakeProfit1,
+                333,
+                dec!(1.50),
+            ));
+        }
+        mgr.record_trigger_fill(&id, "ORD-X", dec!(499.50), "SIG".to_string());
+
+        // Update price while PartiallyExited
+        mgr.update_price("MINT-B", dec!(2.00));
+        let open = mgr.open_positions();
+        assert_eq!(open[0].current_price, dec!(2.00));
+        assert_eq!(open[0].highest_price, dec!(2.00));
+    }
+
+    #[test]
+    fn record_trigger_fill_reduces_remaining() {
+        let tmp = TempDir::new().unwrap();
+        let mut mgr = EdgePositionManager::new(make_config(4, &tmp));
+
+        let pos = mgr.open_position(
+            "MINT-C".to_string(),
+            "TKN".to_string(),
+            dec!(1.00),
+            dec!(100.00),
+            dec!(1000),
+            vec![make_trigger_order(
+                "ORD-1",
+                ExitTier::TakeProfit1,
+                333,
+                dec!(1.50),
+            )],
+        );
+        let id = pos.id.clone();
+
+        mgr.record_trigger_fill(&id, "ORD-1", dec!(499.50), "SIG-A".to_string());
+
+        let pos_ref = mgr.open_positions();
+        let p = pos_ref.iter().find(|p| p.id == id).unwrap();
+        // 1000 - 333 = 667
+        assert_eq!(p.remaining_tokens, dec!(1000) - dec!(333));
+        assert_eq!(p.partial_exits.len(), 1);
+        assert_eq!(p.status, PositionStatus::PartiallyExited);
+    }
+
+    #[test]
+    fn record_trigger_fill_all_closes_position() {
+        let tmp = TempDir::new().unwrap();
+        let mut mgr = EdgePositionManager::new(make_config(4, &tmp));
+
+        // Position with token_amount = 1000, single order selling all 1000
+        let pos = mgr.open_position(
+            "MINT-D".to_string(),
+            "TKN".to_string(),
+            dec!(1.00),
+            dec!(100.00),
+            dec!(1000),
+            vec![make_trigger_order(
+                "ORD-FINAL",
+                ExitTier::TakeProfit3,
+                1000,
+                dec!(3.00),
+            )],
+        );
+        let id = pos.id.clone();
+
+        mgr.record_trigger_fill(&id, "ORD-FINAL", dec!(3000.00), "SIG-FINAL".to_string());
+
+        // Should be closed now
+        assert_eq!(mgr.open_count(), 0);
+        let all = &mgr.positions;
+        let p = all.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(p.status, PositionStatus::Closed(CloseReason::TakeProfit));
+    }
+
+    #[test]
+    fn should_update_trailing_stop_new_high() {
+        let tmp = TempDir::new().unwrap();
+        let mut mgr = EdgePositionManager::new(make_config(4, &tmp));
+
+        // trailing_stop_pct = 15.0, so floor = highest * 0.85
+        // If highest_price = 2.00, current floor should be 1.70
+        // We'll place stop at 1.50 (below 1.70), so new floor is higher -> update
+        let pos = mgr.open_position(
+            "MINT-E".to_string(),
+            "TKN".to_string(),
+            dec!(1.00),
+            dec!(100.00),
+            dec!(1000),
+            vec![make_trigger_order(
+                "STOP-1",
+                ExitTier::TrailingStop,
+                1000,
+                dec!(1.50),
+            )],
+        );
+        let id = pos.id.clone();
+
+        // Simulate new high
+        mgr.update_price("MINT-E", dec!(2.00));
+
+        let result = mgr.should_update_trailing_stop(&id);
+        assert!(
+            result.is_some(),
+            "should want to update trailing stop after new high"
+        );
+        let (new_floor, old_id) = result.unwrap();
+        assert_eq!(old_id, "STOP-1");
+        // new_floor = 2.00 * (1 - 15/100) = 2.00 * 0.85 = 1.70
+        assert_eq!(
+            new_floor,
+            dec!(2.00) * (Decimal::ONE - dec!(15.0) / dec!(100))
+        );
+    }
+
+    #[test]
+    fn should_update_trailing_stop_no_new_high() {
+        let tmp = TempDir::new().unwrap();
+        let mut mgr = EdgePositionManager::new(make_config(4, &tmp));
+
+        // Place stop at 0.85 (= 1.00 * 0.85), which is already the floor for entry=1.00
+        let pos = mgr.open_position(
+            "MINT-F".to_string(),
+            "TKN".to_string(),
+            dec!(1.00),
+            dec!(100.00),
+            dec!(1000),
+            vec![make_trigger_order(
+                "STOP-2",
+                ExitTier::TrailingStop,
+                1000,
+                dec!(0.85),
+            )],
+        );
+        let id = pos.id.clone();
+
+        // Price went DOWN — no new high, floor stays same
+        mgr.update_price("MINT-F", dec!(0.90));
+
+        let result = mgr.should_update_trailing_stop(&id);
+        // highest_price is still 1.00 (entry), new_floor = 1.00 * 0.85 = 0.85
+        // current floor is also 0.85 -> no update needed
+        assert!(
+            result.is_none(),
+            "should NOT update when no new high was made"
+        );
+    }
+
+    #[test]
+    fn calculate_position_size_divides_evenly() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = EdgePositionManager::new(make_config(4, &tmp));
+
+        // No open positions: 4 slots, $100 available -> $25 each
+        let size = mgr.calculate_position_size(dec!(100.00));
+        assert_eq!(size, dec!(25.00));
+    }
+
+    #[test]
+    fn calculate_position_size_zero_when_full() {
+        let tmp = TempDir::new().unwrap();
+        let mut mgr = EdgePositionManager::new(make_config(2, &tmp));
+
+        // Fill both slots
+        mgr.open_position(
+            "MINT-G1".to_string(),
+            "T1".to_string(),
+            dec!(1.0),
+            dec!(50.0),
+            dec!(50),
+            vec![],
+        );
+        mgr.open_position(
+            "MINT-G2".to_string(),
+            "T2".to_string(),
+            dec!(1.0),
+            dec!(50.0),
+            dec!(50),
+            vec![],
+        );
+
+        assert_eq!(mgr.open_count(), 2);
+        let size = mgr.calculate_position_size(dec!(100.00));
+        assert_eq!(size, Decimal::ZERO);
+    }
+
+    #[test]
+    fn estimate_portfolio_value() {
+        let tmp = TempDir::new().unwrap();
+        let mut mgr = EdgePositionManager::new(make_config(4, &tmp));
+
+        // Position 1: 500 tokens @ $2.00 = $1000
+        mgr.open_position(
+            "MINT-H1".to_string(),
+            "T1".to_string(),
+            dec!(2.00),
+            dec!(1000.0),
+            dec!(500),
+            vec![],
+        );
+        // Position 2: 200 tokens @ $5.00 = $1000
+        mgr.open_position(
+            "MINT-H2".to_string(),
+            "T2".to_string(),
+            dec!(5.00),
+            dec!(1000.0),
+            dec!(200),
+            vec![],
+        );
+
+        let value = mgr.estimate_portfolio_value();
+        // current_price defaults to entry_price
+        // 500*2.00 + 200*5.00 = 1000 + 1000 = 2000
+        assert_eq!(value, dec!(2000.0));
+    }
+
+    #[test]
+    fn save_load_round_trip() {
+        let tmp = TempDir::new().unwrap();
+        let mut mgr = EdgePositionManager::new(make_config(4, &tmp));
+
+        // Open a position with nested structure
+        let orders = vec![
+            make_trigger_order("ORD-TP1", ExitTier::TakeProfit1, 333, dec!(1.50)),
+            make_trigger_order("ORD-STOP", ExitTier::TrailingStop, 1000, dec!(0.85)),
+        ];
+        let pos = mgr.open_position(
+            "MINT-I".to_string(),
+            "TKN-I".to_string(),
+            dec!(1.00),
+            dec!(100.00),
+            dec!(1000),
+            orders,
+        );
+        let pos_id = pos.id.clone();
+
+        // Add a partial exit
+        {
+            let p = mgr.positions.iter_mut().find(|p| p.id == pos_id).unwrap();
+            p.partial_exits.push(PartialExit {
+                tier: ExitTier::TakeProfit1,
+                amount_sold: dec!(333),
+                usd_received: dec!(499.50),
+                signature: "SIG-RT".to_string(),
+                timestamp: 1_700_001_000,
+            });
+            p.status = PositionStatus::PartiallyExited;
+        }
+
+        // Save to disk
+        mgr.save().expect("save should succeed");
+
+        // Load into a new manager
+        let mut mgr2 = EdgePositionManager::new(make_config(4, &tmp));
+        mgr2.load().expect("load should succeed");
+
+        assert_eq!(mgr2.positions.len(), 1);
+        let loaded = &mgr2.positions[0];
+        assert_eq!(loaded.id, pos_id);
+        assert_eq!(loaded.mint, "MINT-I");
+        assert_eq!(loaded.entry_price, dec!(1.00));
+        assert_eq!(loaded.trigger_orders.len(), 2);
+        assert_eq!(loaded.partial_exits.len(), 1);
+        assert_eq!(loaded.partial_exits[0].usd_received, dec!(499.50));
+        assert_eq!(loaded.status, PositionStatus::PartiallyExited);
+    }
+}
