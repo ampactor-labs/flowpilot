@@ -118,6 +118,7 @@ impl CopyTrader {
                                 },
                                 signal_score: 0.0,
                                 discovered_at: now,
+                                decimals: 9,
                             });
 
                             info!(

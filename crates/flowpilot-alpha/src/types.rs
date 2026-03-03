@@ -33,6 +33,9 @@ pub struct TokenCandidate {
     pub market_cap: Option<f64>,
     /// Jupiter organic score (filters bot/wash trading). Higher = more organic.
     pub organic_score: Option<f64>,
+    /// Token decimals (e.g., 9 for most SPL tokens, 6 for USDC).
+    #[serde(default = "default_nine")]
+    pub decimals: u8,
     /// Which data source discovered this token.
     pub source: SignalSource,
     /// Unix timestamp when discovered.
@@ -52,6 +55,11 @@ pub enum SignalSource {
     JupiterRecent,
     /// DexScreener — tokens with active boosts (paid promotion).
     DexScreenerBoosted,
+}
+
+/// Default token decimals for serde backward compatibility.
+fn default_nine() -> u8 {
+    9
 }
 
 // ── Safety types ──
@@ -96,6 +104,9 @@ pub struct Position {
     pub entry_amount_usd: Decimal,
     /// Number of tokens received.
     pub token_amount: Decimal,
+    /// Token decimals for raw <-> human unit conversion.
+    #[serde(default = "default_nine")]
+    pub token_decimals: u8,
     /// Current price in USD.
     pub current_price: Decimal,
     /// Highest price seen since entry.
@@ -174,6 +185,7 @@ mod tests {
             liquidity_usd: 50_000.0,
             market_cap: Some(1_000_000.0),
             organic_score: Some(72.5),
+            decimals: 9,
             source: SignalSource::JupiterTrending,
             discovered_at: 1_700_000_000,
         }
@@ -187,6 +199,7 @@ mod tests {
             entry_price: dec!(1.00),
             entry_amount_usd: dec!(5.00),
             token_amount: dec!(5.0),
+            token_decimals: 9,
             current_price: dec!(1.10),
             highest_price: dec!(1.10),
             pnl_pct: dec!(10),

@@ -37,6 +37,7 @@ impl PositionManager {
         entry_price: Decimal,
         amount_usd: Decimal,
         token_amount: Decimal,
+        token_decimals: u8,
     ) -> Position {
         let position = Position {
             id: uuid::Uuid::new_v4().to_string(),
@@ -45,6 +46,7 @@ impl PositionManager {
             entry_price,
             entry_amount_usd: amount_usd,
             token_amount,
+            token_decimals,
             current_price: entry_price,
             highest_price: entry_price,
             pnl_pct: dec!(0),
@@ -221,6 +223,7 @@ mod tests {
             tokensafe_url: "http://localhost:3000".into(),
             jupiter_api_key: None,
             data_dir: "data".into(),
+            tokensafe_enabled: true,
         }
     }
 
@@ -231,6 +234,7 @@ mod tests {
             dec!(1.00),
             dec!(5.00),
             dec!(5.0),
+            9,
         )
     }
 
@@ -401,6 +405,7 @@ mod tests {
             dec!(1.00),
             dec!(5.00),
             dec!(5.0),
+            9,
         );
         assert_eq!(mgr.available_budget(), dec!(10.00));
     }
@@ -461,6 +466,7 @@ mod tests {
             dec!(1.00),
             dec!(5.00),
             dec!(5.0),
+            9,
         );
         let p2 = mgr.open_position(
             "MINT_LOSE".to_string(),
@@ -468,6 +474,7 @@ mod tests {
             dec!(1.00),
             dec!(5.00),
             dec!(5.0),
+            9,
         );
 
         // Winner: price went up

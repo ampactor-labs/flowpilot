@@ -99,6 +99,19 @@ impl TokensafeClient {
 #[async_trait::async_trait]
 impl SafetyGate for TokensafeClient {
     async fn check(&self, mint: &str) -> anyhow::Result<SafetyResult> {
+        if !self.config.tokensafe_enabled {
+            return Ok(SafetyResult {
+                mint: mint.to_string(),
+                risk_score: 0,
+                risk_level: "BYPASSED".to_string(),
+                can_sell: None,
+                has_liquidity: true,
+                authorities_renounced: true,
+                is_safe: true,
+                checked_at: chrono::Utc::now().timestamp(),
+            });
+        }
+
         let now = chrono::Utc::now().timestamp();
 
         // Check cache first.
@@ -191,6 +204,7 @@ mod tests {
             tokensafe_url: "http://localhost:3000".into(),
             jupiter_api_key: None,
             data_dir: "data".into(),
+            tokensafe_enabled: true,
         }
     }
 

@@ -1,3 +1,5 @@
+use std::fmt;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use rust_decimal::Decimal;
@@ -7,14 +9,27 @@ use flowpilot_core::types::{Portfolio, RiskDecision};
 
 /// Circuit breaker: halts all trading when drawdown exceeds a threshold.
 /// Includes a cooldown timer before trading can resume.
-#[derive(Debug)]
+///
+/// Uses interior mutability (`Mutex`) so that `check()` can be called
+/// from `&self` contexts (e.g. `RiskGate::check_order`).
 pub struct CircuitBreaker {
     /// Maximum drawdown percentage before the breaker trips.
     max_drawdown_pct: Decimal,
     /// Cooldown duration after the breaker is tripped.
     cooldown: Duration,
     /// When the breaker was tripped (None if not active).
-    tripped_at: Option<Instant>,
+    tripped_at: Mutex<Option<Instant>>,
+}
+
+impl fmt::Debug for CircuitBreaker {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let tripped = self.tripped_at.lock().unwrap();
+        f.debug_struct("CircuitBreaker")
+            .field("max_drawdown_pct", &self.max_drawdown_pct)
+            .field("cooldown", &self.cooldown)
+            .field("tripped_at", &*tripped)
+            .finish()
+    }
 }
 
 impl CircuitBreaker {
@@ -22,17 +37,19 @@ impl CircuitBreaker {
         Self {
             max_drawdown_pct,
             cooldown: Duration::from_secs(cooldown_secs),
-            tripped_at: None,
+            tripped_at: Mutex::new(None),
         }
     }
 
     /// Check portfolio drawdown against the threshold.
     /// If the breaker is currently active and the cooldown has not elapsed, reject.
     /// If the breaker is not active but drawdown exceeds threshold, trip it.
-    pub fn check(&mut self, portfolio: &Portfolio) -> RiskDecision {
+    pub fn check(&self, portfolio: &Portfolio) -> RiskDecision {
+        let mut tripped_at = self.tripped_at.lock().unwrap();
+
         // If currently tripped, check if cooldown has elapsed
-        if let Some(tripped_at) = self.tripped_at {
-            if tripped_at.elapsed() < self.cooldown {
+        if let Some(tripped) = *tripped_at {
+            if tripped.elapsed() < self.cooldown {
                 return RiskDecision::Rejected {
                     reason: "circuit breaker active: cooldown period",
                 };
@@ -40,10 +57,10 @@ impl CircuitBreaker {
             // Cooldown elapsed - check if drawdown has recovered
             if portfolio.current_drawdown_pct < self.max_drawdown_pct {
                 warn!("circuit breaker reset after cooldown");
-                self.tripped_at = None;
+                *tripped_at = None;
             } else {
                 // Still in drawdown, re-trip
-                self.tripped_at = Some(Instant::now());
+                *tripped_at = Some(Instant::now());
                 return RiskDecision::Rejected {
                     reason: "circuit breaker active: drawdown still exceeds threshold",
                 };
@@ -57,7 +74,7 @@ impl CircuitBreaker {
                 max_drawdown_pct = %self.max_drawdown_pct,
                 "circuit breaker tripped"
             );
-            self.tripped_at = Some(Instant::now());
+            *tripped_at = Some(Instant::now());
             return RiskDecision::Rejected {
                 reason: "circuit breaker tripped: max drawdown exceeded",
             };
@@ -68,15 +85,17 @@ impl CircuitBreaker {
 
     /// Whether the circuit breaker is currently active.
     pub fn is_active(&self) -> bool {
-        match self.tripped_at {
-            Some(tripped_at) => tripped_at.elapsed() < self.cooldown,
+        let tripped_at = self.tripped_at.lock().unwrap();
+        match *tripped_at {
+            Some(tripped) => tripped.elapsed() < self.cooldown,
             None => false,
         }
     }
 
     /// Manually reset the circuit breaker.
-    pub fn reset(&mut self) {
-        self.tripped_at = None;
+    pub fn reset(&self) {
+        let mut tripped_at = self.tripped_at.lock().unwrap();
+        *tripped_at = None;
     }
 
     /// Get the max drawdown threshold.
@@ -98,7 +117,7 @@ mod tests {
 
     #[test]
     fn test_circuit_breaker_not_tripped() {
-        let mut cb = CircuitBreaker::new(dec!(10), 300);
+        let cb = CircuitBreaker::new(dec!(10), 300);
         let portfolio = portfolio_with_drawdown(dec!(5));
         match cb.check(&portfolio) {
             RiskDecision::Approved => {}
@@ -109,7 +128,7 @@ mod tests {
 
     #[test]
     fn test_circuit_breaker_tripped() {
-        let mut cb = CircuitBreaker::new(dec!(10), 300);
+        let cb = CircuitBreaker::new(dec!(10), 300);
         let portfolio = portfolio_with_drawdown(dec!(12));
         match cb.check(&portfolio) {
             RiskDecision::Rejected { reason } => {
@@ -122,7 +141,7 @@ mod tests {
 
     #[test]
     fn test_circuit_breaker_cooldown_active() {
-        let mut cb = CircuitBreaker::new(dec!(10), 300);
+        let cb = CircuitBreaker::new(dec!(10), 300);
         let portfolio = portfolio_with_drawdown(dec!(12));
         cb.check(&portfolio);
 
@@ -138,7 +157,7 @@ mod tests {
 
     #[test]
     fn test_circuit_breaker_reset() {
-        let mut cb = CircuitBreaker::new(dec!(10), 300);
+        let cb = CircuitBreaker::new(dec!(10), 300);
         let portfolio = portfolio_with_drawdown(dec!(12));
         cb.check(&portfolio);
         assert!(cb.is_active());
@@ -155,7 +174,7 @@ mod tests {
 
     #[test]
     fn test_circuit_breaker_zero_cooldown_resets() {
-        let mut cb = CircuitBreaker::new(dec!(10), 0);
+        let cb = CircuitBreaker::new(dec!(10), 0);
         let portfolio = portfolio_with_drawdown(dec!(12));
         cb.check(&portfolio);
 
@@ -172,7 +191,7 @@ mod tests {
 
     #[test]
     fn test_circuit_breaker_exact_threshold() {
-        let mut cb = CircuitBreaker::new(dec!(10), 300);
+        let cb = CircuitBreaker::new(dec!(10), 300);
         let portfolio = portfolio_with_drawdown(dec!(10));
         match cb.check(&portfolio) {
             RiskDecision::Rejected { reason } => {

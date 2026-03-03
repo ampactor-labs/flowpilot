@@ -12,16 +12,22 @@
 //!
 //! USDC is the base currency. Buy = USDC -> token, Sell = token -> USDC.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use chrono::Utc;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal_macros::dec;
+use tokio::sync::RwLock;
 
 use flowpilot_core::error::FlowpilotError;
-use flowpilot_core::traits::Strategy;
-use flowpilot_core::types::{RiskProfile, StrategyState};
+use flowpilot_core::traits::{RiskGate, Strategy};
+use flowpilot_core::types::{
+    NewOrder, OrderSide, OrderType, Portfolio, RiskDecision, RiskProfile, StrategyState, Trade,
+    TradePair,
+};
 
 use crate::config::AlphaConfig;
 use crate::positions::PositionManager;
@@ -34,6 +40,7 @@ pub struct AlphaStrategy {
     safety: Box<dyn SafetyGate>,
     executor: Box<dyn SwapExecutor>,
     positions: PositionManager,
+    risk_gate: Arc<RwLock<dyn RiskGate>>,
     state: StrategyState,
 }
 
@@ -45,6 +52,7 @@ impl AlphaStrategy {
         safety: Box<dyn SafetyGate>,
         executor: Box<dyn SwapExecutor>,
         positions: PositionManager,
+        risk_gate: Arc<RwLock<dyn RiskGate>>,
     ) -> Self {
         Self {
             config,
@@ -52,8 +60,34 @@ impl AlphaStrategy {
             safety,
             executor,
             positions,
+            risk_gate,
             state: StrategyState::Initializing,
         }
+    }
+
+    /// Build a minimal portfolio snapshot for risk gate checks.
+    fn build_portfolio(&self) -> Portfolio {
+        let invested: Decimal = self
+            .positions
+            .open_positions()
+            .iter()
+            .map(|p| p.entry_amount_usd)
+            .sum();
+        let current_value: Decimal = self
+            .positions
+            .open_positions()
+            .iter()
+            .map(|p| p.token_amount * p.current_price)
+            .sum();
+        let total_value = self.positions.available_budget() + current_value;
+
+        let mut portfolio = Portfolio::new();
+        portfolio.total_value_usd = total_value;
+        if invested > Decimal::ZERO {
+            let drawdown = (invested - current_value) / invested * dec!(100);
+            portfolio.current_drawdown_pct = drawdown.max(Decimal::ZERO);
+        }
+        portfolio
     }
 
     /// Execute one full cycle: scan -> filter -> safety -> enter -> monitor -> exit -> save.
@@ -103,6 +137,43 @@ impl AlphaStrategy {
             // 5. Enter position if we found a safe candidate
             if let Some(candidate) = safe_candidate {
                 let position_size_usd = self.config.position_size_usd;
+
+                // Risk gate check before entry
+                let portfolio = self.build_portfolio();
+                let risk_order = NewOrder {
+                    pair: TradePair::new(&candidate.symbol, "USDC"),
+                    side: OrderSide::Buy,
+                    order_type: OrderType::Market,
+                    price: None,
+                    quantity: position_size_usd,
+                    client_order_id: format!("alpha-{}", uuid::Uuid::new_v4()),
+                };
+                let decision = self
+                    .risk_gate
+                    .read()
+                    .await
+                    .check_order(&risk_order, &portfolio)
+                    .await;
+                match decision {
+                    RiskDecision::Approved => {}
+                    RiskDecision::Rejected { reason } => {
+                        tracing::warn!(
+                            symbol = %candidate.symbol,
+                            %reason,
+                            "risk gate rejected alpha entry"
+                        );
+                        return Ok(());
+                    }
+                    RiskDecision::ReduceSize { max_quantity } => {
+                        tracing::warn!(
+                            symbol = %candidate.symbol,
+                            %max_quantity,
+                            "risk gate wants size reduction, skipping"
+                        );
+                        return Ok(());
+                    }
+                }
+
                 let amount_lamports = (position_size_usd * dec!(1_000_000)).to_u64().unwrap_or(0);
 
                 let order = SwapOrder {
@@ -110,17 +181,36 @@ impl AlphaStrategy {
                     output_mint: candidate.mint.clone(),
                     amount_lamports,
                     slippage_bps: Some(100),
+                    output_decimals: Some(candidate.decimals),
                 };
 
                 let result = self.executor.execute_swap(&order).await?;
 
-                let token_amount: Decimal = result.out_amount.parse().unwrap_or(Decimal::ZERO);
-
-                let entry_price = if token_amount > Decimal::ZERO {
-                    position_size_usd / token_amount
-                } else {
-                    Decimal::ZERO
+                let raw_token_amount: Decimal = match result.out_amount.parse::<Decimal>() {
+                    Ok(amt) if amt > Decimal::ZERO => amt,
+                    Ok(_) => {
+                        tracing::error!(
+                            symbol = %candidate.symbol,
+                            out_amount = %result.out_amount,
+                            "swap returned zero tokens"
+                        );
+                        return Ok(());
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            symbol = %candidate.symbol,
+                            out_amount = %result.out_amount,
+                            error = %e,
+                            "failed to parse swap out_amount"
+                        );
+                        return Ok(());
+                    }
                 };
+
+                // The parsed amount is raw lamports. Normalize to human units.
+                let divisor = Decimal::from(10u64.pow(candidate.decimals as u32));
+                let token_amount = raw_token_amount / divisor;
+                let entry_price = position_size_usd / token_amount;
 
                 let pos = self.positions.open_position(
                     candidate.mint,
@@ -128,7 +218,28 @@ impl AlphaStrategy {
                     entry_price,
                     position_size_usd,
                     token_amount,
+                    candidate.decimals,
                 );
+
+                // Eager save after opening position
+                if let Err(e) = self.positions.save(&self.config.data_dir) {
+                    tracing::error!(error = %e, "failed to save positions after entry");
+                }
+
+                // Record trade in risk manager
+                let trade = Trade {
+                    id: result.signature.clone(),
+                    order_id: risk_order.client_order_id,
+                    pair: TradePair::new(&candidate.symbol, "USDC"),
+                    side: OrderSide::Buy,
+                    price: entry_price,
+                    quantity: token_amount,
+                    fee: Decimal::ZERO,
+                    fee_asset: "USDC".into(),
+                    timestamp: Utc::now(),
+                    strategy: "alpha".into(),
+                };
+                self.risk_gate.write().await.record_trade(&trade);
 
                 tracing::info!(
                     "ENTERED {} at ${} -- {}",
@@ -157,10 +268,22 @@ impl AlphaStrategy {
 
         for (mint, symbol) in &open_positions {
             match self.executor.price(mint).await {
-                Ok(price) => {
-                    let price_dec = Decimal::try_from(price).unwrap_or(Decimal::ZERO);
-                    self.positions.update_price(mint, price_dec);
-                }
+                Ok(price) => match Decimal::try_from(price) {
+                    Ok(price_dec) if price_dec > Decimal::ZERO => {
+                        self.positions.update_price(mint, price_dec);
+                    }
+                    Ok(_) => {
+                        tracing::warn!("price for {} ({}) is zero, skipping update", symbol, mint);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            "failed to convert price for {} ({}): {}, skipping",
+                            symbol,
+                            mint,
+                            e
+                        );
+                    }
+                },
                 Err(e) => {
                     tracing::warn!("Failed to get price for {} ({}): {}", symbol, mint, e);
                 }
@@ -170,18 +293,31 @@ impl AlphaStrategy {
         // 7. Exit: check for positions that should be closed
         let exits = self.positions.check_exits();
         for (position, reason) in exits {
-            // Convert token amount to smallest unit for the sell order
-            let token_lamports = position.token_amount.to_u64().unwrap_or(0);
+            // Convert human-unit token amount back to raw lamports for the sell order
+            let raw_amount = (position.token_amount
+                * Decimal::from(10u64.pow(position.token_decimals as u32)))
+            .to_u64()
+            .unwrap_or(0);
 
             let order = SwapOrder {
                 input_mint: position.mint.clone(),
                 output_mint: USDC_MINT.to_string(),
-                amount_lamports: token_lamports,
+                amount_lamports: raw_amount,
                 slippage_bps: Some(200),
+                output_decimals: Some(6),
             };
 
             match self.executor.execute_swap(&order).await {
                 Ok(result) => {
+                    // Parse USD received from swap (raw USDC lamports, 6 decimals)
+                    let raw_usd: Decimal = result.out_amount.parse().unwrap_or(Decimal::ZERO);
+                    let usd_received = raw_usd / Decimal::from(1_000_000u64);
+                    let exit_price = if position.token_amount > Decimal::ZERO {
+                        usd_received / position.token_amount
+                    } else {
+                        Decimal::ZERO
+                    };
+
                     tracing::info!(
                         "EXITED {} -- {:?}, P&L: {}%  sig={}",
                         position.symbol,
@@ -190,6 +326,26 @@ impl AlphaStrategy {
                         result.signature,
                     );
                     self.positions.close_position(&position.id, reason);
+
+                    // Eager save after closing position
+                    if let Err(e) = self.positions.save(&self.config.data_dir) {
+                        tracing::error!(error = %e, "failed to save positions after exit");
+                    }
+
+                    // Record sell trade in risk manager
+                    let trade = Trade {
+                        id: result.signature,
+                        order_id: format!("alpha-exit-{}", position.id),
+                        pair: TradePair::new(&position.symbol, "USDC"),
+                        side: OrderSide::Sell,
+                        price: exit_price,
+                        quantity: position.token_amount,
+                        fee: Decimal::ZERO,
+                        fee_asset: "USDC".into(),
+                        timestamp: Utc::now(),
+                        strategy: "alpha".into(),
+                    };
+                    self.risk_gate.write().await.record_trade(&trade);
                 }
                 Err(e) => {
                     tracing::error!(

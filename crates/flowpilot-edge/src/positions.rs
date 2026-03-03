@@ -37,6 +37,7 @@ impl EdgePositionManager {
         invested_usd: Decimal,
         token_amount: Decimal,
         trigger_orders: Vec<TriggerOrder>,
+        token_decimals: u8,
     ) -> Position {
         let position = Position {
             id: uuid::Uuid::new_v4().to_string(),
@@ -46,6 +47,7 @@ impl EdgePositionManager {
             entry_amount_usd: invested_usd,
             token_amount,
             remaining_tokens: token_amount,
+            token_decimals,
             current_price: entry_price,
             highest_price: entry_price,
             pnl_pct: dec!(0),
@@ -63,7 +65,7 @@ impl EdgePositionManager {
         for pos in &mut self.positions {
             let is_open = matches!(
                 pos.status,
-                PositionStatus::Open | PositionStatus::PartiallyExited
+                PositionStatus::Open | PositionStatus::PartiallyExited | PositionStatus::NeedsExitPlacement
             );
             if pos.mint != mint || !is_open {
                 continue;
@@ -207,6 +209,41 @@ impl EdgePositionManager {
         }
     }
 
+    /// Mark the most recent Open position for a mint as NeedsExitPlacement.
+    pub fn mark_needs_exit_placement_by_mint(&mut self, mint: &str) {
+        if let Some(pos) = self
+            .positions
+            .iter_mut()
+            .rev()
+            .find(|p| p.mint == mint && p.status == PositionStatus::Open)
+        {
+            pos.status = PositionStatus::NeedsExitPlacement;
+        }
+    }
+
+    /// Get clones of positions that need exit placement retries.
+    pub fn positions_needing_exits(&self) -> Vec<Position> {
+        self.positions
+            .iter()
+            .filter(|p| p.status == PositionStatus::NeedsExitPlacement)
+            .cloned()
+            .collect()
+    }
+
+    /// Attach trigger orders to a position by ID.
+    pub fn attach_trigger_orders(&mut self, id: &str, orders: Vec<TriggerOrder>) {
+        if let Some(pos) = self.positions.iter_mut().find(|p| p.id == id) {
+            pos.trigger_orders = orders;
+        }
+    }
+
+    /// Set position status by ID.
+    pub fn set_status(&mut self, id: &str, status: PositionStatus) {
+        if let Some(pos) = self.positions.iter_mut().find(|p| p.id == id) {
+            pos.status = status;
+        }
+    }
+
     /// Get all open positions (Open or PartiallyExited).
     pub fn open_positions(&self) -> Vec<&Position> {
         self.positions
@@ -325,7 +362,7 @@ impl EdgePositionManager {
     fn is_open(&self, status: &PositionStatus) -> bool {
         matches!(
             status,
-            PositionStatus::Open | PositionStatus::PartiallyExited
+            PositionStatus::Open | PositionStatus::PartiallyExited | PositionStatus::NeedsExitPlacement
         )
     }
 }
@@ -363,6 +400,7 @@ mod tests {
             jupiter_api_key: None,
             helius_api_key: None,
             data_dir: tmp_dir.path().to_str().unwrap().to_string(),
+            tokensafe_enabled: true,
         }
     }
 
@@ -400,6 +438,7 @@ mod tests {
             dec!(100.00),
             dec!(1000),
             orders.clone(),
+            9,
         );
 
         assert_eq!(pos.trigger_orders.len(), 2);
@@ -421,6 +460,7 @@ mod tests {
             dec!(100.00),
             dec!(1000),
             vec![],
+            9,
         );
         let id = pos.id.clone();
 
@@ -468,6 +508,7 @@ mod tests {
                 333,
                 dec!(1.50),
             )],
+            9,
         );
         let id = pos.id.clone();
 
@@ -499,6 +540,7 @@ mod tests {
                 1000,
                 dec!(3.00),
             )],
+            9,
         );
         let id = pos.id.clone();
 
@@ -531,6 +573,7 @@ mod tests {
                 1000,
                 dec!(1.50),
             )],
+            9,
         );
         let id = pos.id.clone();
 
@@ -569,6 +612,7 @@ mod tests {
                 1000,
                 dec!(0.85),
             )],
+            9,
         );
         let id = pos.id.clone();
 
@@ -607,6 +651,7 @@ mod tests {
             dec!(50.0),
             dec!(50),
             vec![],
+            9,
         );
         mgr.open_position(
             "MINT-G2".to_string(),
@@ -615,6 +660,7 @@ mod tests {
             dec!(50.0),
             dec!(50),
             vec![],
+            9,
         );
 
         assert_eq!(mgr.open_count(), 2);
@@ -635,6 +681,7 @@ mod tests {
             dec!(1000.0),
             dec!(500),
             vec![],
+            9,
         );
         // Position 2: 200 tokens @ $5.00 = $1000
         mgr.open_position(
@@ -644,6 +691,7 @@ mod tests {
             dec!(1000.0),
             dec!(200),
             vec![],
+            9,
         );
 
         let value = mgr.estimate_portfolio_value();
@@ -669,6 +717,7 @@ mod tests {
             dec!(100.00),
             dec!(1000),
             orders,
+            9,
         );
         let pos_id = pos.id.clone();
 

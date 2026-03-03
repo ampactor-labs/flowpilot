@@ -62,6 +62,8 @@ struct JupiterToken {
     mcap: Option<f64>,
     #[serde(default, rename = "organicScore")]
     organic_score: Option<f64>,
+    #[serde(default)]
+    decimals: Option<u8>,
     #[serde(default, rename = "stats1h")]
     stats_1h: Option<JupiterStats>,
     #[serde(default, rename = "stats24h")]
@@ -237,6 +239,7 @@ impl AlphaScanner {
                     liquidity_usd: liquidity,
                     market_cap: t.mcap.or(t.fdv),
                     organic_score: t.organic_score,
+                    decimals: t.decimals.unwrap_or(9),
                     source: source.clone(),
                     discovered_at: now,
                 });
@@ -332,6 +335,7 @@ impl AlphaScanner {
                     liquidity_usd: liquidity,
                     market_cap: pair.market_cap.or(pair.fdv),
                     organic_score: None,
+                    decimals: 9,
                     source: SignalSource::DexScreenerBoosted,
                     discovered_at: now,
                 });
@@ -466,6 +470,7 @@ mod tests {
             liquidity_usd: 50_000.0,
             market_cap: None,
             organic_score,
+            decimals: 9,
             source: SignalSource::JupiterTrending,
             discovered_at: 1_700_000_000,
         }

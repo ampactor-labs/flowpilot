@@ -4,6 +4,7 @@
 use mockall::automock;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 pub use flowpilot_solana::{USDC_MINT, WSOL_MINT};
 
@@ -46,6 +47,9 @@ pub struct EdgeCandidate {
     pub signal_score: f64,
     /// Unix timestamp when discovered.
     pub discovered_at: i64,
+    /// Token decimals (most SPL tokens = 9, USDC = 6).
+    #[serde(default = "default_nine")]
+    pub decimals: u8,
 }
 
 /// Data source that surfaced a token candidate.
@@ -91,6 +95,10 @@ pub struct SafetyResult {
     pub is_safe: bool,
     /// Unix timestamp of the check.
     pub checked_at: i64,
+}
+
+fn default_nine() -> u8 {
+    9
 }
 
 pub use flowpilot_solana::swap::{SwapOrder, SwapResult};
@@ -163,6 +171,9 @@ pub struct Position {
     pub token_amount: Decimal,
     /// Tokens still held (decreases with partial exits).
     pub remaining_tokens: Decimal,
+    /// Token decimals for raw unit conversion (most SPL = 9, USDC = 6).
+    #[serde(default = "default_nine")]
+    pub token_decimals: u8,
     /// Current price in USD.
     pub current_price: Decimal,
     /// Highest price seen since entry.
@@ -201,6 +212,8 @@ pub enum PositionStatus {
     Open,
     /// Some take-profit tiers have filled.
     PartiallyExited,
+    /// Position opened but exit orders failed to place. Retry pending.
+    NeedsExitPlacement,
     /// All tokens sold.
     Closed(CloseReason),
 }
@@ -218,6 +231,8 @@ pub enum CloseReason {
     ManualClose,
     /// Copied wallet exited the position.
     CopyTradeExit,
+    /// Exit placement failed and sell-back also failed.
+    ExitPlacementRollbackFailed,
 }
 
 // ── Traits ──
@@ -262,6 +277,7 @@ pub trait TriggerManager: Send + Sync {
         mint: &str,
         amount: u64,
         target_price: Decimal,
+        token_decimals: u8,
     ) -> anyhow::Result<TriggerOrder>;
 
     /// Place a stop-loss sell order at floor_price.
@@ -270,6 +286,7 @@ pub trait TriggerManager: Send + Sync {
         mint: &str,
         amount: u64,
         floor_price: Decimal,
+        token_decimals: u8,
     ) -> anyhow::Result<TriggerOrder>;
 
     /// Cancel an existing trigger order.
@@ -289,7 +306,17 @@ pub trait TriggerManager: Send + Sync {
         mint: &str,
         amount: u64,
         new_floor: Decimal,
+        token_decimals: u8,
     ) -> anyhow::Result<TriggerOrder>;
+
+    /// Check for simulated trigger fills (paper mode only).
+    /// Returns filled orders. Default no-op for live trigger managers.
+    async fn check_simulated_fills(
+        &self,
+        _price_map: &HashMap<String, f64>,
+    ) -> Vec<TriggerOrder> {
+        Vec::new()
+    }
 }
 
 #[cfg(test)]
@@ -316,6 +343,7 @@ mod tests {
             source: SignalSource::JupiterTrending,
             signal_score: 0.8,
             discovered_at: 1_700_000_000,
+            decimals: 9,
         }
     }
 
@@ -351,6 +379,7 @@ mod tests {
             entry_amount_usd: dec!(100.00),
             token_amount: dec!(1000),
             remaining_tokens: dec!(670),
+            token_decimals: 9,
             current_price: dec!(1.50),
             highest_price: dec!(1.60),
             pnl_pct: dec!(50.0),

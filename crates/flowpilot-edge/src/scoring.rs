@@ -176,6 +176,7 @@ mod tests {
             source: SignalSource::JupiterTrending,
             signal_score: 0.0,
             discovered_at: 0,
+            decimals: 9,
         }
     }
 

@@ -1079,6 +1079,10 @@ pub struct AlphaConfig {
     /// Position data directory.
     #[serde(default = "default_alpha_data_dir")]
     pub data_dir: String,
+    /// Whether Tokensafe safety checks are enabled.
+    /// When false, safety gate is bypassed (suitable for paper mode / when Tokensafe is unavailable).
+    #[serde(default = "default_true")]
+    pub tokensafe_enabled: bool,
 }
 
 fn default_alpha_scan_interval() -> u64 {
@@ -1212,6 +1216,10 @@ pub struct EdgeConfig {
     /// Position data directory.
     #[serde(default = "default_edge_data_dir")]
     pub data_dir: String,
+    /// Whether Tokensafe safety checks are enabled.
+    /// When false, layer 3 of the triple safety gate is bypassed.
+    #[serde(default = "default_true")]
+    pub tokensafe_enabled: bool,
 }
 
 fn default_edge_scan_interval() -> u64 {

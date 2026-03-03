@@ -8,25 +8,31 @@
 //! 5. Scan for new entries if slots available
 //! 6. Persist state
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use chrono::Utc;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal_macros::dec;
+use tokio::sync::RwLock;
 use tracing::{error, info, warn};
 
 use flowpilot_core::error::FlowpilotError;
-use flowpilot_core::traits::Strategy;
-use flowpilot_core::types::{RiskProfile, StrategyState};
+use flowpilot_core::traits::{RiskGate, Strategy};
+use flowpilot_core::types::{
+    NewOrder, OrderSide, OrderType, Portfolio, RiskDecision, RiskProfile, StrategyState, Trade,
+    TradePair,
+};
 
 use crate::config::EdgeConfig;
 use crate::copy_trader::CopyTrader;
 use crate::positions::EdgePositionManager;
 use crate::scoring;
 use crate::types::{
-    CloseReason, SafetyGate, SwapExecutor, SwapOrder, TokenScanner, TriggerManager,
-    TriggerOrderStatus, USDC_MINT,
+    CloseReason, Position, PositionStatus, SafetyGate, SwapExecutor, SwapOrder, TokenScanner,
+    TriggerManager, TriggerOrderStatus, USDC_MINT,
 };
 
 /// Edge trading strategy with on-chain exits and multi-source scoring.
@@ -38,6 +44,7 @@ pub struct EdgeStrategy {
     trigger: Box<dyn TriggerManager>,
     positions: EdgePositionManager,
     copy_trader: CopyTrader,
+    risk_gate: Arc<RwLock<dyn RiskGate>>,
     state: StrategyState,
 }
 
@@ -51,6 +58,7 @@ impl EdgeStrategy {
         trigger: Box<dyn TriggerManager>,
         positions: EdgePositionManager,
         copy_trader: CopyTrader,
+        risk_gate: Arc<RwLock<dyn RiskGate>>,
     ) -> Self {
         Self {
             config,
@@ -60,8 +68,24 @@ impl EdgeStrategy {
             trigger,
             positions,
             copy_trader,
+            risk_gate,
             state: StrategyState::Initializing,
         }
+    }
+
+    /// Build a minimal portfolio snapshot for risk gate checks.
+    fn build_portfolio(&self) -> Portfolio {
+        let portfolio_value = self.positions.estimate_portfolio_value();
+        let invested = self.positions.total_invested();
+
+        let mut portfolio = Portfolio::new();
+        portfolio.total_value_usd =
+            portfolio_value + (self.config.total_budget_usd - invested).max(Decimal::ZERO);
+        if invested > Decimal::ZERO {
+            let drawdown = (invested - portfolio_value) / invested * dec!(100);
+            portfolio.current_drawdown_pct = drawdown.max(Decimal::ZERO);
+        }
+        portfolio
     }
 
     /// Execute one full cycle.
@@ -69,8 +93,64 @@ impl EdgeStrategy {
         // 1. CHECK TRIGGER FILLS
         self.check_trigger_fills().await;
 
+        // 1b. RETRY EXIT PLACEMENT for positions that failed on entry
+        let needs_exits: Vec<Position> = self.positions.positions_needing_exits();
+        for position in needs_exits {
+            match self.trigger.place_graduated_exits(&position).await {
+                Ok(orders) => {
+                    self.positions.attach_trigger_orders(&position.id, orders);
+                    self.positions.set_status(&position.id, PositionStatus::Open);
+                    info!(symbol = %position.symbol, "retry: exit orders placed");
+                }
+                Err(e) => {
+                    warn!(symbol = %position.symbol, error = %e, "retry: exit placement still failing");
+                }
+            }
+        }
+
         // 2. UPDATE TRAILING STOPS for positions at new highs
         self.update_prices_and_trailing_stops().await;
+
+        // 2b. PAPER TRIGGER SIMULATION: check simulated fills
+        {
+            let mut price_map = std::collections::HashMap::new();
+            for pos in self.positions.open_positions() {
+                if let Ok(price_f64) = pos.current_price.to_f64().ok_or(()) {
+                    price_map.insert(pos.mint.clone(), price_f64);
+                }
+            }
+            let filled = self.trigger.check_simulated_fills(&price_map).await;
+            for order in filled {
+                // Find the position that owns this order
+                let pos_info: Option<(String, u8)> = self
+                    .positions
+                    .open_positions()
+                    .iter()
+                    .find(|p| p.trigger_orders.iter().any(|o| o.order_id == order.order_id))
+                    .map(|p| (p.id.clone(), p.token_decimals));
+
+                if let Some((pos_id, token_decimals)) = pos_info {
+                    let human_tokens = Decimal::from(order.amount)
+                        / Decimal::from(10u64.pow(token_decimals as u32));
+                    let usd_received = human_tokens * order.target_price;
+
+                    info!(
+                        position = %pos_id,
+                        order = %order.order_id,
+                        tier = ?order.tier,
+                        usd = %usd_received,
+                        "paper trigger fill"
+                    );
+
+                    self.positions.record_trigger_fill(
+                        &pos_id,
+                        &order.order_id,
+                        usd_received,
+                        format!("paper-fill-{}", order.order_id),
+                    );
+                }
+            }
+        }
 
         // 3. AGE CHECK: force-close expired positions
         self.check_age_expired().await;
@@ -97,10 +177,10 @@ impl EdgeStrategy {
             .positions
             .open_positions()
             .iter()
-            .map(|p| (p.id.clone(), p.trigger_orders.clone()))
+            .map(|p| (p.id.clone(), p.token_decimals, p.trigger_orders.clone()))
             .collect();
 
-        for (pos_id, trigger_orders) in open_positions {
+        for (pos_id, pos_decimals, trigger_orders) in open_positions {
             for order in &trigger_orders {
                 if order.status != TriggerOrderStatus::Open {
                     continue;
@@ -112,7 +192,9 @@ impl EdgeStrategy {
                         let still_open = api_orders.iter().any(|o| o.order_id == order.order_id);
                         if !still_open && order.status == TriggerOrderStatus::Open {
                             // Order was filled (no longer in open orders)
-                            let usd_received = Decimal::from(order.amount) * order.target_price;
+                            let human_tokens = Decimal::from(order.amount)
+                                / Decimal::from(10u64.pow(pos_decimals as u32));
+                            let usd_received = human_tokens * order.target_price;
 
                             info!(
                                 position = %pos_id,
@@ -128,6 +210,31 @@ impl EdgeStrategy {
                                 usd_received,
                                 format!("trigger-fill-{}", order.order_id),
                             );
+
+                            // Eager save after trigger fill
+                            if let Err(e) = self.positions.save() {
+                                error!(error = %e, "failed to save after trigger fill");
+                            }
+
+                            // Record sell trade in risk manager
+                            let exit_price = if order.amount > 0 {
+                                usd_received / Decimal::from(order.amount)
+                            } else {
+                                Decimal::ZERO
+                            };
+                            let trade = Trade {
+                                id: format!("trigger-fill-{}", order.order_id),
+                                order_id: order.order_id.clone(),
+                                pair: TradePair::new(&order.mint, "USDC"),
+                                side: OrderSide::Sell,
+                                price: exit_price,
+                                quantity: Decimal::from(order.amount),
+                                fee: Decimal::ZERO,
+                                fee_asset: "USDC".into(),
+                                timestamp: Utc::now(),
+                                strategy: "edge".into(),
+                            };
+                            self.risk_gate.write().await.record_trade(&trade);
                         }
                     }
                     Err(e) => {
@@ -141,20 +248,27 @@ impl EdgeStrategy {
 
     /// Step 2: Update prices for all open positions, update trailing stops.
     async fn update_prices_and_trailing_stops(&mut self) {
-        let open_mints: Vec<(String, String)> = self
+        let open_mints: Vec<(String, String, u8)> = self
             .positions
             .open_positions()
             .iter()
-            .map(|p| (p.id.clone(), p.mint.clone()))
+            .map(|p| (p.id.clone(), p.mint.clone(), p.token_decimals))
             .collect();
 
-        for (id, mint) in &open_mints {
+        for (id, mint, pos_decimals) in &open_mints {
             // Update price
             match self.executor.price(mint).await {
-                Ok(price) => {
-                    let price_dec = Decimal::try_from(price).unwrap_or(Decimal::ZERO);
-                    self.positions.update_price(mint, price_dec);
-                }
+                Ok(price) => match Decimal::try_from(price) {
+                    Ok(price_dec) if price_dec > Decimal::ZERO => {
+                        self.positions.update_price(mint, price_dec);
+                    }
+                    Ok(_) => {
+                        warn!(mint, "price is zero, skipping update");
+                    }
+                    Err(e) => {
+                        warn!(mint, error = %e, "failed to convert price, skipping");
+                    }
+                },
                 Err(e) => {
                     warn!(mint, error = %e, "failed to get price");
                     continue;
@@ -167,11 +281,13 @@ impl EdgeStrategy {
                 let open = self.positions.open_positions();
                 let pos = open.iter().find(|p| p.id == *id);
                 let remaining = pos.map(|p| p.remaining_tokens).unwrap_or(Decimal::ZERO);
-                let remaining_u64 = remaining.to_u64().unwrap_or(0);
+                let raw_amount = (remaining * Decimal::from(10u64.pow(*pos_decimals as u32)))
+                    .to_u64()
+                    .unwrap_or(0);
 
                 match self
                     .trigger
-                    .update_trailing_stop(&old_order_id, mint, remaining_u64, new_floor)
+                    .update_trailing_stop(&old_order_id, mint, raw_amount, new_floor, *pos_decimals)
                     .await
                 {
                     Ok(new_order) => {
@@ -193,15 +309,15 @@ impl EdgeStrategy {
 
     /// Step 3: Force-close positions past max age.
     async fn check_age_expired(&mut self) {
-        let expired_ids: Vec<(String, String)> = self
+        let expired_ids: Vec<(String, String, u8)> = self
             .positions
             .open_positions()
             .iter()
             .filter(|p| self.positions.check_age_expired(&p.id))
-            .map(|p| (p.id.clone(), p.mint.clone()))
+            .map(|p| (p.id.clone(), p.mint.clone(), p.token_decimals))
             .collect();
 
-        for (id, mint) in expired_ids {
+        for (id, mint, pos_decimals) in expired_ids {
             // Cancel all open trigger orders for this position
             let orders: Vec<String> = self
                 .positions
@@ -233,12 +349,15 @@ impl EdgeStrategy {
                 .unwrap_or(Decimal::ZERO);
 
             if remaining > Decimal::ZERO {
-                let token_lamports = remaining.to_u64().unwrap_or(0);
+                let raw_amount = (remaining * Decimal::from(10u64.pow(pos_decimals as u32)))
+                    .to_u64()
+                    .unwrap_or(0);
                 let order = SwapOrder {
                     input_mint: mint.clone(),
                     output_mint: USDC_MINT.to_string(),
-                    amount_lamports: token_lamports,
+                    amount_lamports: raw_amount,
                     slippage_bps: Some(self.config.max_slippage_bps),
+                    output_decimals: Some(6), // selling to USDC
                 };
 
                 match self.executor.execute_swap(&order).await {
@@ -249,14 +368,53 @@ impl EdgeStrategy {
                             sig = %result.signature,
                             "age-expired position force-closed"
                         );
+
+                        // Only close after successful force-sell
+                        self.positions.close_position(&id, CloseReason::AgeExpired);
+
+                        // Eager save after closing
+                        if let Err(e) = self.positions.save() {
+                            error!(error = %e, "failed to save after age-expired close");
+                        }
+
+                        // Record sell trade in risk manager
+                        let usd_received: Decimal =
+                            result.out_amount.parse().unwrap_or(Decimal::ZERO);
+                        let exit_price = if remaining > Decimal::ZERO {
+                            usd_received / remaining
+                        } else {
+                            Decimal::ZERO
+                        };
+                        let trade = Trade {
+                            id: result.signature,
+                            order_id: format!("edge-age-expired-{}", id),
+                            pair: TradePair::new("TOKEN", "USDC"),
+                            side: OrderSide::Sell,
+                            price: exit_price,
+                            quantity: remaining,
+                            fee: Decimal::ZERO,
+                            fee_asset: "USDC".into(),
+                            timestamp: Utc::now(),
+                            strategy: "edge".into(),
+                        };
+                        self.risk_gate.write().await.record_trade(&trade);
                     }
                     Err(e) => {
-                        error!(position = %id, error = %e, "failed to force-close position");
+                        error!(
+                            position = %id,
+                            error = %e,
+                            "failed to force-close position, will retry next tick"
+                        );
+                        // Do NOT close — position stays open for retry
                     }
                 }
+            } else {
+                // No remaining tokens, just close
+                self.positions.close_position(&id, CloseReason::AgeExpired);
+                if let Err(e) = self.positions.save() {
+                    error!(error = %e, "failed to save after age-expired close");
+                }
             }
-
-            self.positions.close_position(&id, CloseReason::AgeExpired);
         }
     }
 
@@ -373,6 +531,42 @@ impl EdgeStrategy {
                 break;
             }
 
+            // Risk gate check before entry
+            let portfolio = self.build_portfolio();
+            let risk_order = NewOrder {
+                pair: TradePair::new(&candidate.symbol, "USDC"),
+                side: OrderSide::Buy,
+                order_type: OrderType::Market,
+                price: None,
+                quantity: position_size,
+                client_order_id: format!("edge-{}", uuid::Uuid::new_v4()),
+            };
+            let decision = self
+                .risk_gate
+                .read()
+                .await
+                .check_order(&risk_order, &portfolio)
+                .await;
+            match decision {
+                RiskDecision::Approved => {}
+                RiskDecision::Rejected { reason } => {
+                    warn!(
+                        symbol = %candidate.symbol,
+                        %reason,
+                        "risk gate rejected edge entry"
+                    );
+                    continue;
+                }
+                RiskDecision::ReduceSize { max_quantity } => {
+                    warn!(
+                        symbol = %candidate.symbol,
+                        %max_quantity,
+                        "risk gate wants size reduction, skipping"
+                    );
+                    continue;
+                }
+            }
+
             // Execute buy: USDC -> token
             let amount_lamports = (position_size * dec!(1_000_000)).to_u64().unwrap_or(0);
             let order = SwapOrder {
@@ -380,6 +574,7 @@ impl EdgeStrategy {
                 output_mint: candidate.mint.clone(),
                 amount_lamports,
                 slippage_bps: Some(self.config.max_slippage_bps),
+                output_decimals: Some(candidate.decimals),
             };
 
             let swap_result = match self.executor.execute_swap(&order).await {
@@ -394,29 +589,58 @@ impl EdgeStrategy {
                 }
             };
 
-            let token_amount: Decimal = swap_result.out_amount.parse().unwrap_or(Decimal::ZERO);
+            // Normalize swap output: Jupiter returns raw lamports, convert to human units
+            let raw_amount: Decimal = match swap_result.out_amount.parse::<Decimal>() {
+                Ok(amt) if amt > Decimal::ZERO => amt,
+                Ok(_) => {
+                    error!(
+                        symbol = %candidate.symbol,
+                        out_amount = %swap_result.out_amount,
+                        "swap returned zero tokens"
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    error!(
+                        symbol = %candidate.symbol,
+                        out_amount = %swap_result.out_amount,
+                        error = %e,
+                        "failed to parse swap out_amount"
+                    );
+                    continue;
+                }
+            };
+            let divisor = Decimal::from(10u64.pow(candidate.decimals as u32));
+            let token_amount = raw_amount / divisor; // Now in human units
+            let entry_price = position_size / token_amount; // Now USD/token
 
-            let entry_price = if token_amount > Decimal::ZERO {
-                position_size / token_amount
-            } else {
-                Decimal::ZERO
+            // Place graduated exit orders on-chain BEFORE recording position
+            let mut trigger_orders = Vec::new();
+
+            // Build a temporary position for trigger placement
+            let temp_pos = crate::types::Position {
+                id: String::new(), // placeholder
+                mint: candidate.mint.clone(),
+                symbol: candidate.symbol.clone(),
+                entry_price,
+                entry_amount_usd: position_size,
+                token_amount,
+                remaining_tokens: token_amount,
+                token_decimals: candidate.decimals,
+                current_price: entry_price,
+                highest_price: entry_price,
+                pnl_pct: Decimal::ZERO,
+                trigger_orders: Vec::new(),
+                partial_exits: Vec::new(),
+                opened_at: Utc::now().timestamp(),
+                status: crate::types::PositionStatus::Open,
             };
 
-            // Open position (without triggers for now)
-            let mut pos = self.positions.open_position(
-                candidate.mint.clone(),
-                candidate.symbol.clone(),
-                entry_price,
-                position_size,
-                token_amount,
-                Vec::new(),
-            );
+            let mut exit_placement_ok = true;
 
-            // Place graduated exit orders on-chain
-            match self.trigger.place_graduated_exits(&pos).await {
-                Ok(trigger_orders) => {
-                    // Update position with trigger order refs
-                    pos.trigger_orders = trigger_orders;
+            match self.trigger.place_graduated_exits(&temp_pos).await {
+                Ok(orders) => {
+                    trigger_orders.extend(orders);
                 }
                 Err(e) => {
                     warn!(
@@ -424,25 +648,107 @@ impl EdgeStrategy {
                         error = %e,
                         "failed to place graduated exits"
                     );
+                    exit_placement_ok = false;
                 }
             }
 
             // Place initial trailing stop
             let stop_floor =
                 entry_price * (Decimal::ONE - self.config.trailing_stop_pct / dec!(100));
-            let remaining_u64 = token_amount.to_u64().unwrap_or(0);
+            let raw_stop_amount = (token_amount * Decimal::from(10u64.pow(candidate.decimals as u32)))
+                .to_u64()
+                .unwrap_or(0);
             match self
                 .trigger
-                .place_stop_loss(&candidate.mint, remaining_u64, stop_floor)
+                .place_stop_loss(&candidate.mint, raw_stop_amount, stop_floor, candidate.decimals)
                 .await
             {
                 Ok(stop_order) => {
-                    pos.trigger_orders.push(stop_order);
+                    trigger_orders.push(stop_order);
                 }
                 Err(e) => {
                     warn!(error = %e, "failed to place trailing stop");
+                    exit_placement_ok = false;
                 }
             }
+
+            if !exit_placement_ok && trigger_orders.is_empty() {
+                // No exit orders at all — attempt sell-back
+                warn!(
+                    symbol = %candidate.symbol,
+                    "exit placement failed completely, attempting sell-back"
+                );
+                let raw_sellback = (token_amount * Decimal::from(10u64.pow(candidate.decimals as u32)))
+                    .to_u64()
+                    .unwrap_or(0);
+                let sellback = SwapOrder {
+                    input_mint: candidate.mint.clone(),
+                    output_mint: USDC_MINT.to_string(),
+                    amount_lamports: raw_sellback,
+                    slippage_bps: Some(self.config.max_slippage_bps),
+                    output_decimals: Some(6), // selling to USDC
+                };
+                match self.executor.execute_swap(&sellback).await {
+                    Ok(r) => {
+                        warn!(sig = %r.signature, "sell-back succeeded, no position recorded");
+                        continue;
+                    }
+                    Err(e) => {
+                        error!(
+                            symbol = %candidate.symbol,
+                            error = %e,
+                            "CRITICAL: sell-back failed, opening position with NeedsExitPlacement"
+                        );
+                        // Open position marked as needing exit placement
+                        self.positions.open_position(
+                            candidate.mint.clone(),
+                            candidate.symbol.clone(),
+                            entry_price,
+                            position_size,
+                            token_amount,
+                            Vec::new(),
+                            candidate.decimals,
+                        );
+                        self.positions
+                            .mark_needs_exit_placement_by_mint(&candidate.mint);
+                        if let Err(e) = self.positions.save() {
+                            error!(error = %e, "failed to save positions after needs-exit");
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            // Open position with trigger orders
+            let pos = self.positions.open_position(
+                candidate.mint.clone(),
+                candidate.symbol.clone(),
+                entry_price,
+                position_size,
+                token_amount,
+                trigger_orders,
+                candidate.decimals,
+            );
+
+            // Eager save after opening position
+            if let Err(e) = self.positions.save() {
+                error!(error = %e, "failed to save positions after entry");
+            }
+
+            // Record buy trade in risk manager
+            let trade = Trade {
+                id: swap_result.signature.clone(),
+                order_id: risk_order.client_order_id,
+                pair: TradePair::new(&candidate.symbol, "USDC"),
+                side: OrderSide::Buy,
+                price: entry_price,
+                quantity: token_amount,
+                fee: Decimal::ZERO,
+                fee_asset: "USDC".into(),
+                timestamp: Utc::now(),
+                strategy: "edge".into(),
+            };
+            self.risk_gate.write().await.record_trade(&trade);
 
             info!(
                 symbol = %candidate.symbol,

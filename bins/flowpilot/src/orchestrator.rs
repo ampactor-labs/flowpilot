@@ -4,7 +4,7 @@ use tokio::sync::{RwLock, watch};
 use tracing::{error, info, warn};
 
 use flowpilot_core::config::{AppConfig, TradingMode};
-use flowpilot_core::traits::{Exchange, Notifier, Strategy};
+use flowpilot_core::traits::{Exchange, Notifier, RiskGate, Strategy};
 use flowpilot_core::types::Alert;
 use flowpilot_exchange::CexClient;
 use flowpilot_grid::GridStrategy;
@@ -168,7 +168,7 @@ impl Orchestrator {
             && alpha_config.enabled
         {
             if let Some(ref sol_config) = self.config.solana {
-                match self.create_alpha_strategy(alpha_config, sol_config) {
+                match self.create_alpha_strategy(alpha_config, sol_config, risk_gate.clone()) {
                     Ok(alpha_strategy) => {
                         strategies.push(alpha_strategy);
                         info!(
@@ -199,7 +199,7 @@ impl Orchestrator {
             && edge_config.enabled
         {
             if let Some(ref sol_config) = self.config.solana {
-                match self.create_edge_strategy(edge_config, sol_config) {
+                match self.create_edge_strategy(edge_config, sol_config, risk_gate.clone()) {
                     Ok(edge_strategy) => {
                         strategies.push(edge_strategy);
                         info!(
@@ -353,6 +353,7 @@ impl Orchestrator {
         &self,
         alpha_config: &flowpilot_core::config::AlphaConfig,
         sol_config: &flowpilot_core::config::SolanaConfig,
+        risk_gate: Arc<RwLock<dyn RiskGate>>,
     ) -> Result<Box<dyn Strategy>, anyhow::Error> {
         let keypair = solana_sdk::signer::keypair::read_keypair_file(&sol_config.keypair_path)
             .map_err(|e| anyhow::anyhow!("failed to load Solana keypair: {}", e))?;
@@ -370,8 +371,9 @@ impl Orchestrator {
         ));
         let positions = flowpilot_alpha::PositionManager::new(config.clone());
 
-        let strategy =
-            flowpilot_alpha::AlphaStrategy::new(config, scanner, safety, executor, positions);
+        let strategy = flowpilot_alpha::AlphaStrategy::new(
+            config, scanner, safety, executor, positions, risk_gate,
+        );
 
         Ok(Box::new(strategy))
     }
@@ -381,6 +383,7 @@ impl Orchestrator {
         &self,
         edge_config: &flowpilot_core::config::EdgeConfig,
         sol_config: &flowpilot_core::config::SolanaConfig,
+        risk_gate: Arc<RwLock<dyn RiskGate>>,
     ) -> Result<Box<dyn Strategy>, anyhow::Error> {
         let keypair = solana_sdk::signer::keypair::read_keypair_file(&sol_config.keypair_path)
             .map_err(|e| anyhow::anyhow!("failed to load Solana keypair: {}", e))?;
@@ -407,6 +410,7 @@ impl Orchestrator {
                 trigger,
                 positions,
                 copy_trader,
+                risk_gate,
             );
             Ok(Box::new(strategy))
         } else {
@@ -427,6 +431,7 @@ impl Orchestrator {
                 trigger,
                 positions,
                 copy_trader,
+                risk_gate,
             );
             Ok(Box::new(strategy))
         }

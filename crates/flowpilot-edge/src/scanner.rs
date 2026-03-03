@@ -51,6 +51,8 @@ struct JupiterToken {
     #[serde(default, rename = "holderCount")]
     holder_count: Option<u64>,
     #[serde(default)]
+    decimals: Option<u8>,
+    #[serde(default)]
     audit: Option<JupiterAudit>,
     #[serde(default, rename = "stats5m")]
     stats_5m: Option<JupiterStats>,
@@ -236,6 +238,7 @@ impl EdgeScanner {
             source,
             signal_score: 0.0,
             discovered_at: now,
+            decimals: t.decimals.unwrap_or(9),
         }
     }
 
@@ -376,6 +379,7 @@ impl EdgeScanner {
                     source: SignalSource::DexScreenerBoosted,
                     signal_score: 0.0,
                     discovered_at: now,
+                    decimals: 9, // DexScreener doesn't provide decimals
                 });
             }
         }

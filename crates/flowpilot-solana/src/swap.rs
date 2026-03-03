@@ -11,6 +11,9 @@ pub struct SwapOrder {
     pub amount_lamports: u64,
     /// Optional slippage tolerance in basis points.
     pub slippage_bps: Option<u16>,
+    /// Decimals of the output token (used by paper executor for unit conversion).
+    /// Live executor ignores this field.
+    pub output_decimals: Option<u8>,
 }
 
 /// Result of an executed swap.

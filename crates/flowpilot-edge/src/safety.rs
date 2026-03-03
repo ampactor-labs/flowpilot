@@ -221,9 +221,13 @@ impl SafetyGate for EdgeSafetyGate {
         // Layer 2: Token API audit fields.
         let audit_ok = self.check_audit_fields(candidate);
 
-        // Layer 3: Tokensafe lite.
+        // Layer 3: Tokensafe lite (skip if disabled).
         let (tokensafe_ok, risk_score, can_sell, has_liquidity, authorities_renounced) =
-            self.check_tokensafe(mint).await;
+            if self.config.tokensafe_enabled {
+                self.check_tokensafe(mint).await
+            } else {
+                (true, 0, None, true, true)
+            };
 
         // Composite decision: all three gates must pass.
         let is_safe = shield_ok && audit_ok && tokensafe_ok;
@@ -281,6 +285,7 @@ mod tests {
             jupiter_api_key: None,
             helius_api_key: None,
             data_dir: "data".to_string(),
+            tokensafe_enabled: true,
         }
     }
 
@@ -311,6 +316,7 @@ mod tests {
             source: SignalSource::JupiterTrending,
             signal_score: 0.8,
             discovered_at: 0,
+            decimals: 9,
         }
     }
 

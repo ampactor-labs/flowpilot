@@ -71,6 +71,8 @@ impl SwapExecutor for PaperExecutor {
         // Simulate fill with 0.3% slippage.
         let slippage_factor = Decimal::new(997, 3); // 0.997
 
+        let out_decimals = order.output_decimals.unwrap_or(9);
+
         if order.input_mint == USDC_MINT {
             // Buying token with USDC.
             // in_amount is USDC lamports (6 decimals). Convert to USD.
@@ -92,8 +94,8 @@ impl SwapExecutor for PaperExecutor {
                 "paper buy executed"
             );
 
-            // Express out_amount in token's smallest unit (assume 9 decimals for SPL tokens).
-            let out_raw = tokens_received * Decimal::new(1_000_000_000, 0);
+            // Express out_amount in token's smallest unit using output_decimals.
+            let out_raw = tokens_received * Decimal::from(10u64.pow(out_decimals as u32));
             Ok(SwapResult {
                 signature: format!("PAPER-{}", uuid::Uuid::new_v4()),
                 input_mint: order.input_mint.clone(),
@@ -104,8 +106,13 @@ impl SwapExecutor for PaperExecutor {
             })
         } else {
             // Selling token to USDC.
-            // in_amount is token lamports (assume 9 decimals).
-            let token_amount = in_amount_dec / Decimal::new(1_000_000_000, 0);
+            // in_amount is token lamports — use output_decimals for the INPUT token's decimals.
+            // For sells, the input is the token, so we need the input token's decimals.
+            // The caller provides output_decimals for the OUTPUT (USDC = 6), so for
+            // input token decimals we infer: if output is USDC (6), input is SPL token.
+            // We use 9 as default for SPL token input decimals on sell side.
+            let input_token_decimals: u32 = if order.output_mint == USDC_MINT { 9 } else { out_decimals as u32 };
+            let token_amount = in_amount_dec / Decimal::from(10u64.pow(input_token_decimals));
             let usd_received = token_amount * Decimal::try_from(input_price)? * slippage_factor;
 
             let mut balance = self.balance_usdc.lock().unwrap();
@@ -116,8 +123,8 @@ impl SwapExecutor for PaperExecutor {
                 "paper sell executed"
             );
 
-            // Express out_amount in USDC lamports (6 decimals).
-            let out_raw = usd_received * Decimal::new(1_000_000, 0);
+            // Express out_amount in output token's smallest unit.
+            let out_raw = usd_received * Decimal::from(10u64.pow(out_decimals as u32));
             Ok(SwapResult {
                 signature: format!("PAPER-{}", uuid::Uuid::new_v4()),
                 input_mint: order.input_mint.clone(),
@@ -211,6 +218,7 @@ impl TriggerManager for PaperTriggerManager {
         mint: &str,
         amount: u64,
         target_price: Decimal,
+        _token_decimals: u8,
     ) -> anyhow::Result<TriggerOrder> {
         let order = TriggerOrder {
             order_id: format!("PAPER-TRIGGER-{}", uuid::Uuid::new_v4()),
@@ -235,6 +243,7 @@ impl TriggerManager for PaperTriggerManager {
         mint: &str,
         amount: u64,
         floor_price: Decimal,
+        _token_decimals: u8,
     ) -> anyhow::Result<TriggerOrder> {
         let order = TriggerOrder {
             order_id: format!("PAPER-TRIGGER-{}", uuid::Uuid::new_v4()),
@@ -280,18 +289,21 @@ impl TriggerManager for PaperTriggerManager {
         position: &Position,
     ) -> anyhow::Result<Vec<TriggerOrder>> {
         let entry = position.entry_price;
-        let total_tokens = position.remaining_tokens;
+        let decimals = position.token_decimals;
+
+        // Convert human token amount to raw lamports
+        let raw_total = position.remaining_tokens * Decimal::from(10u64.pow(decimals as u32));
 
         // TP1: sell 33% at entry * 1.5
-        let tp1_amount = (total_tokens * Decimal::new(33, 2)).to_u64().unwrap_or(0);
+        let tp1_amount = (raw_total * Decimal::new(33, 2)).to_u64().unwrap_or(0);
         let tp1_price = entry * Decimal::new(15, 1); // 1.5x
 
         // TP2: sell 33% at entry * 2.0
-        let tp2_amount = (total_tokens * Decimal::new(33, 2)).to_u64().unwrap_or(0);
+        let tp2_amount = (raw_total * Decimal::new(33, 2)).to_u64().unwrap_or(0);
         let tp2_price = entry * Decimal::new(2, 0); // 2.0x
 
         // TP3: sell remaining at entry * 3.0
-        let tp3_amount = total_tokens
+        let tp3_amount = raw_total
             .to_u64()
             .unwrap_or(0)
             .saturating_sub(tp1_amount)
@@ -302,7 +314,7 @@ impl TriggerManager for PaperTriggerManager {
 
         // Place TP1
         let mut tp1 = self
-            .place_take_profit(&position.mint, tp1_amount, tp1_price)
+            .place_take_profit(&position.mint, tp1_amount, tp1_price, decimals)
             .await?;
         tp1.tier = Some(ExitTier::TakeProfit1);
         // Update in storage
@@ -316,7 +328,7 @@ impl TriggerManager for PaperTriggerManager {
 
         // Place TP2
         let mut tp2 = self
-            .place_take_profit(&position.mint, tp2_amount, tp2_price)
+            .place_take_profit(&position.mint, tp2_amount, tp2_price, decimals)
             .await?;
         tp2.tier = Some(ExitTier::TakeProfit2);
         {
@@ -329,7 +341,7 @@ impl TriggerManager for PaperTriggerManager {
 
         // Place TP3
         let mut tp3 = self
-            .place_take_profit(&position.mint, tp3_amount, tp3_price)
+            .place_take_profit(&position.mint, tp3_amount, tp3_price, decimals)
             .await?;
         tp3.tier = Some(ExitTier::TakeProfit3);
         {
@@ -354,11 +366,20 @@ impl TriggerManager for PaperTriggerManager {
         mint: &str,
         amount: u64,
         new_floor: Decimal,
+        token_decimals: u8,
     ) -> anyhow::Result<TriggerOrder> {
         // Cancel the old stop-loss order.
         self.cancel_order(old_order_id).await?;
         // Place a new one at the higher floor.
-        self.place_stop_loss(mint, amount, new_floor).await
+        self.place_stop_loss(mint, amount, new_floor, token_decimals)
+            .await
+    }
+
+    async fn check_simulated_fills(
+        &self,
+        price_map: &HashMap<String, f64>,
+    ) -> Vec<TriggerOrder> {
+        self.check_triggers(price_map).await
     }
 }
 
@@ -396,6 +417,7 @@ mod tests {
             jupiter_api_key: None,
             helius_api_key: None,
             data_dir: "data".to_string(),
+            tokensafe_enabled: true,
         }
     }
 
@@ -485,7 +507,7 @@ mod tests {
 
         // Place a take-profit sell order at $2.00
         let order = mgr
-            .place_take_profit("MINT-X", 1_000_000_000, dec!(2.00))
+            .place_take_profit("MINT-X", 1_000_000_000, dec!(2.00), 9)
             .await
             .unwrap();
         assert_eq!(order.status, TriggerOrderStatus::Open);
@@ -512,7 +534,7 @@ mod tests {
 
         // Place a stop-loss order at $0.80
         let order = mgr
-            .place_stop_loss("MINT-Y", 1_000_000_000, dec!(0.80))
+            .place_stop_loss("MINT-Y", 1_000_000_000, dec!(0.80), 9)
             .await
             .unwrap();
         assert_eq!(order.tier, Some(ExitTier::TrailingStop));
@@ -543,6 +565,7 @@ mod tests {
             entry_amount_usd: dec!(1000.0),
             token_amount: dec!(1000),
             remaining_tokens: dec!(1000),
+            token_decimals: 9,
             current_price: dec!(1.00),
             highest_price: dec!(1.00),
             pnl_pct: dec!(0),
@@ -587,11 +610,11 @@ mod tests {
             assert_eq!(order.status, TriggerOrderStatus::Open);
         }
 
-        // TP1 amount = floor(1000 * 0.33) = 330
-        assert_eq!(tp1.amount, 330);
-        // TP2 amount = floor(1000 * 0.33) = 330
-        assert_eq!(tp2.amount, 330);
-        // TP3 amount = 1000 - 330 - 330 = 340
-        assert_eq!(tp3.amount, 340);
+        // TP1 amount = floor(1000 * 10^9 * 0.33) = 330_000_000_000
+        assert_eq!(tp1.amount, 330_000_000_000);
+        // TP2 amount = floor(1000 * 10^9 * 0.33) = 330_000_000_000
+        assert_eq!(tp2.amount, 330_000_000_000);
+        // TP3 amount = 1000 * 10^9 - 330_000_000_000 - 330_000_000_000 = 340_000_000_000
+        assert_eq!(tp3.amount, 340_000_000_000);
     }
 }

@@ -112,8 +112,13 @@ impl TriggerManager for EdgeTriggerManager {
         mint: &str,
         amount: u64,
         target_price: Decimal,
+        token_decimals: u8,
     ) -> anyhow::Result<TriggerOrder> {
-        let taking_amount = (Decimal::from(amount) * target_price).to_u64().unwrap_or(0);
+        // amount = raw token lamports, target_price = USD per human token
+        let human_tokens = Decimal::from(amount) / Decimal::from(10u64.pow(token_decimals as u32));
+        let taking_amount = (human_tokens * target_price * Decimal::from(1_000_000u64))
+            .to_u64()
+            .unwrap_or(0);
 
         let body = CreateOrderRequest {
             input_mint: mint.to_string(),
@@ -153,8 +158,13 @@ impl TriggerManager for EdgeTriggerManager {
         mint: &str,
         amount: u64,
         floor_price: Decimal,
+        token_decimals: u8,
     ) -> anyhow::Result<TriggerOrder> {
-        let taking_amount = (Decimal::from(amount) * floor_price).to_u64().unwrap_or(0);
+        // amount = raw token lamports, floor_price = USD per human token
+        let human_tokens = Decimal::from(amount) / Decimal::from(10u64.pow(token_decimals as u32));
+        let taking_amount = (human_tokens * floor_price * Decimal::from(1_000_000u64))
+            .to_u64()
+            .unwrap_or(0);
 
         let body = CreateOrderRequest {
             input_mint: mint.to_string(),
@@ -268,10 +278,12 @@ impl TriggerManager for EdgeTriggerManager {
         let tier2_price = position.entry_price * (dec!(1) + tp2_pct / dec!(100));
         let tier3_price = position.entry_price * (dec!(1) + tp3_pct / dec!(100));
 
-        let total = position.token_amount;
-        let tier1_amount = (total * dec!(33) / dec!(100)).to_u64().unwrap_or(0);
-        let tier2_amount = (total * dec!(33) / dec!(100)).to_u64().unwrap_or(0);
-        let tier3_amount = (total - Decimal::from(tier1_amount) - Decimal::from(tier2_amount))
+        // Convert human token_amount to raw lamports for the API
+        let decimals = position.token_decimals;
+        let raw_total = position.token_amount * Decimal::from(10u64.pow(decimals as u32));
+        let tier1_amount = (raw_total * dec!(33) / dec!(100)).to_u64().unwrap_or(0);
+        let tier2_amount = (raw_total * dec!(33) / dec!(100)).to_u64().unwrap_or(0);
+        let tier3_amount = (raw_total - Decimal::from(tier1_amount) - Decimal::from(tier2_amount))
             .to_u64()
             .unwrap_or(0);
 
@@ -283,9 +295,9 @@ impl TriggerManager for EdgeTriggerManager {
         );
 
         let (r1, r2, r3) = tokio::join!(
-            self.place_take_profit(&position.mint, tier1_amount, tier1_price),
-            self.place_take_profit(&position.mint, tier2_amount, tier2_price),
-            self.place_take_profit(&position.mint, tier3_amount, tier3_price),
+            self.place_take_profit(&position.mint, tier1_amount, tier1_price, decimals),
+            self.place_take_profit(&position.mint, tier2_amount, tier2_price, decimals),
+            self.place_take_profit(&position.mint, tier3_amount, tier3_price, decimals),
         );
 
         let mut order1 = r1?;
@@ -305,10 +317,12 @@ impl TriggerManager for EdgeTriggerManager {
         mint: &str,
         amount: u64,
         new_floor: Decimal,
+        token_decimals: u8,
     ) -> anyhow::Result<TriggerOrder> {
         debug!(old_order_id, mint, amount, %new_floor, "updating trailing stop");
 
         self.cancel_order(old_order_id).await?;
-        self.place_stop_loss(mint, amount, new_floor).await
+        self.place_stop_loss(mint, amount, new_floor, token_decimals)
+            .await
     }
 }

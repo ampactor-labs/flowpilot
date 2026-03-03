@@ -101,14 +101,11 @@ impl RiskManager {
 #[async_trait]
 impl RiskGate for RiskManager {
     async fn check_order(&self, order: &NewOrder, portfolio: &Portfolio) -> RiskDecision {
-        // 1. Circuit breaker
-        // We need a mutable check but the trait takes &self.
-        // The circuit breaker state is checked via is_active().
-        if self.circuit_breaker.is_active() {
-            debug!(order_id = %order.client_order_id, "order rejected: circuit breaker active");
-            return RiskDecision::Rejected {
-                reason: "circuit breaker is active",
-            };
+        // 1. Circuit breaker — evaluates drawdown and trips if needed
+        let cb_decision = self.circuit_breaker.check(portfolio);
+        if !matches!(cb_decision, RiskDecision::Approved) {
+            debug!(order_id = %order.client_order_id, "order rejected: circuit breaker");
+            return cb_decision;
         }
 
         // 2. Daily loss limit
@@ -147,13 +144,7 @@ impl RiskGate for RiskManager {
     }
 
     async fn check_drawdown(&self, portfolio: &Portfolio) -> RiskDecision {
-        // Check circuit breaker threshold without mutating
-        if portfolio.current_drawdown_pct >= self.circuit_breaker.max_drawdown_pct() {
-            return RiskDecision::Rejected {
-                reason: "drawdown exceeds circuit breaker threshold",
-            };
-        }
-        RiskDecision::Approved
+        self.circuit_breaker.check(portfolio)
     }
 
     fn record_trade(&mut self, trade: &Trade) {
