@@ -3,8 +3,10 @@
 //! Manages edge trading positions with graduated exit tiers, partial exit
 //! tracking, and JSON persistence for crash recovery.
 
+use chrono::{Duration, Utc};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 use tracing::{debug, info};
 
@@ -13,10 +15,22 @@ use crate::types::{
     CloseReason, ExitTier, PartialExit, Position, PositionStatus, TriggerOrder, TriggerOrderStatus,
 };
 
+/// JSON file structure with positions + cumulative P&L for crash recovery.
+#[derive(Debug, Serialize, Deserialize)]
+struct PositionFileData {
+    /// Cumulative realized P&L from all closed positions (survives pruning).
+    #[serde(default)]
+    cumulative_realized_pnl: Decimal,
+    /// Active + recently closed positions.
+    positions: Vec<Position>,
+}
+
 /// Manages the lifecycle of edge trading positions.
 pub struct EdgePositionManager {
     positions: Vec<Position>,
     config: EdgeConfig,
+    /// Accumulated realized P&L from all closed positions (including pruned).
+    cumulative_realized_pnl: Decimal,
 }
 
 impl EdgePositionManager {
@@ -25,6 +39,7 @@ impl EdgePositionManager {
         Self {
             positions: Vec::new(),
             config,
+            cumulative_realized_pnl: Decimal::ZERO,
         }
     }
 
@@ -283,14 +298,101 @@ impl EdgePositionManager {
             .sum()
     }
 
-    /// Calculate position size for a new entry using dynamic compounding.
-    /// Divides available USDC equally across remaining slots.
-    pub fn calculate_position_size(&self, available_usdc: Decimal) -> Decimal {
-        let remaining_slots = self.config.max_positions.saturating_sub(self.open_count());
+    /// Realized P&L from all closed positions (partial exits minus entry costs).
+    pub fn realized_pnl(&self) -> Decimal {
+        let exit_proceeds: Decimal = self
+            .positions
+            .iter()
+            .filter(|p| matches!(p.status, PositionStatus::Closed(_)))
+            .flat_map(|p| &p.partial_exits)
+            .map(|e| e.usd_received)
+            .sum();
+
+        let entry_costs: Decimal = self
+            .positions
+            .iter()
+            .filter(|p| matches!(p.status, PositionStatus::Closed(_)))
+            .map(|p| p.entry_amount_usd)
+            .sum();
+
+        // Include cumulative P&L from pruned positions
+        self.cumulative_realized_pnl + exit_proceeds - entry_costs
+    }
+
+    /// Effective budget: base budget + realized profits (if compounding enabled).
+    /// Floored at zero to prevent negative budgets.
+    pub fn effective_budget(&self) -> Decimal {
+        if self.config.compound_profits {
+            (self.config.seed_budget_usd + self.realized_pnl()).max(Decimal::ZERO)
+        } else {
+            self.config.seed_budget_usd
+        }
+    }
+
+    /// Dynamic max positions based on target_position_usd or legacy max_positions.
+    pub fn dynamic_max_positions(&self) -> usize {
+        if self.config.target_position_usd > Decimal::ZERO {
+            let budget = self.effective_budget();
+            let raw = (budget / self.config.target_position_usd)
+                .to_string()
+                .parse::<f64>()
+                .unwrap_or(0.0) as usize;
+            raw.clamp(self.config.min_positions, self.config.max_positions_cap)
+        } else {
+            self.config.max_positions
+        }
+    }
+
+    /// Calculate position size for a new entry with bounds and liquidity cap.
+    /// Returns 0 if size would be below minimum (skip this entry).
+    pub fn calculate_position_size(
+        &self,
+        available_usdc: Decimal,
+        pool_liquidity_usd: Option<Decimal>,
+    ) -> Decimal {
+        let max_positions = self.dynamic_max_positions();
+        let remaining_slots = max_positions.saturating_sub(self.open_count());
         if remaining_slots == 0 || available_usdc <= Decimal::ZERO {
             return Decimal::ZERO;
         }
-        available_usdc / Decimal::from(remaining_slots as u64)
+
+        let mut size = available_usdc / Decimal::from(remaining_slots as u64);
+
+        // Cap at max_position_usd
+        if size > self.config.max_position_usd {
+            size = self.config.max_position_usd;
+        }
+
+        // Cap at max_position_liquidity_pct of pool
+        if let Some(liquidity) = pool_liquidity_usd {
+            let liquidity_cap =
+                liquidity * Decimal::try_from(self.config.max_position_liquidity_pct).unwrap_or(dec!(2.0)) / dec!(100);
+            if size > liquidity_cap {
+                size = liquidity_cap;
+            }
+        }
+
+        // Below minimum → skip
+        if size < self.config.min_position_usd {
+            return Decimal::ZERO;
+        }
+
+        size
+    }
+
+    /// Determine exit mode for a given position size.
+    ///
+    /// Returns `"graduated"` (3 tiers), `"simple"` (1 TP + stop), or `"stop_only"`
+    /// based on whether the position value can satisfy Jupiter's minimum order size.
+    pub fn exit_mode(&self, position_size: Decimal) -> &'static str {
+        let min_graduated = self.config.min_exit_order_usd / dec!(0.33);
+        if position_size >= min_graduated {
+            "graduated"
+        } else if position_size >= self.config.min_exit_order_usd {
+            "simple"
+        } else {
+            "stop_only"
+        }
     }
 
     /// Estimate portfolio value based on current prices.
@@ -301,25 +403,69 @@ impl EdgePositionManager {
             .sum()
     }
 
-    /// Persist positions to JSON file.
+    /// Persist positions to JSON file with 30-day pruning.
     pub fn save(&self) -> anyhow::Result<()> {
         let dir = Path::new(&self.config.data_dir);
         std::fs::create_dir_all(dir)?;
         let path = dir.join("edge_positions.json");
-        let json = serde_json::to_string_pretty(&self.positions)?;
+
+        // Prune: keep open positions + closed within last 30 days
+        let cutoff = Utc::now() - Duration::days(30);
+        let cutoff_ts = cutoff.timestamp();
+
+        // Accumulate P&L from positions about to be pruned
+        let mut pnl_from_pruned = self.cumulative_realized_pnl;
+        let to_persist: Vec<&Position> = self
+            .positions
+            .iter()
+            .filter(|p| {
+                if self.is_open(&p.status) {
+                    return true; // always keep open
+                }
+                // Closed: keep if within 30 days, otherwise accumulate P&L
+                if p.opened_at > cutoff_ts {
+                    true
+                } else {
+                    // About to be pruned — accumulate its P&L
+                    let exit_value: Decimal = p.partial_exits.iter().map(|e| e.usd_received).sum();
+                    pnl_from_pruned += exit_value - p.entry_amount_usd;
+                    false
+                }
+            })
+            .collect();
+
+        let file_data = PositionFileData {
+            cumulative_realized_pnl: pnl_from_pruned,
+            positions: to_persist.into_iter().cloned().collect(),
+        };
+        let json = serde_json::to_string_pretty(&file_data)?;
         std::fs::write(&path, json)?;
-        debug!(path = %path.display(), count = self.positions.len(), "positions saved");
+        debug!(
+            path = %path.display(),
+            count = file_data.positions.len(),
+            cumulative_pnl = %pnl_from_pruned,
+            "positions saved"
+        );
         Ok(())
     }
 
-    /// Load positions from JSON file.
+    /// Load positions from JSON file. Supports both new format (PositionFileData)
+    /// and legacy format (bare Vec<Position>).
     pub fn load(&mut self) -> anyhow::Result<()> {
         let path = Path::new(&self.config.data_dir).join("edge_positions.json");
         if path.exists() {
             let data = std::fs::read_to_string(&path)?;
-            self.positions = serde_json::from_str(&data)?;
+            // Try new format first, fall back to legacy bare array
+            if let Ok(file_data) = serde_json::from_str::<PositionFileData>(&data) {
+                self.positions = file_data.positions;
+                self.cumulative_realized_pnl = file_data.cumulative_realized_pnl;
+            } else {
+                self.positions = serde_json::from_str(&data)?;
+                self.cumulative_realized_pnl = Decimal::ZERO;
+            }
             info!(
                 count = self.positions.len(),
+                cumulative_pnl = %self.cumulative_realized_pnl,
                 path = %path.display(),
                 "positions loaded"
             );
@@ -390,19 +536,29 @@ mod tests {
             enabled: true,
             scan_interval_secs: 300,
             max_positions,
-            total_budget_usd: dec!(100.00),
+            seed_budget_usd: dec!(100.00),
+            compound_profits: true,
+            min_position_usd: dec!(5.00),
+            max_position_usd: dec!(500.00),
+            max_position_liquidity_pct: 2.0,
+            target_position_usd: Decimal::ZERO,
+            min_positions: 2,
+            max_positions_cap: 20,
+            min_exit_order_usd: dec!(5.00),
             min_signal_score: 0.3,
             min_liquidity_usd: 10_000.0,
             min_volume_24h: 5_000.0,
             min_price_change_1h: 2.0,
             max_risk_score: 30,
             trailing_stop_pct: dec!(15.0),
-            take_profit_tier1_pct: dec!(50.0),
-            take_profit_tier2_pct: dec!(100.0),
+            take_profit_tier1_pct: dec!(30.0),
+            take_profit_tier2_pct: dec!(80.0),
             take_profit_tier3_pct: dec!(200.0),
             max_position_age_hours: 48,
             circuit_breaker_pct: dec!(20.0),
             max_slippage_bps: 100,
+            min_token_age_hours: 1.0,
+            min_sol_reserve: 0.05,
             copy_trade_enabled: false,
             copy_wallets: vec![],
             copy_fixed_amount_usd: dec!(10.0),
@@ -646,7 +802,7 @@ mod tests {
         let mgr = EdgePositionManager::new(make_config(4, &tmp));
 
         // No open positions: 4 slots, $100 available -> $25 each
-        let size = mgr.calculate_position_size(dec!(100.00));
+        let size = mgr.calculate_position_size(dec!(100.00), None);
         assert_eq!(size, dec!(25.00));
     }
 
@@ -676,7 +832,7 @@ mod tests {
         );
 
         assert_eq!(mgr.open_count(), 2);
-        let size = mgr.calculate_position_size(dec!(100.00));
+        let size = mgr.calculate_position_size(dec!(100.00), None);
         assert_eq!(size, Decimal::ZERO);
     }
 
@@ -762,5 +918,262 @@ mod tests {
         assert_eq!(loaded.partial_exits.len(), 1);
         assert_eq!(loaded.partial_exits[0].usd_received, dec!(499.50));
         assert_eq!(loaded.status, PositionStatus::PartiallyExited);
+    }
+
+    // ── New: Dynamic sizing, compounding, bounds, pruning tests ──
+
+    #[test]
+    fn position_size_capped_by_max() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = make_config(4, &tmp);
+        config.max_position_usd = dec!(50.00);
+        let mgr = EdgePositionManager::new(config);
+
+        // 4 slots, $1000 available → $250 each, but capped at $50
+        let size = mgr.calculate_position_size(dec!(1000.00), None);
+        assert_eq!(size, dec!(50.00));
+    }
+
+    #[test]
+    fn position_size_capped_by_liquidity() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = make_config(4, &tmp);
+        config.max_position_liquidity_pct = 2.0;
+        let mgr = EdgePositionManager::new(config);
+
+        // 4 slots, $100 available → $25 each
+        // But pool liquidity is $500, 2% = $10 → capped at $10
+        let size = mgr.calculate_position_size(dec!(100.00), Some(dec!(500.00)));
+        assert_eq!(size, dec!(10.00));
+    }
+
+    #[test]
+    fn position_size_below_min_returns_zero() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = make_config(4, &tmp);
+        config.min_position_usd = dec!(5.00);
+        let mgr = EdgePositionManager::new(config);
+
+        // 4 slots, $10 available → $2.50 each, below $5 min → zero
+        let size = mgr.calculate_position_size(dec!(10.00), None);
+        assert_eq!(size, Decimal::ZERO);
+    }
+
+    #[test]
+    fn compounding_gains_increase_budget() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = make_config(4, &tmp);
+        config.seed_budget_usd = dec!(100.00);
+        config.compound_profits = true;
+        let mut mgr = EdgePositionManager::new(config);
+
+        // Open and close a profitable position
+        let pos = mgr.open_position(
+            "PROFIT".to_string(),
+            "P".to_string(),
+            dec!(1.0),
+            dec!(50.0),
+            dec!(50),
+            vec![make_trigger_order("ORD-P", ExitTier::TakeProfit1, 50, dec!(2.0))],
+            9,
+        );
+        // Record sell at $100 (100% gain on $50 entry)
+        mgr.record_trigger_fill(&pos.id, "ORD-P", dec!(100.0), "SIG".to_string());
+
+        assert_eq!(mgr.realized_pnl(), dec!(50.0)); // $100 - $50 = $50 profit
+        assert_eq!(mgr.effective_budget(), dec!(150.0)); // $100 base + $50 profit
+    }
+
+    #[test]
+    fn compounding_losses_decrease_budget_floored_at_zero() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = make_config(4, &tmp);
+        config.seed_budget_usd = dec!(20.00);
+        config.compound_profits = true;
+        let mut mgr = EdgePositionManager::new(config);
+
+        // Open and close a losing position
+        let pos = mgr.open_position(
+            "LOSS".to_string(),
+            "L".to_string(),
+            dec!(1.0),
+            dec!(20.0),
+            dec!(20),
+            vec![make_trigger_order("ORD-L", ExitTier::TrailingStop, 20, dec!(0.1))],
+            9,
+        );
+        // Sell at $2 (90% loss on $20 entry)
+        mgr.record_trigger_fill(&pos.id, "ORD-L", dec!(2.0), "SIG".to_string());
+
+        assert_eq!(mgr.realized_pnl(), dec!(-18.0)); // $2 - $20 = -$18
+        assert_eq!(mgr.effective_budget(), dec!(2.0)); // $20 - $18 = $2
+    }
+
+    #[test]
+    fn compounding_disabled_uses_base_budget() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = make_config(4, &tmp);
+        config.seed_budget_usd = dec!(100.00);
+        config.compound_profits = false;
+        let mut mgr = EdgePositionManager::new(config);
+
+        // Same profitable position
+        let pos = mgr.open_position(
+            "PROFIT2".to_string(),
+            "P2".to_string(),
+            dec!(1.0),
+            dec!(50.0),
+            dec!(50),
+            vec![make_trigger_order("ORD-P2", ExitTier::TakeProfit1, 50, dec!(2.0))],
+            9,
+        );
+        mgr.record_trigger_fill(&pos.id, "ORD-P2", dec!(100.0), "SIG".to_string());
+
+        assert_eq!(mgr.realized_pnl(), dec!(50.0));
+        assert_eq!(mgr.effective_budget(), dec!(100.0)); // Unchanged
+    }
+
+    #[test]
+    fn dynamic_positions_scales_with_budget() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = make_config(4, &tmp);
+        config.target_position_usd = dec!(5.00);
+        config.min_positions = 2;
+        config.max_positions_cap = 20;
+        config.seed_budget_usd = dec!(100.00);
+        let mgr = EdgePositionManager::new(config);
+
+        // $100 / $5 = 20 → clamped at cap (20)
+        assert_eq!(mgr.dynamic_max_positions(), 20);
+    }
+
+    #[test]
+    fn dynamic_positions_clamped_at_min() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = make_config(4, &tmp);
+        config.target_position_usd = dec!(100.00);
+        config.min_positions = 2;
+        config.max_positions_cap = 20;
+        config.seed_budget_usd = dec!(20.00);
+        let mgr = EdgePositionManager::new(config);
+
+        // $20 / $100 = 0 → clamped to min_positions (2)
+        assert_eq!(mgr.dynamic_max_positions(), 2);
+    }
+
+    #[test]
+    fn dynamic_positions_disabled_when_target_zero() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = make_config(4, &tmp);
+        config.target_position_usd = Decimal::ZERO;
+        config.max_positions = 7;
+        let mgr = EdgePositionManager::new(config);
+
+        // target=0 → use legacy max_positions
+        assert_eq!(mgr.dynamic_max_positions(), 7);
+    }
+
+    #[test]
+    fn save_load_preserves_cumulative_pnl() {
+        let tmp = TempDir::new().unwrap();
+        let mut mgr = EdgePositionManager::new(make_config(4, &tmp));
+        mgr.cumulative_realized_pnl = dec!(42.50);
+
+        mgr.save().expect("save should succeed");
+
+        let mut mgr2 = EdgePositionManager::new(make_config(4, &tmp));
+        mgr2.load().expect("load should succeed");
+        assert_eq!(mgr2.cumulative_realized_pnl, dec!(42.50));
+    }
+
+    // ── Adaptive exit mode tests ──
+
+    #[test]
+    fn exit_mode_graduated_above_threshold() {
+        // min_exit_order_usd = $5, so min_graduated = $5 / 0.33 = ~$15.15
+        let tmp = TempDir::new().unwrap();
+        let mgr = EdgePositionManager::new(make_config(4, &tmp));
+        assert_eq!(mgr.exit_mode(dec!(20.00)), "graduated");
+        assert_eq!(mgr.exit_mode(dec!(15.16)), "graduated");
+    }
+
+    #[test]
+    fn exit_mode_simple_between_thresholds() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = EdgePositionManager::new(make_config(4, &tmp));
+        // $5 <= position < ~$15.15 → simple
+        assert_eq!(mgr.exit_mode(dec!(5.00)), "simple");
+        assert_eq!(mgr.exit_mode(dec!(10.00)), "simple");
+        assert_eq!(mgr.exit_mode(dec!(15.00)), "simple");
+    }
+
+    #[test]
+    fn exit_mode_stop_only_below_minimum() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = EdgePositionManager::new(make_config(4, &tmp));
+        // < $5 → stop_only
+        assert_eq!(mgr.exit_mode(dec!(4.99)), "stop_only");
+        assert_eq!(mgr.exit_mode(dec!(1.00)), "stop_only");
+    }
+
+    // ── Duplicate mint guard test ──
+
+    #[test]
+    fn held_mints_includes_needs_exit_placement() {
+        use std::collections::HashSet;
+        let tmp = TempDir::new().unwrap();
+        let mut mgr = EdgePositionManager::new(make_config(4, &tmp));
+
+        // Add an open position
+        let open_pos = Position {
+            id: "p1".into(),
+            mint: "MINT_OPEN".into(),
+            symbol: "OPEN".into(),
+            entry_price: dec!(1.0),
+            entry_amount_usd: dec!(10.0),
+            token_amount: dec!(10.0),
+            remaining_tokens: dec!(10.0),
+            token_decimals: 9,
+            current_price: dec!(1.0),
+            highest_price: dec!(1.0),
+            pnl_pct: Decimal::ZERO,
+            trigger_orders: vec![],
+            partial_exits: vec![],
+            opened_at: 1000,
+            status: PositionStatus::Open,
+            exit_retry_count: 0,
+        };
+        // Add a NeedsExitPlacement position
+        let needs_exit_pos = Position {
+            id: "p2".into(),
+            mint: "MINT_NEEDS_EXIT".into(),
+            symbol: "NEEDS".into(),
+            entry_price: dec!(2.0),
+            entry_amount_usd: dec!(20.0),
+            token_amount: dec!(10.0),
+            remaining_tokens: dec!(10.0),
+            token_decimals: 9,
+            current_price: dec!(2.0),
+            highest_price: dec!(2.0),
+            pnl_pct: Decimal::ZERO,
+            trigger_orders: vec![],
+            partial_exits: vec![],
+            opened_at: 1000,
+            status: PositionStatus::NeedsExitPlacement,
+            exit_retry_count: 0,
+        };
+        mgr.positions.push(open_pos);
+        mgr.positions.push(needs_exit_pos);
+
+        // Build held_mints set (same logic as strategy.rs duplicate guard)
+        let held_mints: HashSet<String> = mgr
+            .open_positions()
+            .iter()
+            .map(|p| p.mint.clone())
+            .collect();
+
+        assert!(held_mints.contains("MINT_OPEN"));
+        assert!(held_mints.contains("MINT_NEEDS_EXIT"));
+        assert!(!held_mints.contains("NEW_MINT"));
     }
 }

@@ -22,7 +22,7 @@
 //!     pair: "SOL/USDC".into(),
 //!     purchase_amount_usd: dec!(10),
 //!     interval_secs: 3600,
-//!     total_budget_usd: dec!(1000),
+//!     seed_budget_usd: dec!(1000),
 //!     max_price_usd: Some(dec!(200)),
 //!     min_price_usd: None,
 //!     use_jito: false,

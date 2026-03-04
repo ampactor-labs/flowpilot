@@ -16,7 +16,7 @@ use serde::Deserialize;
 /// - `pair`: Trading pair (e.g., "SOL/USDC"). Required.
 /// - `purchase_amount_usd`: Amount in USD to spend per purchase. Required.
 /// - `interval_secs`: Seconds between purchases. Range: 60 to 86400. Required.
-/// - `total_budget_usd`: Maximum total to spend in USD. Required.
+/// - `seed_budget_usd`: Maximum total to spend in USD. Required.
 /// - `max_price_usd`: Skip purchase if price exceeds this. Optional.
 /// - `min_price_usd`: Skip purchase if price is below this. Optional.
 /// - `use_jito`: Use Jito bundles for MEV protection. Default: false.
@@ -25,7 +25,7 @@ use serde::Deserialize;
 /// ## Validation
 /// - purchase_amount_usd must be > 0
 /// - interval_secs must be >= 60
-/// - total_budget_usd must be >= purchase_amount_usd
+/// - seed_budget_usd must be >= purchase_amount_usd
 /// - max_price_usd must be > min_price_usd if both are specified
 ///
 /// ## Example TOML
@@ -35,7 +35,7 @@ use serde::Deserialize;
 /// pair = "SOL/USDC"
 /// purchase_amount_usd = "10.00"
 /// interval_secs = 3600
-/// total_budget_usd = "1000.00"
+/// seed_budget_usd = "1000.00"
 /// max_price_usd = "200.00"
 /// use_jito = true
 /// ```
@@ -53,7 +53,7 @@ pub struct DcaConfig {
     pub interval_secs: u64,
     /// Total budget in USD.
     /// Strategy stops when this is exhausted.
-    pub total_budget_usd: Decimal,
+    pub seed_budget_usd: Decimal,
     /// Maximum price (USD) to execute a purchase.
     /// If current price exceeds this, the purchase is skipped.
     pub max_price_usd: Option<Decimal>,
@@ -83,8 +83,8 @@ impl DcaConfig {
         if self.interval_secs < 60 {
             return Some("interval_secs must be at least 60");
         }
-        if self.total_budget_usd < self.purchase_amount_usd {
-            return Some("total_budget_usd must be >= purchase_amount_usd");
+        if self.seed_budget_usd < self.purchase_amount_usd {
+            return Some("seed_budget_usd must be >= purchase_amount_usd");
         }
         if let (Some(min), Some(max)) = (self.min_price_usd, self.max_price_usd)
             && min >= max
@@ -99,7 +99,7 @@ impl DcaConfig {
         if self.purchase_amount_usd.is_zero() {
             return 0;
         }
-        (self.total_budget_usd / self.purchase_amount_usd)
+        (self.seed_budget_usd / self.purchase_amount_usd)
             .floor()
             .to_string()
             .parse()
@@ -118,7 +118,7 @@ mod tests {
             pair: "SOL/USDC".into(),
             purchase_amount_usd: dec!(10),
             interval_secs: 3600,
-            total_budget_usd: dec!(1000),
+            seed_budget_usd: dec!(1000),
             max_price_usd: Some(dec!(200)),
             min_price_usd: Some(dec!(50)),
             use_jito: false,
@@ -158,10 +158,10 @@ mod tests {
     #[test]
     fn test_invalid_budget() {
         let mut config = valid_config();
-        config.total_budget_usd = dec!(5);
+        config.seed_budget_usd = dec!(5);
         assert_eq!(
             config.validate(),
-            Some("total_budget_usd must be >= purchase_amount_usd")
+            Some("seed_budget_usd must be >= purchase_amount_usd")
         );
     }
 
@@ -182,7 +182,7 @@ mod tests {
         assert_eq!(config.max_purchases(), 100);
 
         let mut small_budget = valid_config();
-        small_budget.total_budget_usd = dec!(25);
+        small_budget.seed_budget_usd = dec!(25);
         assert_eq!(small_budget.max_purchases(), 2);
     }
 

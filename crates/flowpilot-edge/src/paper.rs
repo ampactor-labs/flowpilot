@@ -34,7 +34,7 @@ pub struct PaperExecutor {
 impl PaperExecutor {
     /// Create a new paper executor with initial USDC balance from config.
     pub fn new(config: EdgeConfig) -> Self {
-        let balance = config.total_budget_usd;
+        let balance = config.seed_budget_usd;
         Self {
             config,
             http: reqwest::Client::builder()
@@ -301,21 +301,24 @@ impl TriggerManager for PaperTriggerManager {
         // Convert human token amount to raw lamports
         let raw_total = position.remaining_tokens * Decimal::from(10u64.pow(decimals as u32));
 
-        // TP1: sell 33% at entry * 1.5
+        // Use config TP percentages: entry * (1 + tp_pct/100)
+        let hundred = rust_decimal_macros::dec!(100);
+
+        // TP1: sell 33% at entry * (1 + tp1_pct/100)
         let tp1_amount = (raw_total * Decimal::new(33, 2)).to_u64().unwrap_or(0);
-        let tp1_price = entry * Decimal::new(15, 1); // 1.5x
+        let tp1_price = entry * (Decimal::ONE + self.config.take_profit_tier1_pct / hundred);
 
-        // TP2: sell 33% at entry * 2.0
+        // TP2: sell 33% at entry * (1 + tp2_pct/100)
         let tp2_amount = (raw_total * Decimal::new(33, 2)).to_u64().unwrap_or(0);
-        let tp2_price = entry * Decimal::new(2, 0); // 2.0x
+        let tp2_price = entry * (Decimal::ONE + self.config.take_profit_tier2_pct / hundred);
 
-        // TP3: sell remaining at entry * 3.0
+        // TP3: sell remaining at entry * (1 + tp3_pct/100)
         let tp3_amount = raw_total
             .to_u64()
             .unwrap_or(0)
             .saturating_sub(tp1_amount)
             .saturating_sub(tp2_amount);
-        let tp3_price = entry * Decimal::new(3, 0); // 3.0x
+        let tp3_price = entry * (Decimal::ONE + self.config.take_profit_tier3_pct / hundred);
 
         let mut result = Vec::with_capacity(3);
 
@@ -403,19 +406,29 @@ mod tests {
             enabled: true,
             scan_interval_secs: 300,
             max_positions: 4,
-            total_budget_usd: budget,
+            seed_budget_usd: budget,
+            compound_profits: true,
+            min_position_usd: dec!(5.00),
+            max_position_usd: dec!(500.00),
+            max_position_liquidity_pct: 2.0,
+            target_position_usd: Decimal::ZERO,
+            min_positions: 2,
+            max_positions_cap: 20,
+            min_exit_order_usd: dec!(5.00),
             min_signal_score: 0.3,
             min_liquidity_usd: 10_000.0,
             min_volume_24h: 5_000.0,
             min_price_change_1h: 2.0,
             max_risk_score: 30,
             trailing_stop_pct: dec!(15.0),
-            take_profit_tier1_pct: dec!(50.0),
-            take_profit_tier2_pct: dec!(100.0),
+            take_profit_tier1_pct: dec!(30.0),
+            take_profit_tier2_pct: dec!(80.0),
             take_profit_tier3_pct: dec!(200.0),
             max_position_age_hours: 48,
             circuit_breaker_pct: dec!(20.0),
             max_slippage_bps: 100,
+            min_token_age_hours: 1.0,
+            min_sol_reserve: 0.05,
             copy_trade_enabled: false,
             copy_wallets: vec![],
             copy_fixed_amount_usd: dec!(10.0),
@@ -592,21 +605,21 @@ mod tests {
             "should place exactly 3 graduated exit orders"
         );
 
-        // TP1 at 1.5x entry
+        // TP1 at +30% = entry * 1.3
         let tp1 = orders
             .iter()
             .find(|o| o.tier == Some(ExitTier::TakeProfit1))
             .unwrap();
-        assert_eq!(tp1.target_price, dec!(1.00) * dec!(1.5));
+        assert_eq!(tp1.target_price, dec!(1.00) * dec!(1.3));
 
-        // TP2 at 2.0x entry
+        // TP2 at +80% = entry * 1.8
         let tp2 = orders
             .iter()
             .find(|o| o.tier == Some(ExitTier::TakeProfit2))
             .unwrap();
-        assert_eq!(tp2.target_price, dec!(1.00) * dec!(2.0));
+        assert_eq!(tp2.target_price, dec!(1.00) * dec!(1.8));
 
-        // TP3 at 3.0x entry
+        // TP3 at +200% = entry * 3.0
         let tp3 = orders
             .iter()
             .find(|o| o.tier == Some(ExitTier::TakeProfit3))

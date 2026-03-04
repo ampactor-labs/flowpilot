@@ -2,12 +2,14 @@
 
 Unified Solana trading platform: grid trading, arbitrage, and LP management.
 
-flowpilot runs multiple strategies: a **grid trading strategy** that places
-layered limit orders on centralized exchanges (currently Crypto.com), and a
-**Solana arbitrage strategy** that scans for price discrepancies across DEXs
-(Jupiter, Raydium, Orca) and executes atomic swaps via Jito bundles.
+flowpilot runs six strategies: **grid trading** on centralized exchanges
+(Crypto.com), **Solana DEX arbitrage** via Jito bundles, **concentrated LP
+management** on Orca Whirlpools, **dollar-cost averaging**, and two
+signal-driven momentum strategies (**alpha** and **edge**) that discover
+trending Solana tokens, filter through safety checks, and execute swaps via
+Jupiter.
 
-Both strategies share a unified risk management layer, P&L tracking, and
+All strategies share a unified risk management layer, P&L tracking, and
 optional Telegram notifications.
 
 ## Features
@@ -144,6 +146,7 @@ cargo run -p flowpilot -- run --strategy arb
 
 ```bash
 flowpilot run --strategy <grid|arb|lp|dca|alpha|edge|all>  # Run strategies
+flowpilot run --strategy edge -c config/edge.toml         # Edge (dedicated config)
 flowpilot run --paper                        # Paper trading mode
 flowpilot status                             # P&L summary
 flowpilot backtest -c config.toml -p prices.csv  # Backtest strategies
@@ -190,9 +193,9 @@ upper_price = "52000"      # Top of the grid range
 lower_price = "48000"      # Bottom of the grid range
 grid_count = 20            # Number of grid levels (= number of limit orders)
 grid_type = "arithmetic"   # "arithmetic" (equal price gaps) or "geometric" (equal % gaps)
-total_investment = "200"   # Total quote currency to deploy across all grid levels
-# take_profit = "55000"    # Optional: close all positions and exit above this price
-# stop_loss = "45000"      # Optional: close all positions and exit below this price
+total_investment_usd = "200"   # Total quote currency to deploy across all grid levels
+# take_profit_price = "55000"    # Optional: close all positions and exit above this price
+# stop_loss_price = "45000"      # Optional: close all positions and exit below this price
 ```
 
 **How to set the range:** Look at the asset's recent trading range over the
@@ -235,7 +238,7 @@ SOL/USDC.
 [risk]
 max_drawdown_pct = "10"    # Halt all trading if portfolio drops 10% from peak
 max_position_pct = "50"    # No single position can exceed 50% of portfolio
-daily_loss_limit = "50"    # Halt trading after $50 loss in one day
+daily_loss_limit_usd = "50"    # Halt trading after $50 loss in one day
 max_open_orders = 50       # Maximum simultaneous open orders
 circuit_breaker_cooldown_secs = 300  # Wait 5 minutes after circuit breaker trips
 ```
@@ -251,7 +254,7 @@ the cooldown period.
 api_key = "${CEX_API_KEY}"         # From .env
 secret_key = "${CEX_SECRET_KEY}"   # From .env
 testnet = false
-recv_window = 5000                 # Request validity window in ms
+recv_window_ms = 5000              # Request validity window in ms
 base_url = "https://api.crypto.com/exchange/v1"
 ws_url = "wss://stream.crypto.com/exchange/v1/market"
 ```
@@ -298,33 +301,9 @@ data_dir = "data"
 
 ### `[edge]` -- Edge Signal Strategy (Optional)
 
-```toml
-[edge]
-enabled = true
-paper_mode = true              # ALWAYS start true; set false only for live
-scan_interval_secs = 300
-max_positions = 4
-total_budget_usd = "20.00"
-min_signal_score = 0.3         # Minimum composite signal score (0.0-1.0)
-min_liquidity_usd = 10000.0
-min_volume_24h = 5000.0
-min_price_change_1h = 2.0
-max_risk_score = 30
-trailing_stop_pct = "15.0"
-take_profit_tier1_pct = "50.0"   # Sell 33% at +50%
-take_profit_tier2_pct = "100.0"  # Sell 50% of remainder at +100%
-take_profit_tier3_pct = "200.0"  # Sell all at +200%
-max_position_age_hours = 48
-circuit_breaker_pct = "25.0"     # Halt new entries at 25% portfolio drawdown
-max_slippage_bps = 300
-copy_trade_enabled = false
-# copy_wallets = ["WalletAddress..."]
-copy_fixed_amount_usd = "5.00"
-tokensafe_url = "https://tokensafe-production.up.railway.app"
-# jupiter_api_key = "${JUP_API_KEY}"
-# helius_api_key = "${HELIUS_API_KEY}"  # Required for copy trading
-data_dir = "data/edge"
-```
+Edge uses a dedicated config file (`config/edge.toml`). See the
+[Edge Strategy Guide](#edge-strategy-guide) for full configuration reference
+and the [Configuration](#configuration-1) subsection for all fields.
 
 ### `[solana]` -- Solana Connection (Optional)
 
@@ -366,7 +345,7 @@ The bot profits from the oscillation within the range.
 |-----------|-------------|----------|------------|
 | `grid_count` | 10 | 20 | 40 |
 | Range width | 5% of price | 10% of price | 15%+ of price |
-| `total_investment` | $100-200 | $500-1000 | $2000+ |
+| `total_investment_usd` | $100-200 | $500-1000 | $2000+ |
 | `stop_loss` | Set tight | Set moderate | Optional |
 
 **Arithmetic vs. geometric grids:**
@@ -659,6 +638,12 @@ Edge defaults to `paper_mode = true`. In paper mode, `PaperExecutor` simulates
 swap execution and `PaperTriggerManager` simulates trigger order placement without
 touching the blockchain. Use paper mode to validate strategy logic before going live.
 
+```bash
+cargo run -p flowpilot -- run --strategy edge -c config/edge.toml
+```
+
+To go live, set `paper_mode = false` in `config/edge.toml`:
+
 ```toml
 [edge]
 paper_mode = false  # Set to false only when ready for live trading
@@ -668,7 +653,7 @@ paper_mode = false  # Set to false only when ready for live trading
 
 1. **Fund wallet**: create a dedicated bot wallet (`solana-keygen new --outfile ~/.config/solana/flowpilot-keypair.json`) and send $20+ SOL + USDC to it
 2. **Set up `.env`**: copy `.env.example`, fill in `SOLANA_KEYPAIR_PATH`, `TOKENSAFE_API_KEY`, `JUP_API_KEY`, and Telegram credentials
-3. **Paper test**: run with `paper_mode = true` for 15-30 minutes, verify scans, safety scores, entry/exit logic, and Telegram alerts
+3. **Paper test**: run with `paper_mode = true` for 15-30 minutes — `cargo run -p flowpilot -- run --strategy edge -c config/edge.toml` — verify scans, safety scores, entry/exit logic, and Telegram alerts
 4. **Switch to live**: set `paper_mode = false` in `config/edge.toml`
 5. **Monitor**: watch Telegram alerts + logs (`log_level = "debug"` initially), check positions and trigger order fills
 
@@ -783,7 +768,7 @@ range_upper_pct = "10"          # Upper bound: current price + 10%
 rebalance_threshold_pct = "5"   # Trigger rebalance when price moves 5% from center
 max_slippage_bps = 50
 compound_fees = true
-compound_threshold = "10"       # Minimum $10 accumulated fees to trigger compound
+compound_threshold_usd = "10"   # Minimum $10 accumulated fees to trigger compound
 monitor_interval_secs = 60
 ```
 
@@ -1120,6 +1105,25 @@ This is expected on popular pairs. Try:
 - Adding less popular token pairs
 - Reducing `scan_interval_ms` for faster scanning
 - Increasing `jito_tip_lamports` during congested periods
+
+### Alpha/edge: "no candidates found" every cycle
+
+This is normal when the market is quiet. Candidates must pass all filters
+(liquidity, volume, momentum, risk score). Lower `min_price_change_1h` or
+`min_signal_score` to widen the funnel, but expect more noise.
+
+### Alpha/edge: "tokensafe rate limited" / 429 errors
+
+Free TokenSafe tier allows ~10 requests/minute. Alpha has a built-in 6-second
+sleep between checks. For edge, set `TOKENSAFE_API_KEY` in `.env` for
+enterprise access (600/min, no delays).
+
+### Alpha/edge: "Jupiter Ultra swap failed"
+
+Jupiter Ultra may reject swaps due to insufficient liquidity, excessive
+slippage, or temporary API issues. Check that your wallet has enough USDC
+and SOL (for gas). Increase `max_slippage_bps` if legitimate swaps are
+failing on volatile tokens.
 
 ### Build fails on Solana crates
 

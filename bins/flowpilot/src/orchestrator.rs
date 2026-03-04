@@ -147,7 +147,7 @@ impl Orchestrator {
                 pair: dca_config.pair.clone(),
                 purchase_amount_usd: dca_config.purchase_amount_usd,
                 interval_secs: dca_config.interval_secs,
-                total_budget_usd: dca_config.total_budget_usd,
+                seed_budget_usd: dca_config.seed_budget_usd,
                 max_price_usd: dca_config.max_price_usd,
                 min_price_usd: dca_config.min_price_usd,
                 use_jito: dca_config.use_jito,
@@ -174,7 +174,7 @@ impl Orchestrator {
                     Ok(alpha_strategy) => {
                         strategies.push(alpha_strategy);
                         info!(
-                            budget = %alpha_config.total_budget_usd,
+                            budget = %alpha_config.seed_budget_usd,
                             max_positions = alpha_config.max_positions,
                             "alpha strategy enabled"
                         );
@@ -201,11 +201,11 @@ impl Orchestrator {
             && edge_config.enabled
         {
             if let Some(ref sol_config) = self.config.solana {
-                match self.create_edge_strategy(edge_config, sol_config, risk_gate.clone()) {
+                match self.create_edge_strategy(edge_config, sol_config, risk_gate.clone(), notifier.clone()) {
                     Ok(edge_strategy) => {
                         strategies.push(edge_strategy);
                         info!(
-                            budget = %edge_config.total_budget_usd,
+                            budget = %edge_config.seed_budget_usd,
                             max_positions = edge_config.max_positions,
                             paper = edge_config.paper_mode,
                             "edge strategy enabled"
@@ -396,11 +396,22 @@ impl Orchestrator {
         edge_config: &flowpilot_core::config::EdgeConfig,
         sol_config: &flowpilot_core::config::SolanaConfig,
         risk_gate: Arc<RwLock<dyn RiskGate>>,
+        notifier: Option<Arc<dyn Notifier>>,
     ) -> Result<Box<dyn Strategy>, anyhow::Error> {
         let keypair = solana_sdk::signer::keypair::read_keypair_file(&sol_config.keypair_path)
             .map_err(|e| anyhow::anyhow!("failed to load Solana keypair: {}", e))?;
 
-        info!(pubkey = %keypair.pubkey(), "solana wallet loaded for edge");
+        let wallet_pubkey = keypair.pubkey();
+        info!(pubkey = %wallet_pubkey, "solana wallet loaded for edge");
+
+        // Create SolanaClient for gas balance monitoring
+        let sol_client = match flowpilot_solana::SolanaClient::new(sol_config) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                tracing::warn!(error = %e, "failed to create SolanaClient for gas monitoring, continuing without");
+                None
+            }
+        };
 
         let keypair = std::sync::Arc::new(keypair);
         let config = edge_config.clone();
@@ -423,6 +434,9 @@ impl Orchestrator {
                 positions,
                 copy_trader,
                 risk_gate,
+                notifier,
+                sol_client,
+                Some(wallet_pubkey),
             );
             Ok(Box::new(strategy))
         } else {
@@ -444,6 +458,9 @@ impl Orchestrator {
                 positions,
                 copy_trader,
                 risk_gate,
+                notifier,
+                sol_client,
+                Some(wallet_pubkey),
             );
             Ok(Box::new(strategy))
         }

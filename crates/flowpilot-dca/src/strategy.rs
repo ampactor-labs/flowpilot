@@ -103,12 +103,12 @@ impl DcaStrategy {
     async fn execute_purchase(&mut self) -> Result<bool, FlowpilotError> {
         // Check if budget is exhausted
         if self.state.is_budget_exhausted(
-            self.config.total_budget_usd,
+            self.config.seed_budget_usd,
             self.config.purchase_amount_usd,
         ) {
             info!(
                 total_spent = %self.state.total_spent,
-                budget = %self.config.total_budget_usd,
+                budget = %self.config.seed_budget_usd,
                 "budget exhausted, stopping DCA"
             );
             return Ok(false);
@@ -188,7 +188,7 @@ impl DcaStrategy {
             cost = %cost,
             avg_price = %self.state.average_price,
             total_acquired = %self.state.total_acquired,
-            remaining_budget = %self.state.remaining_budget(self.config.total_budget_usd),
+            remaining_budget = %self.state.remaining_budget(self.config.seed_budget_usd),
             "DCA purchase executed"
         );
 
@@ -196,7 +196,7 @@ impl DcaStrategy {
 
         // Check if budget is now exhausted
         if self.state.is_budget_exhausted(
-            self.config.total_budget_usd,
+            self.config.seed_budget_usd,
             self.config.purchase_amount_usd,
         ) {
             info!(
@@ -264,7 +264,7 @@ impl Strategy for DcaStrategy {
             pair = %self.pair,
             purchase_amount = %self.config.purchase_amount_usd,
             interval_secs = self.config.interval_secs,
-            total_budget = %self.config.total_budget_usd,
+            total_budget = %self.config.seed_budget_usd,
             max_price = ?self.config.max_price_usd,
             min_price = ?self.config.min_price_usd,
             use_jito = self.config.use_jito,
@@ -278,7 +278,7 @@ impl Strategy for DcaStrategy {
 
         // Check if we have any remaining budget
         if self.state.is_budget_exhausted(
-            self.config.total_budget_usd,
+            self.config.seed_budget_usd,
             self.config.purchase_amount_usd,
         ) {
             return Err(FlowpilotError::Strategy(
@@ -393,7 +393,7 @@ mod tests {
             pair: "SOL/USDC".into(),
             purchase_amount_usd: dec!(10),
             interval_secs: 3600,
-            total_budget_usd: dec!(100),
+            seed_budget_usd: dec!(100),
             max_price_usd: Some(dec!(200)),
             min_price_usd: Some(dec!(50)),
             use_jito: false,

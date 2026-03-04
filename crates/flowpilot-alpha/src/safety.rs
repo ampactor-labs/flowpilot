@@ -197,7 +197,7 @@ mod tests {
             scan_interval_secs: 300,
             max_positions: 4,
             position_size_usd: dec!(5.00),
-            total_budget_usd: dec!(20.00),
+            seed_budget_usd: dec!(20.00),
             min_liquidity_usd: 10_000.0,
             min_volume_24h: 5_000.0,
             min_price_change_1h: 2.0,

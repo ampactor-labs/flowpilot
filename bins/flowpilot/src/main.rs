@@ -245,7 +245,7 @@ fn log_startup_banner(config: &AppConfig) {
             pair = %dca.pair,
             purchase_amount = %dca.purchase_amount_usd,
             interval_secs = dca.interval_secs,
-            total_budget = %dca.total_budget_usd,
+            total_budget = %dca.seed_budget_usd,
             "strategy enabled: dca"
         );
     }
@@ -254,7 +254,7 @@ fn log_startup_banner(config: &AppConfig) {
         && alpha.enabled
     {
         tracing::info!(
-            budget = %alpha.total_budget_usd,
+            budget = %alpha.seed_budget_usd,
             position_size = %alpha.position_size_usd,
             max_positions = alpha.max_positions,
             scan_interval = alpha.scan_interval_secs,

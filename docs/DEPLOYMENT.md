@@ -45,7 +45,19 @@ rustc --version
 
 ```bash
 sh -c "$(curl -sSfL https://release.anza.xyz/stable/install)"
-export PATH="$HOME/.local/share/solana/install/active_release/bin:$PATH"
+
+# Add to PATH permanently (add to ~/.bashrc or ~/.zshrc)
+echo 'export PATH="$HOME/.local/share/solana/install/active_release/bin:$PATH"' >> ~/.zshrc
+source ~/.zshrc
+
+# Configure for mainnet with your flowpilot keypair
+solana config set --url https://api.mainnet-beta.solana.com \
+  --keypair ~/.config/solana/flowpilot-keypair.json
+
+# Verify
+solana --version   # should show 3.x+
+solana address     # your flowpilot wallet pubkey
+solana balance     # SOL balance
 ```
 
 ---
@@ -109,7 +121,7 @@ keypair_path = "/home/flowpilot/.config/solana/id.json"
 [edge]
 enabled = true
 paper_mode = true    # Set false ONLY for live trading
-total_budget_usd = "20.00"
+seed_budget_usd = "20.00"
 tokensafe_url = "https://tokensafe-production.up.railway.app"
 data_dir = "data/edge"
 # jupiter_api_key = "${JUP_API_KEY}"

@@ -95,6 +95,9 @@ pub struct SafetyResult {
     pub is_safe: bool,
     /// Data confidence from TokenSafe ("complete" or "partial").
     pub data_confidence: Option<String>,
+    /// Token age in hours from TokenSafe.
+    #[serde(default)]
+    pub token_age_hours: Option<f64>,
     /// Unix timestamp of the check.
     pub checked_at: i64,
 }

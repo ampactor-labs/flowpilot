@@ -8,6 +8,7 @@
 //! 5. Scan for new entries if slots available
 //! 6. Persist state
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,14 +18,16 @@ use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal_macros::dec;
 use tokio::sync::RwLock;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use flowpilot_core::error::FlowpilotError;
-use flowpilot_core::traits::{RiskGate, Strategy};
+use flowpilot_core::traits::{Notifier, RiskGate, Strategy};
 use flowpilot_core::types::{
-    NewOrder, OrderSide, OrderType, Portfolio, RiskDecision, RiskProfile, StrategyState, Trade,
-    TradePair,
+    Alert, NewOrder, OrderSide, OrderType, Portfolio, RiskDecision, RiskProfile, StrategyState,
+    Trade, TradePair,
 };
+use flowpilot_solana::SolanaClient;
+use solana_sdk::pubkey::Pubkey;
 
 use crate::config::EdgeConfig;
 use crate::copy_trader::CopyTrader;
@@ -45,6 +48,10 @@ pub struct EdgeStrategy {
     positions: EdgePositionManager,
     copy_trader: CopyTrader,
     risk_gate: Arc<RwLock<dyn RiskGate>>,
+    notifier: Option<Arc<dyn Notifier>>,
+    sol_client: Option<SolanaClient>,
+    wallet_pubkey: Option<Pubkey>,
+    gas_alert_sent: bool,
     state: StrategyState,
 }
 
@@ -59,6 +66,9 @@ impl EdgeStrategy {
         positions: EdgePositionManager,
         copy_trader: CopyTrader,
         risk_gate: Arc<RwLock<dyn RiskGate>>,
+        notifier: Option<Arc<dyn Notifier>>,
+        sol_client: Option<SolanaClient>,
+        wallet_pubkey: Option<Pubkey>,
     ) -> Self {
         Self {
             config,
@@ -69,18 +79,77 @@ impl EdgeStrategy {
             positions,
             copy_trader,
             risk_gate,
+            notifier,
+            sol_client,
+            wallet_pubkey,
+            gas_alert_sent: false,
             state: StrategyState::Initializing,
         }
+    }
+
+    /// Send a notification (no-op if notifier not configured).
+    async fn notify(&self, alert: Alert) {
+        if let Some(ref notifier) = self.notifier {
+            if let Err(e) = notifier.send_alert(alert).await {
+                warn!(error = %e, "failed to send notification");
+            }
+        }
+    }
+
+    /// Check SOL gas balance. Returns true if sufficient, false if below reserve.
+    /// Sends a Telegram alert on first breach (resets when balance recovers).
+    async fn check_gas_balance(&mut self) -> bool {
+        let (client, pubkey) = match (&self.sol_client, &self.wallet_pubkey) {
+            (Some(c), Some(p)) => (c, p),
+            _ => return true, // No RPC configured (paper-only), assume OK
+        };
+
+        let balance = match client.balance_sol(pubkey).await {
+            Ok(b) => b,
+            Err(e) => {
+                warn!(error = %e, "failed to check SOL gas balance, proceeding anyway");
+                return true; // Don't block on RPC errors
+            }
+        };
+
+        let reserve = Decimal::try_from(self.config.min_sol_reserve).unwrap_or(dec!(0.05));
+        if balance < reserve {
+            if !self.gas_alert_sent {
+                warn!(
+                    %balance,
+                    reserve = %reserve,
+                    "SOL gas balance below reserve — pausing new entries"
+                );
+                self.notify(Alert::warning(
+                    "EDGE GAS LOW",
+                    format!(
+                        "SOL balance {:.4} < {:.2} reserve. New entries paused. Send SOL to {}",
+                        balance, reserve, pubkey
+                    ),
+                ))
+                .await;
+                self.gas_alert_sent = true;
+            }
+            return false;
+        }
+
+        // Balance recovered — reset alert flag
+        if self.gas_alert_sent {
+            info!(%balance, "SOL gas balance recovered above reserve");
+            self.gas_alert_sent = false;
+        }
+        true
     }
 
     /// Build a minimal portfolio snapshot for risk gate checks.
     fn build_portfolio(&self) -> Portfolio {
         let portfolio_value = self.positions.estimate_portfolio_value();
         let invested = self.positions.total_invested();
+        let effective = self.positions.effective_budget();
 
         let mut portfolio = Portfolio::new();
         portfolio.total_value_usd =
-            portfolio_value + (self.config.total_budget_usd - invested).max(Decimal::ZERO);
+            portfolio_value + (effective - invested).max(Decimal::ZERO);
         if invested > Decimal::ZERO {
             let drawdown = (invested - portfolio_value) / invested * dec!(100);
             portfolio.current_drawdown_pct = drawdown.max(Decimal::ZERO);
@@ -104,6 +173,11 @@ impl EdgeStrategy {
                     retries = retry_count,
                     "exit placement retry limit exceeded, force-selling position"
                 );
+                self.notify(Alert::critical(
+                    "EDGE FORCE-SELL",
+                    format!("{} exit placement failed {}x, force-selling", position.symbol, retry_count),
+                ))
+                .await;
                 let raw_amount = (position.remaining_tokens
                     * Decimal::from(10u64.pow(position.token_decimals as u32)))
                 .to_u64()
@@ -213,7 +287,7 @@ impl EdgeStrategy {
         self.check_age_expired().await;
 
         // 4. CIRCUIT BREAKER: halt if portfolio drawdown too large
-        let circuit_breaker_active = self.check_circuit_breaker();
+        let circuit_breaker_active = self.check_circuit_breaker().await;
 
         // 5. SCAN FOR NEW ENTRIES
         if !circuit_breaker_active {
@@ -267,6 +341,11 @@ impl EdgeStrategy {
                         usd = %usd_received,
                         "trigger order filled"
                     );
+                    self.notify(Alert::info(
+                        &format!("EDGE {:?}", order.tier.as_ref().unwrap_or(&crate::types::ExitTier::TrailingStop)),
+                        format!("{} ${:.2}", order.mint, usd_received),
+                    ))
+                    .await;
 
                     self.positions.record_trigger_fill(
                         &pos_id,
@@ -438,6 +517,11 @@ impl EdgeStrategy {
                             sig = %result.signature,
                             "age-expired position force-closed"
                         );
+                        self.notify(Alert::warning(
+                            "EDGE EXPIRED",
+                            format!("{} force-closed after {}h", mint, self.config.max_position_age_hours),
+                        ))
+                        .await;
 
                         // Only close after successful force-sell
                         self.positions.close_position(&id, CloseReason::AgeExpired);
@@ -489,7 +573,7 @@ impl EdgeStrategy {
     }
 
     /// Step 4: Check portfolio circuit breaker.
-    fn check_circuit_breaker(&self) -> bool {
+    async fn check_circuit_breaker(&self) -> bool {
         let portfolio_value = self.positions.estimate_portfolio_value();
         let invested = self.positions.total_invested();
 
@@ -504,6 +588,14 @@ impl EdgeStrategy {
                 threshold = %self.config.circuit_breaker_pct,
                 "circuit breaker active — skipping new entries"
             );
+            self.notify(Alert::warning(
+                "EDGE HALTED",
+                format!(
+                    "drawdown {:.1}% >= {:.1}% threshold",
+                    drawdown_pct, self.config.circuit_breaker_pct
+                ),
+            ))
+            .await;
             return true;
         }
 
@@ -512,15 +604,19 @@ impl EdgeStrategy {
 
     /// Step 5: Scan for new entries, score, safety-check, buy, place triggers.
     async fn scan_and_enter(&mut self) {
-        let available_slots = self
-            .config
-            .max_positions
-            .saturating_sub(self.positions.open_count());
+        // Pre-flight: check SOL gas balance
+        if !self.check_gas_balance().await {
+            return;
+        }
+
+        let dynamic_max = self.positions.dynamic_max_positions();
+        let available_slots = dynamic_max.saturating_sub(self.positions.open_count());
         if available_slots == 0 {
             return;
         }
 
-        let available_usdc = self.config.total_budget_usd - self.positions.total_invested();
+        let effective = self.positions.effective_budget();
+        let available_usdc = effective - self.positions.total_invested();
         if available_usdc <= Decimal::ZERO {
             return;
         }
@@ -554,14 +650,37 @@ impl EdgeStrategy {
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
 
-        // Filter: min score, not already held
+        // Duplicate mint guard: skip mints with any open or NeedsExitPlacement position
+        let held_mints: HashSet<String> = self
+            .positions
+            .open_positions()
+            .iter()
+            .map(|p| p.mint.clone())
+            .collect();
+
+        // Filter: min score, not already held (including NeedsExitPlacement)
         candidates.retain(|c| {
-            c.signal_score >= self.config.min_signal_score && !self.positions.has_position(&c.mint)
+            if c.signal_score < self.config.min_signal_score {
+                debug!(
+                    mint = %c.mint,
+                    symbol = %c.symbol,
+                    score = c.signal_score,
+                    min = self.config.min_signal_score,
+                    "candidate below min score"
+                );
+                return false;
+            }
+            if held_mints.contains(&c.mint) {
+                return false;
+            }
+            true
         });
 
         info!(
             candidates = candidates.len(),
             slots = available_slots,
+            effective_budget = %effective,
+            dynamic_max = dynamic_max,
             "scanning for entries"
         );
 
@@ -585,6 +704,11 @@ impl EdgeStrategy {
                     symbol = %candidate.symbol,
                     mint = %candidate.mint,
                     risk_score = safety.risk_score,
+                    can_sell = ?safety.can_sell,
+                    has_liquidity = safety.has_liquidity,
+                    authorities_renounced = safety.authorities_renounced,
+                    token_age_hours = ?safety.token_age_hours,
+                    data_confidence = ?safety.data_confidence,
                     warnings = ?safety.shield_warnings,
                     "safety rejected"
                 );
@@ -593,12 +717,19 @@ impl EdgeStrategy {
                 continue;
             }
 
-            // Calculate position size (dynamic compounding)
-            let remaining_usdc = self.config.total_budget_usd - self.positions.total_invested();
-            let position_size = self.positions.calculate_position_size(remaining_usdc);
-            if position_size < dec!(1) {
-                info!("insufficient budget for entry");
-                break;
+            // Calculate position size (dynamic compounding + bounds + liquidity cap)
+            let remaining_usdc = effective - self.positions.total_invested();
+            let pool_liquidity = Decimal::try_from(candidate.liquidity_usd).ok();
+            let position_size = self.positions.calculate_position_size(remaining_usdc, pool_liquidity);
+            if position_size == Decimal::ZERO {
+                info!(
+                    symbol = %candidate.symbol,
+                    remaining_usdc = %remaining_usdc,
+                    pool_liquidity = candidate.liquidity_usd,
+                    min_position_usd = %self.config.min_position_usd,
+                    "position size below minimum, skipping"
+                );
+                continue;
             }
 
             // Risk gate check before entry
@@ -688,8 +819,12 @@ impl EdgeStrategy {
             let token_amount = raw_amount / divisor; // Now in human units
             let entry_price = position_size / token_amount; // Now USD/token
 
-            // Place graduated exit orders on-chain BEFORE recording position
+            // ── Adaptive exit strategy ──
+            // Decide exit mode based on position value vs Jupiter minimums
+            let exit_mode = self.positions.exit_mode(position_size);
+
             let mut trigger_orders = Vec::new();
+            let mut exit_placement_ok = true;
 
             // Build a temporary position for trigger placement
             let temp_pos = crate::types::Position {
@@ -711,23 +846,42 @@ impl EdgeStrategy {
                 exit_retry_count: 0,
             };
 
-            let mut exit_placement_ok = true;
-
-            match self.trigger.place_graduated_exits(&temp_pos).await {
-                Ok(orders) => {
-                    trigger_orders.extend(orders);
+            match exit_mode {
+                "graduated" => {
+                    // Full 3-tier graduated exits
+                    match self.trigger.place_graduated_exits(&temp_pos).await {
+                        Ok(orders) => trigger_orders.extend(orders),
+                        Err(e) => {
+                            warn!(symbol = %candidate.symbol, error = %e, "failed to place graduated exits");
+                            exit_placement_ok = false;
+                        }
+                    }
                 }
-                Err(e) => {
-                    warn!(
-                        symbol = %candidate.symbol,
-                        error = %e,
-                        "failed to place graduated exits"
-                    );
-                    exit_placement_ok = false;
+                "simple" => {
+                    // Single TP: sell 100% at TP1 price
+                    let tp_price = entry_price * (Decimal::ONE + self.config.take_profit_tier1_pct / dec!(100));
+                    let raw_amount = (token_amount * Decimal::from(10u64.pow(candidate.decimals as u32)))
+                        .to_u64()
+                        .unwrap_or(0);
+                    if raw_amount > 0 {
+                        match self.trigger.place_take_profit(&candidate.mint, raw_amount, tp_price, candidate.decimals).await {
+                            Ok(mut order) => {
+                                order.tier = Some(crate::types::ExitTier::TakeProfit1);
+                                trigger_orders.push(order);
+                            }
+                            Err(e) => {
+                                warn!(symbol = %candidate.symbol, error = %e, "failed to place simple TP");
+                                exit_placement_ok = false;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    // stop_only — no TP orders, just trailing stop below
                 }
             }
 
-            // Place initial trailing stop
+            // Place trailing stop (always, for all exit modes)
             let stop_floor =
                 entry_price * (Decimal::ONE - self.config.trailing_stop_pct / dec!(100));
             let raw_stop_amount = (token_amount * Decimal::from(10u64.pow(candidate.decimals as u32)))
@@ -862,8 +1016,20 @@ impl EdgeStrategy {
                 score = candidate.signal_score,
                 source = ?candidate.source,
                 triggers = pos.trigger_orders.len(),
+                effective_budget = %effective,
+                max_positions = dynamic_max,
+                open = self.positions.open_count(),
+                exit_mode,
                 "ENTERED position"
             );
+            self.notify(Alert::info(
+                "EDGE ENTRY",
+                format!(
+                    "{} @ ${:.6}, size=${:.2}, score={:.2}",
+                    candidate.symbol, entry_price, position_size, candidate.signal_score
+                ),
+            ))
+            .await;
 
             entries_made += 1;
         }
@@ -890,9 +1056,45 @@ impl Strategy for EdgeStrategy {
             .map_err(|e| FlowpilotError::Config(format!("failed to load positions: {e}")))?;
 
         let (_, open, closed, win_rate) = self.positions.summary();
+        let effective = self.positions.effective_budget();
+        let dynamic_max = self.positions.dynamic_max_positions();
+        // Check SOL gas balance at startup
+        let sol_balance_str = if let (Some(client), Some(pubkey)) =
+            (&self.sol_client, &self.wallet_pubkey)
+        {
+            match client.balance_sol(pubkey).await {
+                Ok(bal) => {
+                    let reserve =
+                        Decimal::try_from(self.config.min_sol_reserve).unwrap_or(dec!(0.05));
+                    if bal < reserve {
+                        warn!(
+                            balance = %bal,
+                            reserve = %reserve,
+                            wallet = %pubkey,
+                            "SOL gas balance below reserve at startup"
+                        );
+                    }
+                    format!("{bal:.4}")
+                }
+                Err(e) => {
+                    warn!(error = %e, "failed to check SOL balance at startup");
+                    "unknown".to_string()
+                }
+            }
+        } else {
+            "n/a (paper)".to_string()
+        };
+
         info!(
-            budget = %self.config.total_budget_usd,
-            max_positions = self.config.max_positions,
+            budget = %self.config.seed_budget_usd,
+            effective_budget = %effective,
+            realized_pnl = %self.positions.realized_pnl(),
+            compound = self.config.compound_profits,
+            max_positions = dynamic_max,
+            min_position_usd = %self.config.min_position_usd,
+            max_position_usd = %self.config.max_position_usd,
+            sol_balance = %sol_balance_str,
+            sol_reserve = self.config.min_sol_reserve,
             open,
             closed,
             win_rate = format!("{:.1}%", win_rate * 100.0),

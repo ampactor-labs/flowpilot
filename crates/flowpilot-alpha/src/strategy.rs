@@ -404,7 +404,7 @@ impl Strategy for AlphaStrategy {
         let (_, open, _, _) = self.positions.summary();
         tracing::info!(
             "Alpha strategy initialized. Budget: ${}, Max positions: {}, Open: {}",
-            self.config.total_budget_usd,
+            self.config.seed_budget_usd,
             self.config.max_positions,
             open,
         );

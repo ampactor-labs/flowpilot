@@ -466,7 +466,7 @@ pgrep -a flowpilot
 | `paper_mode` | `[edge]` | `true` | Edge paper trading toggle |
 | `scan_interval_secs` | `[edge]`/`[alpha]` | `300` | Seconds between scan cycles |
 | `max_positions` | `[edge]`/`[alpha]` | `4` | Max open positions |
-| `total_budget_usd` | `[edge]`/`[alpha]` | `"20.00"` | Capital budget |
+| `seed_budget_usd` | `[edge]`/`[alpha]` | `"20.00"` | Capital budget |
 | `trailing_stop_pct` | `[edge]`/`[alpha]` | `"15.0"` | Trailing stop from peak |
 | `max_position_age_hours` | `[edge]`/`[alpha]` | `48` | Force-close age |
 | `circuit_breaker_pct` | `[edge]` | `"25.0"` | Edge-specific drawdown halt |

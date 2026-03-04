@@ -31,7 +31,6 @@ struct TokensafeLiteResponse {
     can_sell: Option<bool>,
     has_liquidity: bool,
     authorities_renounced: bool,
-    #[allow(dead_code)]
     token_age_hours: Option<f64>,
     #[allow(dead_code)]
     is_token_2022: bool,
@@ -213,7 +212,8 @@ impl EdgeSafetyGate {
         if self.has_api_key() { 120 } else { 1800 }
     }
 
-    async fn check_tokensafe(&self, mint: &str) -> (bool, u32, Option<bool>, bool, bool, Option<String>) {
+    /// Returns (ok, risk_score, can_sell, has_liquidity, authorities_renounced, data_confidence, token_age_hours).
+    async fn check_tokensafe(&self, mint: &str) -> (bool, u32, Option<bool>, bool, bool, Option<String>, Option<f64>) {
         let now = chrono::Utc::now().timestamp();
         let ttl = self.cache_ttl_secs();
 
@@ -229,6 +229,7 @@ impl EdgeSafetyGate {
                 cached.has_liquidity,
                 cached.authorities_renounced,
                 cached.data_confidence.clone(),
+                cached.token_age_hours,
             );
         }
 
@@ -266,14 +267,14 @@ impl EdgeSafetyGate {
             Ok(r) => r,
             Err(e) => {
                 warn!(mint, error = %e, "tokensafe request failed, marking unsafe");
-                return (false, 100, None, false, false, None);
+                return (false, 100, None, false, false, None, None);
             }
         };
 
         if !response.status().is_success() {
             let status = response.status();
             warn!(mint, %status, "tokensafe returned non-200, marking unsafe");
-            return (false, 100, None, false, false, None);
+            return (false, 100, None, false, false, None, None);
         }
 
         if self.has_api_key() {
@@ -282,7 +283,7 @@ impl EdgeSafetyGate {
                 Ok(r) => r,
                 Err(e) => {
                     warn!(mint, error = %e, "tokensafe full response parse failed, marking unsafe");
-                    return (false, 100, None, false, false, None);
+                    return (false, 100, None, false, false, None, None);
                 }
             };
 
@@ -307,14 +308,15 @@ impl EdgeSafetyGate {
                 && authorities_renounced
                 && resp.data_confidence.as_deref() != Some("partial");
 
-            (tokensafe_ok, resp.risk_score, can_sell, has_liquidity, authorities_renounced, resp.data_confidence)
+            // Full endpoint doesn't have token_age_hours at top level; it's in checks.
+            (tokensafe_ok, resp.risk_score, can_sell, has_liquidity, authorities_renounced, resp.data_confidence, None)
         } else {
             // Parse lite /v1/check/lite response — free tier, less data.
             let resp: TokensafeLiteResponse = match response.json().await {
                 Ok(r) => r,
                 Err(e) => {
                     warn!(mint, error = %e, "tokensafe lite parse failed, marking unsafe");
-                    return (false, 100, None, false, false, None);
+                    return (false, 100, None, false, false, None, None);
                 }
             };
 
@@ -332,7 +334,7 @@ impl EdgeSafetyGate {
                 && resp.authorities_renounced
                 && resp.data_confidence.as_deref() != Some("partial");
 
-            (tokensafe_ok, resp.risk_score, resp.can_sell, resp.has_liquidity, resp.authorities_renounced, resp.data_confidence)
+            (tokensafe_ok, resp.risk_score, resp.can_sell, resp.has_liquidity, resp.authorities_renounced, resp.data_confidence, resp.token_age_hours)
         }
     }
 }
@@ -353,15 +355,32 @@ impl SafetyGate for EdgeSafetyGate {
         let audit_ok = self.check_audit_fields(candidate);
 
         // Layer 3: Tokensafe (skip if disabled).
-        let (tokensafe_ok, risk_score, can_sell, has_liquidity, authorities_renounced, data_confidence) =
+        let (tokensafe_ok, risk_score, can_sell, has_liquidity, authorities_renounced, data_confidence, token_age_hours) =
             if self.config.tokensafe_enabled {
                 self.check_tokensafe(mint).await
             } else {
-                (true, 0, None, true, true, None)
+                (true, 0, None, true, true, None, None)
             };
 
-        // Composite decision: all three gates must pass.
-        let is_safe = shield_ok && audit_ok && tokensafe_ok;
+        // Layer 4: Token age gate.
+        let age_ok = if let Some(age) = token_age_hours {
+            if age < self.config.min_token_age_hours {
+                warn!(
+                    mint,
+                    age,
+                    min = self.config.min_token_age_hours,
+                    "token too new — below min_token_age_hours"
+                );
+                false
+            } else {
+                true
+            }
+        } else {
+            true // No age data available, don't block
+        };
+
+        // Composite decision: all gates must pass.
+        let is_safe = shield_ok && audit_ok && tokensafe_ok && age_ok;
 
         let result = SafetyResult {
             mint: mint.to_string(),
@@ -372,6 +391,7 @@ impl SafetyGate for EdgeSafetyGate {
             authorities_renounced,
             is_safe,
             data_confidence,
+            token_age_hours,
             checked_at: now,
         };
 
@@ -389,6 +409,7 @@ mod tests {
     use super::*;
     use crate::config::EdgeConfig;
     use crate::types::{EdgeCandidate, SignalSource};
+    use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
 
     fn make_config() -> EdgeConfig {
@@ -396,19 +417,29 @@ mod tests {
             enabled: true,
             scan_interval_secs: 300,
             max_positions: 4,
-            total_budget_usd: dec!(100.00),
+            seed_budget_usd: dec!(100.00),
+            compound_profits: true,
+            min_position_usd: dec!(5.00),
+            max_position_usd: dec!(500.00),
+            max_position_liquidity_pct: 2.0,
+            target_position_usd: Decimal::ZERO,
+            min_positions: 2,
+            max_positions_cap: 20,
+            min_exit_order_usd: dec!(5.00),
             min_signal_score: 0.3,
             min_liquidity_usd: 10_000.0,
             min_volume_24h: 5_000.0,
             min_price_change_1h: 2.0,
             max_risk_score: 30,
             trailing_stop_pct: dec!(15.0),
-            take_profit_tier1_pct: dec!(50.0),
-            take_profit_tier2_pct: dec!(100.0),
+            take_profit_tier1_pct: dec!(30.0),
+            take_profit_tier2_pct: dec!(80.0),
             take_profit_tier3_pct: dec!(200.0),
             max_position_age_hours: 48,
             circuit_breaker_pct: dec!(20.0),
             max_slippage_bps: 100,
+            min_token_age_hours: 1.0,
+            min_sol_reserve: 0.05,
             copy_trade_enabled: false,
             copy_wallets: vec![],
             copy_fixed_amount_usd: dec!(10.0),
@@ -512,6 +543,7 @@ mod tests {
             authorities_renounced: true,
             is_safe: true,
             data_confidence: None,
+            token_age_hours: None,
             checked_at: now - 1801, // 1 second past TTL
         };
         {
@@ -543,6 +575,7 @@ mod tests {
             authorities_renounced: true,
             is_safe: true,
             data_confidence: None,
+            token_age_hours: None,
             checked_at: now,
         };
         {

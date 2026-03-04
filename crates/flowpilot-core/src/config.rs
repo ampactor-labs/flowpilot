@@ -525,8 +525,8 @@ pub struct DcaConfig {
     pub purchase_amount_usd: Decimal,
     /// Seconds between each DCA purchase (minimum 60).
     pub interval_secs: u64,
-    /// Total budget in USD. Strategy stops when exhausted.
-    pub total_budget_usd: Decimal,
+    /// Seed budget in USD. Strategy stops when exhausted.
+    pub seed_budget_usd: Decimal,
     /// Maximum price (USD) to execute a purchase. Skip if price exceeds this.
     pub max_price_usd: Option<Decimal>,
     /// Minimum price (USD) to execute a purchase. Skip if price is below this.
@@ -1047,9 +1047,9 @@ pub struct AlphaConfig {
     /// USD amount per position.
     #[serde(default = "default_alpha_position_size")]
     pub position_size_usd: Decimal,
-    /// Total USD budget.
-    #[serde(default = "default_alpha_total_budget")]
-    pub total_budget_usd: Decimal,
+    /// Seed USD budget.
+    #[serde(default = "default_alpha_seed_budget")]
+    pub seed_budget_usd: Decimal,
     /// Minimum liquidity in USD.
     #[serde(default = "default_alpha_min_liquidity")]
     pub min_liquidity_usd: f64,
@@ -1094,7 +1094,7 @@ fn default_alpha_max_positions() -> usize {
 fn default_alpha_position_size() -> Decimal {
     rust_decimal_macros::dec!(5.00)
 }
-fn default_alpha_total_budget() -> Decimal {
+fn default_alpha_seed_budget() -> Decimal {
     rust_decimal_macros::dec!(20.00)
 }
 fn default_alpha_min_liquidity() -> f64 {
@@ -1140,12 +1140,38 @@ pub struct EdgeConfig {
     /// Seconds between scanning cycles.
     #[serde(default = "default_edge_scan_interval")]
     pub scan_interval_secs: u64,
-    /// Maximum simultaneous open positions.
+    /// Maximum simultaneous open positions (legacy; prefer target_position_usd + min/max caps).
     #[serde(default = "default_edge_max_positions")]
     pub max_positions: usize,
-    /// Total USD budget.
-    #[serde(default = "default_edge_total_budget")]
-    pub total_budget_usd: Decimal,
+    /// Seed USD budget.
+    #[serde(default = "default_edge_seed_budget")]
+    pub seed_budget_usd: Decimal,
+
+    // ── Dynamic Sizing ──
+    /// Reinvest realized profits into effective budget.
+    #[serde(default = "default_true")]
+    pub compound_profits: bool,
+    /// Minimum position size in USD (Jupiter Trigger API minimum is $5).
+    #[serde(default = "default_edge_min_position_usd")]
+    pub min_position_usd: Decimal,
+    /// Maximum position size in USD.
+    #[serde(default = "default_edge_max_position_usd")]
+    pub max_position_usd: Decimal,
+    /// Maximum percentage of pool liquidity for a single position.
+    #[serde(default = "default_edge_max_position_liquidity_pct")]
+    pub max_position_liquidity_pct: f64,
+    /// Target USD per position; when > 0, dynamically computes max_positions.
+    #[serde(default)]
+    pub target_position_usd: Decimal,
+    /// Minimum number of concurrent positions (floor for dynamic sizing).
+    #[serde(default = "default_edge_min_positions")]
+    pub min_positions: usize,
+    /// Maximum number of concurrent positions (cap for dynamic sizing).
+    #[serde(default = "default_edge_max_positions_cap")]
+    pub max_positions_cap: usize,
+    /// Minimum exit order size in USD (Jupiter Trigger API minimum).
+    #[serde(default = "default_edge_min_exit_order_usd")]
+    pub min_exit_order_usd: Decimal,
 
     // ── Signal quality ──
     /// Minimum multi-factor signal score (0.0 - 1.0) to consider a candidate.
@@ -1200,6 +1226,15 @@ pub struct EdgeConfig {
     #[serde(default = "default_edge_copy_amount")]
     pub copy_fixed_amount_usd: Decimal,
 
+    // ── Safety ──
+    /// Minimum token age in hours (reject tokens younger than this).
+    #[serde(default = "default_edge_min_token_age_hours")]
+    pub min_token_age_hours: f64,
+    /// Minimum SOL balance to keep as gas reserve.
+    /// Entries pause when wallet SOL drops below this.
+    #[serde(default = "default_edge_min_sol_reserve")]
+    pub min_sol_reserve: f64,
+
     // ── Mode ──
     /// Paper trading mode (default: true for safety).
     #[serde(default = "default_true")]
@@ -1230,7 +1265,7 @@ fn default_edge_scan_interval() -> u64 {
 fn default_edge_max_positions() -> usize {
     4
 }
-fn default_edge_total_budget() -> Decimal {
+fn default_edge_seed_budget() -> Decimal {
     rust_decimal_macros::dec!(20.00)
 }
 fn default_edge_min_signal_score() -> f64 {
@@ -1252,10 +1287,10 @@ fn default_edge_trailing_stop() -> Decimal {
     rust_decimal_macros::dec!(15.0)
 }
 fn default_edge_tp1() -> Decimal {
-    rust_decimal_macros::dec!(50.0)
+    rust_decimal_macros::dec!(30.0)
 }
 fn default_edge_tp2() -> Decimal {
-    rust_decimal_macros::dec!(100.0)
+    rust_decimal_macros::dec!(80.0)
 }
 fn default_edge_tp3() -> Decimal {
     rust_decimal_macros::dec!(200.0)
@@ -1277,6 +1312,30 @@ fn default_edge_tokensafe_url() -> String {
 }
 fn default_edge_data_dir() -> String {
     "data/edge".into()
+}
+fn default_edge_min_position_usd() -> Decimal {
+    rust_decimal_macros::dec!(5.00)
+}
+fn default_edge_max_position_usd() -> Decimal {
+    rust_decimal_macros::dec!(500.00)
+}
+fn default_edge_max_position_liquidity_pct() -> f64 {
+    2.0
+}
+fn default_edge_min_positions() -> usize {
+    2
+}
+fn default_edge_max_positions_cap() -> usize {
+    20
+}
+fn default_edge_min_exit_order_usd() -> Decimal {
+    rust_decimal_macros::dec!(5.00)
+}
+fn default_edge_min_token_age_hours() -> f64 {
+    1.0
+}
+fn default_edge_min_sol_reserve() -> f64 {
+    0.05
 }
 
 impl AppConfig {
@@ -1402,9 +1461,9 @@ impl AppConfig {
                     "dca interval_secs must be at least 60".into(),
                 ));
             }
-            if dca.total_budget_usd < dca.purchase_amount_usd {
+            if dca.seed_budget_usd < dca.purchase_amount_usd {
                 return Err(FlowpilotError::Config(
-                    "dca total_budget_usd must be >= purchase_amount_usd".into(),
+                    "dca seed_budget_usd must be >= purchase_amount_usd".into(),
                 ));
             }
             if let (Some(min), Some(max)) = (dca.min_price_usd, dca.max_price_usd)
@@ -1424,9 +1483,9 @@ impl AppConfig {
                     "alpha position_size_usd must be positive".into(),
                 ));
             }
-            if alpha.total_budget_usd < alpha.position_size_usd {
+            if alpha.seed_budget_usd < alpha.position_size_usd {
                 return Err(FlowpilotError::Config(
-                    "alpha total_budget_usd must be >= position_size_usd".into(),
+                    "alpha seed_budget_usd must be >= position_size_usd".into(),
                 ));
             }
             if alpha.max_positions == 0 {
@@ -1459,9 +1518,9 @@ impl AppConfig {
         if let Some(edge) = &self.edge
             && edge.enabled
         {
-            if edge.total_budget_usd <= Decimal::ZERO {
+            if edge.seed_budget_usd <= Decimal::ZERO {
                 return Err(FlowpilotError::Config(
-                    "edge total_budget_usd must be positive".into(),
+                    "edge seed_budget_usd must be positive".into(),
                 ));
             }
             if edge.max_positions == 0 {
@@ -1484,9 +1543,19 @@ impl AppConfig {
                     "edge min_signal_score must be between 0.0 and 1.0".into(),
                 ));
             }
-            if edge.trailing_stop_pct <= Decimal::ZERO {
+            if edge.trailing_stop_pct <= Decimal::ZERO
+                || edge.trailing_stop_pct >= Decimal::ONE_HUNDRED
+            {
                 return Err(FlowpilotError::Config(
-                    "edge trailing_stop_pct must be positive".into(),
+                    "edge trailing_stop_pct must be between 0 and 100 (exclusive)".into(),
+                ));
+            }
+            if edge.take_profit_tier1_pct <= Decimal::ZERO
+                || edge.take_profit_tier2_pct <= Decimal::ZERO
+                || edge.take_profit_tier3_pct <= Decimal::ZERO
+            {
+                return Err(FlowpilotError::Config(
+                    "edge take_profit tiers must all be positive".into(),
                 ));
             }
             if edge.take_profit_tier1_pct >= edge.take_profit_tier2_pct
@@ -1496,14 +1565,42 @@ impl AppConfig {
                     "edge take_profit tiers must be tier1 < tier2 < tier3".into(),
                 ));
             }
-            if edge.circuit_breaker_pct <= Decimal::ZERO {
+            if edge.circuit_breaker_pct <= Decimal::ZERO
+                || edge.circuit_breaker_pct > Decimal::ONE_HUNDRED
+            {
                 return Err(FlowpilotError::Config(
-                    "edge circuit_breaker_pct must be positive".into(),
+                    "edge circuit_breaker_pct must be between 0 and 100".into(),
                 ));
             }
             if edge.max_slippage_bps > 1000 {
                 return Err(FlowpilotError::Config(
                     "edge max_slippage_bps cannot exceed 1000 (10%)".into(),
+                ));
+            }
+            // Dynamic sizing validation
+            if edge.min_position_usd <= Decimal::ZERO {
+                return Err(FlowpilotError::Config(
+                    "edge min_position_usd must be positive".into(),
+                ));
+            }
+            if edge.min_position_usd > edge.max_position_usd {
+                return Err(FlowpilotError::Config(
+                    "edge min_position_usd must be <= max_position_usd".into(),
+                ));
+            }
+            if edge.min_positions < 1 || edge.min_positions > edge.max_positions_cap {
+                return Err(FlowpilotError::Config(
+                    "edge min_positions must be >= 1 and <= max_positions_cap".into(),
+                ));
+            }
+            if edge.min_exit_order_usd < rust_decimal_macros::dec!(5.0) {
+                return Err(FlowpilotError::Config(
+                    "edge min_exit_order_usd must be >= 5.0 (Jupiter hard minimum)".into(),
+                ));
+            }
+            if edge.min_token_age_hours < 0.0 {
+                return Err(FlowpilotError::Config(
+                    "edge min_token_age_hours must be >= 0".into(),
                 ));
             }
         }
@@ -1579,5 +1676,113 @@ mod tests {
         }
         let w: W = toml::from_str(toml_str).unwrap();
         assert_eq!(w.mode, TradingMode::Paper);
+    }
+
+    // ── Edge config validation tests ──
+
+    fn make_valid_edge_app_config() -> AppConfig {
+        use rust_decimal_macros::dec;
+        AppConfig {
+            mode: TradingMode::Paper,
+            log_level: "info".into(),
+            db_path: "data/test.db".into(),
+            grid: None,
+            arb: None,
+            lp: None,
+            dca: None,
+            risk: RiskConfig {
+                max_drawdown_pct: dec!(25.0),
+                max_position_pct: dec!(50.0),
+                daily_loss_limit_usd: dec!(20.0),
+                max_open_orders: 50,
+                circuit_breaker_cooldown_secs: 300,
+            },
+            telegram: None,
+            cex: None,
+            solana: None,
+            web: None,
+            alpha: None,
+            edge: Some(EdgeConfig {
+                enabled: true,
+                scan_interval_secs: 300,
+                max_positions: 4,
+                seed_budget_usd: dec!(100.00),
+                compound_profits: true,
+                min_position_usd: dec!(5.00),
+                max_position_usd: dec!(500.00),
+                max_position_liquidity_pct: 2.0,
+                target_position_usd: dec!(5.00),
+                min_positions: 2,
+                max_positions_cap: 20,
+                min_exit_order_usd: dec!(5.00),
+                min_signal_score: 0.3,
+                min_liquidity_usd: 10_000.0,
+                min_volume_24h: 5_000.0,
+                min_price_change_1h: 2.0,
+                max_risk_score: 30,
+                trailing_stop_pct: dec!(15.0),
+                take_profit_tier1_pct: dec!(30.0),
+                take_profit_tier2_pct: dec!(80.0),
+                take_profit_tier3_pct: dec!(200.0),
+                max_position_age_hours: 48,
+                circuit_breaker_pct: dec!(25.0),
+                max_slippage_bps: 300,
+                copy_trade_enabled: false,
+                copy_wallets: vec![],
+                copy_fixed_amount_usd: dec!(5.00),
+                min_token_age_hours: 1.0,
+                min_sol_reserve: 0.05,
+                paper_mode: true,
+                tokensafe_url: "https://tokensafe.example.com".into(),
+                tokensafe_api_key: None,
+                jupiter_api_key: None,
+                helius_api_key: None,
+                data_dir: "data/edge".into(),
+                tokensafe_enabled: true,
+            }),
+        }
+    }
+
+    #[test]
+    fn edge_valid_config_passes() {
+        let cfg = make_valid_edge_app_config();
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn edge_min_position_above_max_rejected() {
+        let mut cfg = make_valid_edge_app_config();
+        cfg.edge.as_mut().unwrap().min_position_usd = rust_decimal_macros::dec!(600.00);
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn edge_min_positions_above_cap_rejected() {
+        let mut cfg = make_valid_edge_app_config();
+        cfg.edge.as_mut().unwrap().min_positions = 25;
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn edge_min_exit_order_below_jupiter_minimum_rejected() {
+        let mut cfg = make_valid_edge_app_config();
+        cfg.edge.as_mut().unwrap().min_exit_order_usd = rust_decimal_macros::dec!(4.99);
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn edge_tp_tiers_not_ascending_rejected() {
+        let mut cfg = make_valid_edge_app_config();
+        let edge = cfg.edge.as_mut().unwrap();
+        edge.take_profit_tier1_pct = rust_decimal_macros::dec!(100.0);
+        edge.take_profit_tier2_pct = rust_decimal_macros::dec!(80.0);
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn edge_trailing_stop_at_100_rejected() {
+        let mut cfg = make_valid_edge_app_config();
+        cfg.edge.as_mut().unwrap().trailing_stop_pct = rust_decimal_macros::dec!(100.0);
+        assert!(cfg.validate().is_err());
     }
 }
