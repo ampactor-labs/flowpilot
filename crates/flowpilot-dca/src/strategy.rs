@@ -102,10 +102,10 @@ impl DcaStrategy {
     /// Execute a single DCA purchase.
     async fn execute_purchase(&mut self) -> Result<bool, FlowpilotError> {
         // Check if budget is exhausted
-        if self.state.is_budget_exhausted(
-            self.config.seed_budget_usd,
-            self.config.purchase_amount_usd,
-        ) {
+        if self
+            .state
+            .is_budget_exhausted(self.config.seed_budget_usd, self.config.purchase_amount_usd)
+        {
             info!(
                 total_spent = %self.state.total_spent,
                 budget = %self.config.seed_budget_usd,
@@ -195,10 +195,10 @@ impl DcaStrategy {
         self.state.record_purchase(purchase);
 
         // Check if budget is now exhausted
-        if self.state.is_budget_exhausted(
-            self.config.seed_budget_usd,
-            self.config.purchase_amount_usd,
-        ) {
+        if self
+            .state
+            .is_budget_exhausted(self.config.seed_budget_usd, self.config.purchase_amount_usd)
+        {
             info!(
                 purchases = self.state.purchase_count(),
                 total_spent = %self.state.total_spent,
@@ -277,10 +277,10 @@ impl Strategy for DcaStrategy {
         }
 
         // Check if we have any remaining budget
-        if self.state.is_budget_exhausted(
-            self.config.seed_budget_usd,
-            self.config.purchase_amount_usd,
-        ) {
+        if self
+            .state
+            .is_budget_exhausted(self.config.seed_budget_usd, self.config.purchase_amount_usd)
+        {
             return Err(FlowpilotError::Strategy(
                 "DCA budget already exhausted".into(),
             ));

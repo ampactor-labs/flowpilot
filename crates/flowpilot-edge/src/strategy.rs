@@ -148,8 +148,7 @@ impl EdgeStrategy {
         let effective = self.positions.effective_budget();
 
         let mut portfolio = Portfolio::new();
-        portfolio.total_value_usd =
-            portfolio_value + (effective - invested).max(Decimal::ZERO);
+        portfolio.total_value_usd = portfolio_value + (effective - invested).max(Decimal::ZERO);
         if invested > Decimal::ZERO {
             let drawdown = (invested - portfolio_value) / invested * dec!(100);
             portfolio.current_drawdown_pct = drawdown.max(Decimal::ZERO);
@@ -175,7 +174,10 @@ impl EdgeStrategy {
                 );
                 self.notify(Alert::critical(
                     "EDGE FORCE-SELL",
-                    format!("{} exit placement failed {}x, force-selling", position.symbol, retry_count),
+                    format!(
+                        "{} exit placement failed {}x, force-selling",
+                        position.symbol, retry_count
+                    ),
                 ))
                 .await;
                 let raw_amount = (position.remaining_tokens
@@ -211,10 +213,8 @@ impl EdgeStrategy {
                         }
                     }
                 } else {
-                    self.positions.close_position(
-                        &position.id,
-                        CloseReason::ExitPlacementRollbackFailed,
-                    );
+                    self.positions
+                        .close_position(&position.id, CloseReason::ExitPlacementRollbackFailed);
                 }
                 if let Err(e) = self.positions.save() {
                     error!(error = %e, "failed to save after force-sell");
@@ -225,7 +225,8 @@ impl EdgeStrategy {
             match self.trigger.place_graduated_exits(&position).await {
                 Ok(orders) => {
                     self.positions.attach_trigger_orders(&position.id, orders);
-                    self.positions.set_status(&position.id, PositionStatus::Open);
+                    self.positions
+                        .set_status(&position.id, PositionStatus::Open);
                     info!(symbol = %position.symbol, "retry: exit orders placed");
                 }
                 Err(e) => {
@@ -257,7 +258,11 @@ impl EdgeStrategy {
                     .positions
                     .open_positions()
                     .iter()
-                    .find(|p| p.trigger_orders.iter().any(|o| o.order_id == order.order_id))
+                    .find(|p| {
+                        p.trigger_orders
+                            .iter()
+                            .any(|o| o.order_id == order.order_id)
+                    })
                     .map(|p| (p.id.clone(), p.token_decimals));
 
                 if let Some((pos_id, token_decimals)) = pos_info {
@@ -330,8 +335,8 @@ impl EdgeStrategy {
 
                 // If our tracked order is no longer in the open set, it was filled.
                 if !open_order_ids.contains(&order.order_id) {
-                    let human_tokens = Decimal::from(order.amount)
-                        / Decimal::from(10u64.pow(pos_decimals as u32));
+                    let human_tokens =
+                        Decimal::from(order.amount) / Decimal::from(10u64.pow(pos_decimals as u32));
                     let usd_received = human_tokens * order.target_price;
 
                     info!(
@@ -342,7 +347,13 @@ impl EdgeStrategy {
                         "trigger order filled"
                     );
                     self.notify(Alert::info(
-                        &format!("EDGE {:?}", order.tier.as_ref().unwrap_or(&crate::types::ExitTier::TrailingStop)),
+                        &format!(
+                            "EDGE {:?}",
+                            order
+                                .tier
+                                .as_ref()
+                                .unwrap_or(&crate::types::ExitTier::TrailingStop)
+                        ),
                         format!("{} ${:.2}", order.mint, usd_received),
                     ))
                     .await;
@@ -519,7 +530,10 @@ impl EdgeStrategy {
                         );
                         self.notify(Alert::warning(
                             "EDGE EXPIRED",
-                            format!("{} force-closed after {}h", mint, self.config.max_position_age_hours),
+                            format!(
+                                "{} force-closed after {}h",
+                                mint, self.config.max_position_age_hours
+                            ),
                         ))
                         .await;
 
@@ -720,7 +734,9 @@ impl EdgeStrategy {
             // Calculate position size (dynamic compounding + bounds + liquidity cap)
             let remaining_usdc = effective - self.positions.total_invested();
             let pool_liquidity = Decimal::try_from(candidate.liquidity_usd).ok();
-            let position_size = self.positions.calculate_position_size(remaining_usdc, pool_liquidity);
+            let position_size = self
+                .positions
+                .calculate_position_size(remaining_usdc, pool_liquidity);
             if position_size == Decimal::ZERO {
                 info!(
                     symbol = %candidate.symbol,
@@ -859,12 +875,23 @@ impl EdgeStrategy {
                 }
                 "simple" => {
                     // Single TP: sell 100% at TP1 price
-                    let tp_price = entry_price * (Decimal::ONE + self.config.take_profit_tier1_pct / dec!(100));
-                    let raw_amount = (token_amount * Decimal::from(10u64.pow(candidate.decimals as u32)))
-                        .to_u64()
-                        .unwrap_or(0);
+                    let tp_price = entry_price
+                        * (Decimal::ONE + self.config.take_profit_tier1_pct / dec!(100));
+                    let raw_amount = (token_amount
+                        * Decimal::from(10u64.pow(candidate.decimals as u32)))
+                    .to_u64()
+                    .unwrap_or(0);
                     if raw_amount > 0 {
-                        match self.trigger.place_take_profit(&candidate.mint, raw_amount, tp_price, candidate.decimals).await {
+                        match self
+                            .trigger
+                            .place_take_profit(
+                                &candidate.mint,
+                                raw_amount,
+                                tp_price,
+                                candidate.decimals,
+                            )
+                            .await
+                        {
                             Ok(mut order) => {
                                 order.tier = Some(crate::types::ExitTier::TakeProfit1);
                                 trigger_orders.push(order);
@@ -884,9 +911,10 @@ impl EdgeStrategy {
             // Place trailing stop (always, for all exit modes)
             let stop_floor =
                 entry_price * (Decimal::ONE - self.config.trailing_stop_pct / dec!(100));
-            let raw_stop_amount = (token_amount * Decimal::from(10u64.pow(candidate.decimals as u32)))
-                .to_u64()
-                .unwrap_or(0);
+            let raw_stop_amount = (token_amount
+                * Decimal::from(10u64.pow(candidate.decimals as u32)))
+            .to_u64()
+            .unwrap_or(0);
             if raw_stop_amount == 0 {
                 warn!(symbol = %candidate.symbol, "computed zero raw_stop_amount, skipping stop placement");
                 exit_placement_ok = false;
@@ -894,7 +922,12 @@ impl EdgeStrategy {
             if raw_stop_amount > 0 {
                 match self
                     .trigger
-                    .place_stop_loss(&candidate.mint, raw_stop_amount, stop_floor, candidate.decimals)
+                    .place_stop_loss(
+                        &candidate.mint,
+                        raw_stop_amount,
+                        stop_floor,
+                        candidate.decimals,
+                    )
                     .await
                 {
                     Ok(stop_order) => {
@@ -913,9 +946,10 @@ impl EdgeStrategy {
                     symbol = %candidate.symbol,
                     "exit placement failed completely, attempting sell-back"
                 );
-                let raw_sellback = (token_amount * Decimal::from(10u64.pow(candidate.decimals as u32)))
-                    .to_u64()
-                    .unwrap_or(0);
+                let raw_sellback = (token_amount
+                    * Decimal::from(10u64.pow(candidate.decimals as u32)))
+                .to_u64()
+                .unwrap_or(0);
                 if raw_sellback == 0 {
                     error!(
                         symbol = %candidate.symbol,
@@ -1059,31 +1093,30 @@ impl Strategy for EdgeStrategy {
         let effective = self.positions.effective_budget();
         let dynamic_max = self.positions.dynamic_max_positions();
         // Check SOL gas balance at startup
-        let sol_balance_str = if let (Some(client), Some(pubkey)) =
-            (&self.sol_client, &self.wallet_pubkey)
-        {
-            match client.balance_sol(pubkey).await {
-                Ok(bal) => {
-                    let reserve =
-                        Decimal::try_from(self.config.min_sol_reserve).unwrap_or(dec!(0.05));
-                    if bal < reserve {
-                        warn!(
-                            balance = %bal,
-                            reserve = %reserve,
-                            wallet = %pubkey,
-                            "SOL gas balance below reserve at startup"
-                        );
+        let sol_balance_str =
+            if let (Some(client), Some(pubkey)) = (&self.sol_client, &self.wallet_pubkey) {
+                match client.balance_sol(pubkey).await {
+                    Ok(bal) => {
+                        let reserve =
+                            Decimal::try_from(self.config.min_sol_reserve).unwrap_or(dec!(0.05));
+                        if bal < reserve {
+                            warn!(
+                                balance = %bal,
+                                reserve = %reserve,
+                                wallet = %pubkey,
+                                "SOL gas balance below reserve at startup"
+                            );
+                        }
+                        format!("{bal:.4}")
                     }
-                    format!("{bal:.4}")
+                    Err(e) => {
+                        warn!(error = %e, "failed to check SOL balance at startup");
+                        "unknown".to_string()
+                    }
                 }
-                Err(e) => {
-                    warn!(error = %e, "failed to check SOL balance at startup");
-                    "unknown".to_string()
-                }
-            }
-        } else {
-            "n/a (paper)".to_string()
-        };
+            } else {
+                "n/a (paper)".to_string()
+            };
 
         info!(
             budget = %self.config.seed_budget_usd,

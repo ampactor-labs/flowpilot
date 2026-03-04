@@ -175,9 +175,9 @@ impl TriggerManager for EdgeTriggerManager {
 
         debug!(mint, amount, %target_price, "placing take-profit trigger order");
 
-        let resp = self.send_with_retry(|| {
-            self.add_api_key(self.http.post(&url).json(&body))
-        }).await?;
+        let resp = self
+            .send_with_retry(|| self.add_api_key(self.http.post(&url).json(&body)))
+            .await?;
         let resp: CreateOrderResponse = resp.json().await?;
         let order_info = resp
             .order
@@ -228,9 +228,9 @@ impl TriggerManager for EdgeTriggerManager {
 
         debug!(mint, amount, %floor_price, "placing stop-loss trigger order");
 
-        let resp = self.send_with_retry(|| {
-            self.add_api_key(self.http.post(&url).json(&body))
-        }).await?;
+        let resp = self
+            .send_with_retry(|| self.add_api_key(self.http.post(&url).json(&body)))
+            .await?;
         let resp: CreateOrderResponse = resp.json().await?;
         let order_info = resp
             .order
@@ -258,9 +258,9 @@ impl TriggerManager for EdgeTriggerManager {
 
         debug!(order_id, "cancelling trigger order");
 
-        let resp = self.send_with_retry(|| {
-            self.add_api_key(self.http.post(&url).json(&body))
-        }).await?;
+        let resp = self
+            .send_with_retry(|| self.add_api_key(self.http.post(&url).json(&body)))
+            .await?;
         if !resp.status().is_success() {
             return Err(anyhow::anyhow!(
                 "cancel order failed: HTTP {}",
@@ -277,9 +277,9 @@ impl TriggerManager for EdgeTriggerManager {
             self.jupiter_base_url(),
             self.wallet_pubkey,
         );
-        let resp = self.send_with_retry(|| {
-            self.add_api_key(self.http.get(&url))
-        }).await?;
+        let resp = self
+            .send_with_retry(|| self.add_api_key(self.http.get(&url)))
+            .await?;
         let resp: GetOrdersResponse = resp.json().await?;
 
         let orders = resp

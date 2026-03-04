@@ -213,7 +213,18 @@ impl EdgeSafetyGate {
     }
 
     /// Returns (ok, risk_score, can_sell, has_liquidity, authorities_renounced, data_confidence, token_age_hours).
-    async fn check_tokensafe(&self, mint: &str) -> (bool, u32, Option<bool>, bool, bool, Option<String>, Option<f64>) {
+    async fn check_tokensafe(
+        &self,
+        mint: &str,
+    ) -> (
+        bool,
+        u32,
+        Option<bool>,
+        bool,
+        bool,
+        Option<String>,
+        Option<f64>,
+    ) {
         let now = chrono::Utc::now().timestamp();
         let ttl = self.cache_ttl_secs();
 
@@ -295,12 +306,22 @@ impl EdgeSafetyGate {
                 );
             }
 
-            let authorities_renounced = resp.checks.mint_authority.as_ref()
+            let authorities_renounced = resp
+                .checks
+                .mint_authority
+                .as_ref()
                 .map_or(false, |a| a.status == "RENOUNCED")
-                && resp.checks.freeze_authority.as_ref()
+                && resp
+                    .checks
+                    .freeze_authority
+                    .as_ref()
                     .map_or(false, |a| a.status == "RENOUNCED");
             let can_sell = resp.checks.honeypot.as_ref().and_then(|h| h.can_sell);
-            let has_liquidity = resp.checks.liquidity.as_ref().map_or(false, |l| l.has_liquidity);
+            let has_liquidity = resp
+                .checks
+                .liquidity
+                .as_ref()
+                .map_or(false, |l| l.has_liquidity);
 
             let tokensafe_ok = resp.risk_score <= self.config.max_risk_score
                 && can_sell != Some(false)
@@ -309,7 +330,15 @@ impl EdgeSafetyGate {
                 && resp.data_confidence.as_deref() != Some("partial");
 
             // Full endpoint doesn't have token_age_hours at top level; it's in checks.
-            (tokensafe_ok, resp.risk_score, can_sell, has_liquidity, authorities_renounced, resp.data_confidence, None)
+            (
+                tokensafe_ok,
+                resp.risk_score,
+                can_sell,
+                has_liquidity,
+                authorities_renounced,
+                resp.data_confidence,
+                None,
+            )
         } else {
             // Parse lite /v1/check/lite response — free tier, less data.
             let resp: TokensafeLiteResponse = match response.json().await {
@@ -334,7 +363,15 @@ impl EdgeSafetyGate {
                 && resp.authorities_renounced
                 && resp.data_confidence.as_deref() != Some("partial");
 
-            (tokensafe_ok, resp.risk_score, resp.can_sell, resp.has_liquidity, resp.authorities_renounced, resp.data_confidence, resp.token_age_hours)
+            (
+                tokensafe_ok,
+                resp.risk_score,
+                resp.can_sell,
+                resp.has_liquidity,
+                resp.authorities_renounced,
+                resp.data_confidence,
+                resp.token_age_hours,
+            )
         }
     }
 }
@@ -355,12 +392,19 @@ impl SafetyGate for EdgeSafetyGate {
         let audit_ok = self.check_audit_fields(candidate);
 
         // Layer 3: Tokensafe (skip if disabled).
-        let (tokensafe_ok, risk_score, can_sell, has_liquidity, authorities_renounced, data_confidence, token_age_hours) =
-            if self.config.tokensafe_enabled {
-                self.check_tokensafe(mint).await
-            } else {
-                (true, 0, None, true, true, None, None)
-            };
+        let (
+            tokensafe_ok,
+            risk_score,
+            can_sell,
+            has_liquidity,
+            authorities_renounced,
+            data_confidence,
+            token_age_hours,
+        ) = if self.config.tokensafe_enabled {
+            self.check_tokensafe(mint).await
+        } else {
+            (true, 0, None, true, true, None, None)
+        };
 
         // Layer 4: Token age gate.
         let age_ok = if let Some(age) = token_age_hours {

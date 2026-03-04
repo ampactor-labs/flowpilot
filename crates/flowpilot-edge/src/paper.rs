@@ -115,7 +115,11 @@ impl SwapExecutor for PaperExecutor {
             // The caller provides output_decimals for the OUTPUT (USDC = 6), so for
             // input token decimals we infer: if output is USDC (6), input is SPL token.
             // We use 9 as default for SPL token input decimals on sell side.
-            let input_token_decimals: u32 = if order.output_mint == USDC_MINT { 9 } else { out_decimals as u32 };
+            let input_token_decimals: u32 = if order.output_mint == USDC_MINT {
+                9
+            } else {
+                out_decimals as u32
+            };
             let token_amount = in_amount_dec / Decimal::from(10u64.pow(input_token_decimals));
             let usd_received = token_amount * Decimal::try_from(input_price)? * slippage_factor;
 
@@ -385,10 +389,7 @@ impl TriggerManager for PaperTriggerManager {
             .await
     }
 
-    async fn check_simulated_fills(
-        &self,
-        price_map: &HashMap<String, f64>,
-    ) -> Vec<TriggerOrder> {
+    async fn check_simulated_fills(&self, price_map: &HashMap<String, f64>) -> Vec<TriggerOrder> {
         self.check_triggers(price_map).await
     }
 }

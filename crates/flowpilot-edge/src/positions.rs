@@ -81,7 +81,9 @@ impl EdgePositionManager {
         for pos in &mut self.positions {
             let is_open = matches!(
                 pos.status,
-                PositionStatus::Open | PositionStatus::PartiallyExited | PositionStatus::NeedsExitPlacement
+                PositionStatus::Open
+                    | PositionStatus::PartiallyExited
+                    | PositionStatus::NeedsExitPlacement
             );
             if pos.mint != mint || !is_open {
                 continue;
@@ -365,8 +367,9 @@ impl EdgePositionManager {
 
         // Cap at max_position_liquidity_pct of pool
         if let Some(liquidity) = pool_liquidity_usd {
-            let liquidity_cap =
-                liquidity * Decimal::try_from(self.config.max_position_liquidity_pct).unwrap_or(dec!(2.0)) / dec!(100);
+            let liquidity_cap = liquidity
+                * Decimal::try_from(self.config.max_position_liquidity_pct).unwrap_or(dec!(2.0))
+                / dec!(100);
             if size > liquidity_cap {
                 size = liquidity_cap;
             }
@@ -519,7 +522,9 @@ impl EdgePositionManager {
     fn is_open(&self, status: &PositionStatus) -> bool {
         matches!(
             status,
-            PositionStatus::Open | PositionStatus::PartiallyExited | PositionStatus::NeedsExitPlacement
+            PositionStatus::Open
+                | PositionStatus::PartiallyExited
+                | PositionStatus::NeedsExitPlacement
         )
     }
 }
@@ -974,7 +979,12 @@ mod tests {
             dec!(1.0),
             dec!(50.0),
             dec!(50),
-            vec![make_trigger_order("ORD-P", ExitTier::TakeProfit1, 50, dec!(2.0))],
+            vec![make_trigger_order(
+                "ORD-P",
+                ExitTier::TakeProfit1,
+                50,
+                dec!(2.0),
+            )],
             9,
         );
         // Record sell at $100 (100% gain on $50 entry)
@@ -999,7 +1009,12 @@ mod tests {
             dec!(1.0),
             dec!(20.0),
             dec!(20),
-            vec![make_trigger_order("ORD-L", ExitTier::TrailingStop, 20, dec!(0.1))],
+            vec![make_trigger_order(
+                "ORD-L",
+                ExitTier::TrailingStop,
+                20,
+                dec!(0.1),
+            )],
             9,
         );
         // Sell at $2 (90% loss on $20 entry)
@@ -1024,7 +1039,12 @@ mod tests {
             dec!(1.0),
             dec!(50.0),
             dec!(50),
-            vec![make_trigger_order("ORD-P2", ExitTier::TakeProfit1, 50, dec!(2.0))],
+            vec![make_trigger_order(
+                "ORD-P2",
+                ExitTier::TakeProfit1,
+                50,
+                dec!(2.0),
+            )],
             9,
         );
         mgr.record_trigger_fill(&pos.id, "ORD-P2", dec!(100.0), "SIG".to_string());

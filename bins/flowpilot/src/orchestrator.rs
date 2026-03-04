@@ -201,7 +201,12 @@ impl Orchestrator {
             && edge_config.enabled
         {
             if let Some(ref sol_config) = self.config.solana {
-                match self.create_edge_strategy(edge_config, sol_config, risk_gate.clone(), notifier.clone()) {
+                match self.create_edge_strategy(
+                    edge_config,
+                    sol_config,
+                    risk_gate.clone(),
+                    notifier.clone(),
+                ) {
                     Ok(edge_strategy) => {
                         strategies.push(edge_strategy);
                         info!(

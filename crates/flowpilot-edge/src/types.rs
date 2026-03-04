@@ -319,10 +319,7 @@ pub trait TriggerManager: Send + Sync {
 
     /// Check for simulated trigger fills (paper mode only).
     /// Returns filled orders. Default no-op for live trigger managers.
-    async fn check_simulated_fills(
-        &self,
-        _price_map: &HashMap<String, f64>,
-    ) -> Vec<TriggerOrder> {
+    async fn check_simulated_fills(&self, _price_map: &HashMap<String, f64>) -> Vec<TriggerOrder> {
         Vec::new()
     }
 }

@@ -175,7 +175,11 @@ impl SwapExecutor for EdgeExecutor {
             let msg = order_resp
                 .error_message
                 .unwrap_or_else(|| "unknown Jupiter error".to_string());
-            return Err(anyhow::anyhow!("jupiter order error (code={}): {}", code, msg));
+            return Err(anyhow::anyhow!(
+                "jupiter order error (code={}): {}",
+                code,
+                msg
+            ));
         }
 
         let tx_base64 = order_resp
