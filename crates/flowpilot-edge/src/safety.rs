@@ -310,18 +310,18 @@ impl EdgeSafetyGate {
                 .checks
                 .mint_authority
                 .as_ref()
-                .map_or(false, |a| a.status == "RENOUNCED")
+                .is_some_and(|a| a.status == "RENOUNCED")
                 && resp
                     .checks
                     .freeze_authority
                     .as_ref()
-                    .map_or(false, |a| a.status == "RENOUNCED");
+                    .is_some_and(|a| a.status == "RENOUNCED");
             let can_sell = resp.checks.honeypot.as_ref().and_then(|h| h.can_sell);
             let has_liquidity = resp
                 .checks
                 .liquidity
                 .as_ref()
-                .map_or(false, |l| l.has_liquidity);
+                .is_some_and(|l| l.has_liquidity);
 
             let tokensafe_ok = resp.risk_score <= self.config.max_risk_score
                 && can_sell != Some(false)
