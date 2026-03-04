@@ -763,15 +763,23 @@ pub async fn execute_command(
 // Health Check
 // ═══════════════════════════════════════════════════════════════════════════════
 
-/// Simple health check endpoint for load balancers and monitoring.
+/// Health check endpoint for load balancers and monitoring.
 ///
 /// # Endpoint
 /// `GET /health`
 ///
 /// # Response
-/// Returns HTTP 200 with `{"status": "ok"}` if the server is running.
-pub async fn health_check() -> impl IntoResponse {
-    (StatusCode::OK, Json(serde_json::json!({"status": "ok"})))
+/// Returns HTTP 200 with status, version, and uptime.
+pub async fn health_check(State(state): State<AppState>) -> impl IntoResponse {
+    let uptime_secs = state.started_at.elapsed().as_secs();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "status": "ok",
+            "version": env!("CARGO_PKG_VERSION"),
+            "uptime_secs": uptime_secs,
+        })),
+    )
 }
 
 #[cfg(test)]
@@ -807,6 +815,7 @@ mod tests {
             bus: Arc::new(MockBus),
             broadcast: BroadcastHub::new(16),
             auth,
+            started_at: std::time::Instant::now(),
         };
         create_router(state, false)
     }
@@ -864,6 +873,8 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         let json: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(json["status"], "ok");
+        assert!(json["version"].is_string());
+        assert!(json["uptime_secs"].is_number());
     }
 
     #[tokio::test]

@@ -20,6 +20,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use serde::Deserialize;
 use tracing::warn;
@@ -65,7 +66,10 @@ impl TokensafeClient {
     pub fn new(config: AlphaConfig) -> Self {
         Self {
             config,
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .expect("failed to build reqwest client"),
             cache: Mutex::new(HashMap::new()),
         }
     }

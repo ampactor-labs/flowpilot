@@ -28,12 +28,16 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use solana_sdk::signer::Signer;
 use solana_sdk::signer::keypair::Keypair;
-use tracing::debug;
+use tracing::{debug, warn};
+
+const MAX_RETRIES: u32 = 3;
+const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 
 use crate::config::EdgeConfig;
 use crate::types::{SwapExecutor, SwapOrder, SwapResult};
@@ -87,7 +91,10 @@ impl EdgeExecutor {
         let wallet_pubkey = wallet.pubkey().to_string();
         Self {
             config,
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .build()
+                .expect("failed to build reqwest client"),
             wallet,
             wallet_pubkey,
         }
@@ -110,6 +117,34 @@ impl EdgeExecutor {
             None => builder,
         }
     }
+
+    /// Send an HTTP request with retry on transient network errors.
+    async fn send_with_retry(
+        &self,
+        build_request: impl Fn() -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let mut last_err = None;
+        for attempt in 0..MAX_RETRIES {
+            let req = build_request();
+            match req.send().await {
+                Ok(resp) => return Ok(resp),
+                Err(e) if e.is_connect() || e.is_timeout() || e.is_request() => {
+                    last_err = Some(e);
+                    if attempt + 1 < MAX_RETRIES {
+                        let delay = RETRY_BASE_DELAY * 2u32.pow(attempt);
+                        warn!(
+                            attempt = attempt + 1,
+                            delay_ms = delay.as_millis(),
+                            "jupiter request failed, retrying"
+                        );
+                        tokio::time::sleep(delay).await;
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap())
+    }
 }
 
 #[async_trait::async_trait]
@@ -129,16 +164,18 @@ impl SwapExecutor for EdgeExecutor {
             slippage,
         );
 
-        let req = self.http.get(&url);
-        let req = self.add_api_key(req);
-        let order_resp: OrderResponse = req.send().await?.json().await?;
+        let order_resp: OrderResponse = self
+            .send_with_retry(|| self.add_api_key(self.http.get(&url)))
+            .await?
+            .json()
+            .await?;
 
         // Check for error in response.
-        if order_resp.error_code.is_some() {
+        if let Some(ref code) = order_resp.error_code {
             let msg = order_resp
                 .error_message
                 .unwrap_or_else(|| "unknown Jupiter error".to_string());
-            return Err(anyhow::anyhow!("jupiter order error: {}", msg));
+            return Err(anyhow::anyhow!("jupiter order error (code={}): {}", code, msg));
         }
 
         let tx_base64 = order_resp
@@ -175,9 +212,11 @@ impl SwapExecutor for EdgeExecutor {
             request_id: order_resp.request_id,
         };
 
-        let req = self.http.post(&execute_url).json(&body);
-        let req = self.add_api_key(req);
-        let exec_resp: ExecuteResponse = req.send().await?.json().await?;
+        let exec_resp: ExecuteResponse = self
+            .send_with_retry(|| self.add_api_key(self.http.post(&execute_url).json(&body)))
+            .await?
+            .json()
+            .await?;
 
         if exec_resp.status != "Success" {
             return Err(anyhow::anyhow!(

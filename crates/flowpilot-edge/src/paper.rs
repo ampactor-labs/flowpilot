@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -36,7 +37,10 @@ impl PaperExecutor {
         let balance = config.total_budget_usd;
         Self {
             config,
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .expect("failed to build reqwest client"),
             balance_usdc: Mutex::new(balance),
         }
     }
@@ -79,7 +83,7 @@ impl SwapExecutor for PaperExecutor {
             let in_usd = in_amount_dec / Decimal::new(1_000_000, 0);
             let tokens_received = in_usd / Decimal::try_from(output_price)? * slippage_factor;
 
-            let mut balance = self.balance_usdc.lock().unwrap();
+            let mut balance = self.balance_usdc.lock().unwrap_or_else(|e| e.into_inner());
             if *balance < in_usd {
                 return Err(anyhow::anyhow!(
                     "paper: insufficient USDC balance ({} < {})",
@@ -115,7 +119,7 @@ impl SwapExecutor for PaperExecutor {
             let token_amount = in_amount_dec / Decimal::from(10u64.pow(input_token_decimals));
             let usd_received = token_amount * Decimal::try_from(input_price)? * slippage_factor;
 
-            let mut balance = self.balance_usdc.lock().unwrap();
+            let mut balance = self.balance_usdc.lock().unwrap_or_else(|e| e.into_inner());
             *balance += usd_received;
             debug!(
                 balance_usdc = %*balance,
@@ -168,7 +172,10 @@ impl PaperTriggerManager {
     pub fn new(config: EdgeConfig) -> Self {
         Self {
             config,
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .expect("failed to build reqwest client"),
             orders: Mutex::new(Vec::new()),
         }
     }
@@ -176,7 +183,7 @@ impl PaperTriggerManager {
     /// Check if any paper trigger orders should have filled at current prices.
     /// Returns filled orders. Caller should process them.
     pub async fn check_triggers(&self, price_map: &HashMap<String, f64>) -> Vec<TriggerOrder> {
-        let mut orders = self.orders.lock().unwrap();
+        let mut orders = self.orders.lock().unwrap_or_else(|e| e.into_inner());
         let mut filled = Vec::new();
 
         for order in orders.iter_mut() {
@@ -231,7 +238,7 @@ impl TriggerManager for PaperTriggerManager {
             created_at: chrono::Utc::now().timestamp(),
         };
 
-        let mut orders = self.orders.lock().unwrap();
+        let mut orders = self.orders.lock().unwrap_or_else(|e| e.into_inner());
         orders.push(order.clone());
         debug!(order_id = %order.order_id, mint, %target_price, "paper take-profit placed");
 
@@ -256,7 +263,7 @@ impl TriggerManager for PaperTriggerManager {
             created_at: chrono::Utc::now().timestamp(),
         };
 
-        let mut orders = self.orders.lock().unwrap();
+        let mut orders = self.orders.lock().unwrap_or_else(|e| e.into_inner());
         orders.push(order.clone());
         debug!(order_id = %order.order_id, mint, %floor_price, "paper stop-loss placed");
 
@@ -264,7 +271,7 @@ impl TriggerManager for PaperTriggerManager {
     }
 
     async fn cancel_order(&self, order_id: &str) -> anyhow::Result<()> {
-        let mut orders = self.orders.lock().unwrap();
+        let mut orders = self.orders.lock().unwrap_or_else(|e| e.into_inner());
         let order = orders
             .iter_mut()
             .find(|o| o.order_id == order_id)
@@ -276,7 +283,7 @@ impl TriggerManager for PaperTriggerManager {
     }
 
     async fn open_orders(&self) -> anyhow::Result<Vec<TriggerOrder>> {
-        let orders = self.orders.lock().unwrap();
+        let orders = self.orders.lock().unwrap_or_else(|e| e.into_inner());
         Ok(orders
             .iter()
             .filter(|o| o.status == TriggerOrderStatus::Open)
@@ -319,7 +326,7 @@ impl TriggerManager for PaperTriggerManager {
         tp1.tier = Some(ExitTier::TakeProfit1);
         // Update in storage
         {
-            let mut orders = self.orders.lock().unwrap();
+            let mut orders = self.orders.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(o) = orders.iter_mut().find(|o| o.order_id == tp1.order_id) {
                 o.tier = Some(ExitTier::TakeProfit1);
             }
@@ -332,7 +339,7 @@ impl TriggerManager for PaperTriggerManager {
             .await?;
         tp2.tier = Some(ExitTier::TakeProfit2);
         {
-            let mut orders = self.orders.lock().unwrap();
+            let mut orders = self.orders.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(o) = orders.iter_mut().find(|o| o.order_id == tp2.order_id) {
                 o.tier = Some(ExitTier::TakeProfit2);
             }
@@ -345,7 +352,7 @@ impl TriggerManager for PaperTriggerManager {
             .await?;
         tp3.tier = Some(ExitTier::TakeProfit3);
         {
-            let mut orders = self.orders.lock().unwrap();
+            let mut orders = self.orders.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(o) = orders.iter_mut().find(|o| o.order_id == tp3.order_id) {
                 o.tier = Some(ExitTier::TakeProfit3);
             }
@@ -573,6 +580,7 @@ mod tests {
             partial_exits: vec![],
             opened_at: 0,
             status: PositionStatus::Open,
+            exit_retry_count: 0,
         };
 
         let orders = mgr.place_graduated_exits(&position).await.unwrap();

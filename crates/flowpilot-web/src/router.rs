@@ -138,6 +138,7 @@ mod tests {
             bus: std::sync::Arc::new(MockBus),
             broadcast,
             auth,
+            started_at: std::time::Instant::now(),
         };
 
         let _router = create_router(state, true);

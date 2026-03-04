@@ -7,6 +7,8 @@
 //! For v1: polls Helius enhanced transactions API every scan cycle.
 //! For v2: would set up a Helius webhook endpoint for real-time push.
 
+use std::time::Duration;
+
 use serde::Deserialize;
 use tracing::{debug, info, warn};
 
@@ -53,7 +55,10 @@ impl CopyTrader {
     pub fn new(config: EdgeConfig) -> Self {
         Self {
             config,
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(10))
+                .build()
+                .expect("failed to build reqwest client"),
         }
     }
 

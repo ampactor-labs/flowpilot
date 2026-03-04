@@ -143,6 +143,7 @@ impl AlphaScanner {
     pub fn new(config: AlphaConfig) -> Self {
         let http = reqwest::Client::builder()
             .user_agent("flowpilot-alpha/0.1")
+            .timeout(std::time::Duration::from_secs(10))
             .build()
             .expect("failed to build reqwest client");
         Self { config, http }
@@ -359,7 +360,7 @@ impl TokenScanner for AlphaScanner {
                 all_candidates.extend(tokens);
             }
             Err(e) => {
-                tracing::warn!(error = %e, "Jupiter scan failed");
+                tracing::error!(error = %e, "Jupiter scan failed");
             }
         }
 
@@ -369,7 +370,7 @@ impl TokenScanner for AlphaScanner {
                 all_candidates.extend(tokens);
             }
             Err(e) => {
-                tracing::warn!(error = %e, "DexScreener scan failed");
+                tracing::error!(error = %e, "DexScreener scan failed");
             }
         }
 

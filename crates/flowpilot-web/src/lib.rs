@@ -65,6 +65,7 @@ pub use ws::{WsClientMessage, WsServerMessage};
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::Router;
 use flowpilot_api::CommandBus;
@@ -108,6 +109,8 @@ pub struct AppState {
     pub broadcast: BroadcastHub,
     /// JWT authentication config.
     pub auth: AuthConfig,
+    /// Server startup timestamp for uptime tracking.
+    pub started_at: Instant,
 }
 
 /// Web server for flowpilot.
@@ -128,6 +131,7 @@ impl WebServer {
             bus: Arc::new(bus),
             broadcast,
             auth,
+            started_at: Instant::now(),
         };
         Self { config, state }
     }

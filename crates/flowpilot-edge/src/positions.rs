@@ -55,6 +55,7 @@ impl EdgePositionManager {
             partial_exits: Vec::new(),
             opened_at: chrono::Utc::now().timestamp(),
             status: PositionStatus::Open,
+            exit_retry_count: 0,
         };
         self.positions.push(position.clone());
         position
@@ -218,6 +219,16 @@ impl EdgePositionManager {
             .find(|p| p.mint == mint && p.status == PositionStatus::Open)
         {
             pos.status = PositionStatus::NeedsExitPlacement;
+        }
+    }
+
+    /// Increment the exit retry counter for a position and return the new count.
+    pub fn increment_exit_retry(&mut self, id: &str) -> u32 {
+        if let Some(pos) = self.positions.iter_mut().find(|p| p.id == id) {
+            pos.exit_retry_count += 1;
+            pos.exit_retry_count
+        } else {
+            0
         }
     }
 

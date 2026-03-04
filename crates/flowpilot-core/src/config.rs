@@ -1414,6 +1414,98 @@ impl AppConfig {
             }
         }
 
+        if let Some(alpha) = &self.alpha
+            && alpha.enabled
+        {
+            if alpha.position_size_usd <= Decimal::ZERO {
+                return Err(FlowpilotError::Config(
+                    "alpha position_size_usd must be positive".into(),
+                ));
+            }
+            if alpha.total_budget_usd < alpha.position_size_usd {
+                return Err(FlowpilotError::Config(
+                    "alpha total_budget_usd must be >= position_size_usd".into(),
+                ));
+            }
+            if alpha.max_positions == 0 {
+                return Err(FlowpilotError::Config(
+                    "alpha max_positions must be > 0".into(),
+                ));
+            }
+            if alpha.scan_interval_secs < 60 {
+                return Err(FlowpilotError::Config(
+                    "alpha scan_interval_secs must be at least 60".into(),
+                ));
+            }
+            if alpha.max_risk_score > 100 {
+                return Err(FlowpilotError::Config(
+                    "alpha max_risk_score must be 0-100".into(),
+                ));
+            }
+            if alpha.trailing_stop_pct <= Decimal::ZERO {
+                return Err(FlowpilotError::Config(
+                    "alpha trailing_stop_pct must be positive".into(),
+                ));
+            }
+            if alpha.take_profit_pct <= Decimal::ZERO {
+                return Err(FlowpilotError::Config(
+                    "alpha take_profit_pct must be positive".into(),
+                ));
+            }
+        }
+
+        if let Some(edge) = &self.edge
+            && edge.enabled
+        {
+            if edge.total_budget_usd <= Decimal::ZERO {
+                return Err(FlowpilotError::Config(
+                    "edge total_budget_usd must be positive".into(),
+                ));
+            }
+            if edge.max_positions == 0 {
+                return Err(FlowpilotError::Config(
+                    "edge max_positions must be > 0".into(),
+                ));
+            }
+            if edge.scan_interval_secs < 60 {
+                return Err(FlowpilotError::Config(
+                    "edge scan_interval_secs must be at least 60".into(),
+                ));
+            }
+            if edge.max_risk_score > 100 {
+                return Err(FlowpilotError::Config(
+                    "edge max_risk_score must be 0-100".into(),
+                ));
+            }
+            if !(0.0..=1.0).contains(&edge.min_signal_score) {
+                return Err(FlowpilotError::Config(
+                    "edge min_signal_score must be between 0.0 and 1.0".into(),
+                ));
+            }
+            if edge.trailing_stop_pct <= Decimal::ZERO {
+                return Err(FlowpilotError::Config(
+                    "edge trailing_stop_pct must be positive".into(),
+                ));
+            }
+            if edge.take_profit_tier1_pct >= edge.take_profit_tier2_pct
+                || edge.take_profit_tier2_pct >= edge.take_profit_tier3_pct
+            {
+                return Err(FlowpilotError::Config(
+                    "edge take_profit tiers must be tier1 < tier2 < tier3".into(),
+                ));
+            }
+            if edge.circuit_breaker_pct <= Decimal::ZERO {
+                return Err(FlowpilotError::Config(
+                    "edge circuit_breaker_pct must be positive".into(),
+                ));
+            }
+            if edge.max_slippage_bps > 1000 {
+                return Err(FlowpilotError::Config(
+                    "edge max_slippage_bps cannot exceed 1000 (10%)".into(),
+                ));
+            }
+        }
+
         if self.risk.max_drawdown_pct <= Decimal::ZERO
             || self.risk.max_drawdown_pct > Decimal::ONE_HUNDRED
         {

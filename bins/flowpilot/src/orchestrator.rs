@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{RwLock, watch};
 use tracing::{error, info, warn};
 
@@ -239,18 +241,24 @@ impl Orchestrator {
         // Set up shutdown channel
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-        // SIGINT handler
+        // Signal handler (SIGINT + SIGTERM)
         let shutdown_tx_clone = shutdown_tx.clone();
         let notifier_clone = notifier.clone();
         tokio::spawn(async move {
-            tokio::signal::ctrl_c()
-                .await
-                .expect("failed to listen for ctrl+c");
-            info!("received SIGINT, initiating graceful shutdown");
+            let mut sigterm =
+                signal(SignalKind::terminate()).expect("failed to listen for SIGTERM");
+            let signal_name = tokio::select! {
+                _ = tokio::signal::ctrl_c() => "SIGINT",
+                _ = sigterm.recv() => "SIGTERM",
+            };
+            info!("received {signal_name}, initiating graceful shutdown");
             if let Some(ref n) = notifier_clone {
-                n.send_alert(Alert::warning("Shutting Down", "SIGINT received"))
-                    .await
-                    .ok();
+                n.send_alert(Alert::warning(
+                    "Shutting Down",
+                    format!("{signal_name} received"),
+                ))
+                .await
+                .ok();
             }
             let _ = shutdown_tx_clone.send(true);
         });
@@ -269,8 +277,12 @@ impl Orchestrator {
                 }
 
                 info!(strategy = %name, "tearing down strategy");
-                if let Err(e) = strategy.teardown().await {
-                    error!(strategy = %name, error = %e, "strategy teardown failed");
+                match tokio::time::timeout(Duration::from_secs(30), strategy.teardown()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        error!(strategy = %name, error = %e, "strategy teardown failed")
+                    }
+                    Err(_) => warn!(strategy = %name, "strategy teardown timed out after 30s"),
                 }
             });
             handles.push(handle);

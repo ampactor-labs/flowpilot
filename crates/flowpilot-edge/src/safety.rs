@@ -52,7 +52,10 @@ impl EdgeSafetyGate {
     pub fn new(config: EdgeConfig) -> Self {
         Self {
             config,
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .expect("failed to build reqwest client"),
             // Initialize 10s in the past so the first call isn't delayed.
             rate_limiter: Mutex::new(Instant::now() - std::time::Duration::from_secs(10)),
             cache: Mutex::new(HashMap::new()),
@@ -155,7 +158,7 @@ impl EdgeSafetyGate {
         // Rate limiter: enforce 6-second gap.
         {
             let last = {
-                let guard = self.rate_limiter.lock().unwrap();
+                let guard = self.rate_limiter.lock().unwrap_or_else(|e| e.into_inner());
                 *guard
             };
             let elapsed = last.elapsed();
@@ -164,7 +167,7 @@ impl EdgeSafetyGate {
                 tokio::time::sleep(min_gap - elapsed).await;
             }
             // Update last-call timestamp.
-            let mut guard = self.rate_limiter.lock().unwrap();
+            let mut guard = self.rate_limiter.lock().unwrap_or_else(|e| e.into_inner());
             *guard = Instant::now();
         }
 
@@ -381,7 +384,7 @@ mod tests {
             checked_at: now - 1801, // 1 second past TTL
         };
         {
-            let mut cache = gate.cache.lock().unwrap();
+            let mut cache = gate.cache.lock().unwrap_or_else(|e| e.into_inner());
             cache.insert(mint.to_string(), (stale_result.clone(), now - 1801));
         }
 
@@ -389,7 +392,7 @@ mod tests {
         // A 1801s old entry should NOT be returned from cache.
         // We verify by checking the cache directly that the entry is stale.
         {
-            let cache = gate.cache.lock().unwrap();
+            let cache = gate.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((_, cached_at)) = cache.get(mint) {
                 let age = now - cached_at;
                 assert!(
@@ -411,13 +414,13 @@ mod tests {
             checked_at: now,
         };
         {
-            let mut cache = gate.cache.lock().unwrap();
+            let mut cache = gate.cache.lock().unwrap_or_else(|e| e.into_inner());
             cache.insert(mint.to_string(), (fresh_result.clone(), now));
         }
 
         // Fresh entry should pass TTL check (age < 1800)
         {
-            let cache = gate.cache.lock().unwrap();
+            let cache = gate.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((result, cached_at)) = cache.get(mint) {
                 let age = now - cached_at;
                 assert!(age < 1800, "fresh entry should have age < 1800, got {age}");

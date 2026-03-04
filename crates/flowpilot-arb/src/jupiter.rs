@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use flowpilot_core::FlowpilotError;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -68,7 +70,10 @@ impl JupiterClient {
     /// Create a new Jupiter client with default base URL.
     pub fn new() -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .build()
+                .expect("failed to build reqwest client"),
             base_url: JUPITER_API_BASE.to_string(),
         }
     }
@@ -76,7 +81,10 @@ impl JupiterClient {
     /// Create a new Jupiter client with a custom base URL.
     pub fn with_base_url(base_url: &str) -> Self {
         Self {
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .build()
+                .expect("failed to build reqwest client"),
             base_url: base_url.trim_end_matches('/').to_string(),
         }
     }

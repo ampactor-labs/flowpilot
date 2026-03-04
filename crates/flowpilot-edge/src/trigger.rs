@@ -1,6 +1,7 @@
 //! Jupiter Trigger API client for on-chain limit orders.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -80,7 +81,10 @@ impl EdgeTriggerManager {
         let wallet_pubkey = wallet.pubkey().to_string();
         Self {
             config,
-            http: reqwest::Client::new(),
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .build()
+                .expect("failed to build reqwest client"),
             wallet,
             wallet_pubkey,
         }
@@ -119,6 +123,12 @@ impl TriggerManager for EdgeTriggerManager {
         let taking_amount = (human_tokens * target_price * Decimal::from(1_000_000u64))
             .to_u64()
             .unwrap_or(0);
+
+        if taking_amount == 0 {
+            return Err(anyhow::anyhow!(
+                "computed zero taking_amount for take-profit on mint {mint}, skipping"
+            ));
+        }
 
         let body = CreateOrderRequest {
             input_mint: mint.to_string(),
@@ -165,6 +175,12 @@ impl TriggerManager for EdgeTriggerManager {
         let taking_amount = (human_tokens * floor_price * Decimal::from(1_000_000u64))
             .to_u64()
             .unwrap_or(0);
+
+        if taking_amount == 0 {
+            return Err(anyhow::anyhow!(
+                "computed zero taking_amount for stop-loss on mint {mint}, skipping"
+            ));
+        }
 
         let body = CreateOrderRequest {
             input_mint: mint.to_string(),
@@ -286,6 +302,13 @@ impl TriggerManager for EdgeTriggerManager {
         let tier3_amount = (raw_total - Decimal::from(tier1_amount) - Decimal::from(tier2_amount))
             .to_u64()
             .unwrap_or(0);
+
+        if tier1_amount == 0 || tier2_amount == 0 || tier3_amount == 0 {
+            return Err(anyhow::anyhow!(
+                "computed zero tier amount for graduated exits on mint {}, skipping",
+                position.mint,
+            ));
+        }
 
         debug!(
             mint = %position.mint,

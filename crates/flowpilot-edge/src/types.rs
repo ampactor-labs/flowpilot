@@ -188,6 +188,9 @@ pub struct Position {
     pub opened_at: i64,
     /// Current position status.
     pub status: PositionStatus,
+    /// Number of failed exit placement retries (for NeedsExitPlacement).
+    #[serde(default)]
+    pub exit_retry_count: u32,
 }
 
 /// Record of a partial exit (one tier filled).
@@ -387,6 +390,7 @@ mod tests {
             partial_exits: vec![make_partial_exit()],
             opened_at: 1_700_000_000,
             status: PositionStatus::PartiallyExited,
+            exit_retry_count: 0,
         }
     }
 

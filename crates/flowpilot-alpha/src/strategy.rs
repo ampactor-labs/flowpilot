@@ -93,7 +93,13 @@ impl AlphaStrategy {
     /// Execute one full cycle: scan -> filter -> safety -> enter -> monitor -> exit -> save.
     async fn tick(&mut self) -> anyhow::Result<()> {
         // 1. Scan for candidates
-        let candidates = self.scanner.scan().await?;
+        let candidates = match self.scanner.scan().await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!(error = %e, "alpha scanner failed, skipping entries this tick");
+                Vec::new()
+            }
+        };
         tracing::info!("Scanned {} candidates", candidates.len());
 
         // 2. Filter out tokens we already hold
@@ -175,6 +181,13 @@ impl AlphaStrategy {
                 }
 
                 let amount_lamports = (position_size_usd * dec!(1_000_000)).to_u64().unwrap_or(0);
+                if amount_lamports == 0 {
+                    tracing::warn!(
+                        symbol = %candidate.symbol,
+                        "computed zero amount_lamports for entry, skipping"
+                    );
+                    return Ok(());
+                }
 
                 let order = SwapOrder {
                     input_mint: USDC_MINT.to_string(),
@@ -298,6 +311,14 @@ impl AlphaStrategy {
                 * Decimal::from(10u64.pow(position.token_decimals as u32)))
             .to_u64()
             .unwrap_or(0);
+
+            if raw_amount == 0 {
+                tracing::warn!(
+                    symbol = %position.symbol,
+                    "computed zero raw_amount for exit, skipping"
+                );
+                continue;
+            }
 
             let order = SwapOrder {
                 input_mint: position.mint.clone(),
