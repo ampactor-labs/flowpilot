@@ -93,6 +93,8 @@ pub struct SafetyResult {
     pub authorities_renounced: bool,
     /// Composite safety decision (all 3 gates must pass).
     pub is_safe: bool,
+    /// Data confidence from TokenSafe ("complete" or "partial").
+    pub data_confidence: Option<String>,
     /// Unix timestamp of the check.
     pub checked_at: i64,
 }

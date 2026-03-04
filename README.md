@@ -598,7 +598,7 @@ cargo run -p flowpilot -- run --strategy alpha
 
 Edge is a more sophisticated signal-driven strategy that adds:
 - Multi-source signal scoring (7 weighted factors including copy trading)
-- Triple safety gate (Jupiter Shield + Token API audit + Tokensafe)
+- Triple safety gate: full `/v1/check` with API key (authority verification, honeypot detection, LP lock status, holder concentration), partial data rejection (`data_confidence="partial"` → skip token), authorities must be renounced
 - On-chain exit orders via Jupiter Trigger API (no need to poll for exits)
 - Graduated take-profit tiers (TP1=+50% / TP2=+100% / TP3=+200%)
 - Dynamic trailing stop-loss updated on-chain as price moves up
@@ -664,6 +664,14 @@ touching the blockchain. Use paper mode to validate strategy logic before going 
 paper_mode = false  # Set to false only when ready for live trading
 ```
 
+### Going Live
+
+1. **Fund wallet**: create a dedicated bot wallet (`solana-keygen new --outfile ~/.config/solana/flowpilot-keypair.json`) and send $20+ SOL + USDC to it
+2. **Set up `.env`**: copy `.env.example`, fill in `SOLANA_KEYPAIR_PATH`, `TOKENSAFE_API_KEY`, `JUP_API_KEY`, and Telegram credentials
+3. **Paper test**: run with `paper_mode = true` for 15-30 minutes, verify scans, safety scores, entry/exit logic, and Telegram alerts
+4. **Switch to live**: set `paper_mode = false` in `config/edge.toml`
+5. **Monitor**: watch Telegram alerts + logs (`log_level = "debug"` initially), check positions and trigger order fills
+
 ### Copy Trading
 
 To mirror smart-money wallet activity:
@@ -703,6 +711,9 @@ max_position_age_hours = 48
 circuit_breaker_pct = "25.0"    # Halt new entries at 25% portfolio drawdown
 max_slippage_bps = 300
 paper_mode = true               # Always start in paper mode
+tokensafe_url = "https://tokensafe-production.up.railway.app"
+tokensafe_api_key = "${TOKENSAFE_API_KEY}"  # Optional: enterprise access
+jupiter_api_key = "${JUP_API_KEY}"          # Optional: higher rate limits
 data_dir = "data/edge"
 ```
 
@@ -717,6 +728,11 @@ data_dir = "data/edge"
   guaranteed fill at same price.
 - **Rug risk**: triple safety gate significantly reduces but does not eliminate
   the risk of trading newly launched scam tokens.
+- **Network resilience**: trigger API calls retry 3x with exponential backoff;
+  executor retries on transient errors. Temporary API outages are handled
+  gracefully.
+- **Crash recovery**: positions are persisted to disk every tick, and exit
+  orders live on-chain via Jupiter Trigger API (survive process restarts).
 
 ---
 

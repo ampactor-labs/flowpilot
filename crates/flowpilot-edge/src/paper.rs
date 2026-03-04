@@ -421,6 +421,7 @@ mod tests {
             copy_fixed_amount_usd: dec!(10.0),
             paper_mode: true,
             tokensafe_url: "http://localhost:3000".to_string(),
+            tokensafe_api_key: None,
             jupiter_api_key: None,
             helius_api_key: None,
             data_dir: "data".to_string(),

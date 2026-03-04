@@ -1209,6 +1209,8 @@ pub struct EdgeConfig {
     /// Tokensafe API base URL.
     #[serde(default = "default_edge_tokensafe_url")]
     pub tokensafe_url: String,
+    /// Tokensafe API key (optional; removes rate limits, enables unlimited access).
+    pub tokensafe_api_key: Option<String>,
     /// Jupiter API key (optional; uses lite-api without).
     pub jupiter_api_key: Option<String>,
     /// Helius API key (for copy trading / enhanced transactions).

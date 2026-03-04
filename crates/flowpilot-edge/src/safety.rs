@@ -4,7 +4,7 @@
 //!
 //! 1. **Jupiter Shield** — free, fast warning check via Jupiter's shield endpoint.
 //! 2. **Token API audit** — mint/freeze authority checks from EdgeCandidate audit fields.
-//! 3. **Tokensafe lite** — deep risk analysis with rate-limiting and caching.
+//! 3. **Tokensafe** — deep risk analysis (full or lite), with rate-limiting and caching.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -22,9 +22,9 @@ struct TokensafeLiteResponse {
     #[allow(dead_code)]
     mint: String,
     #[allow(dead_code)]
-    name: String,
+    name: Option<String>,
     #[allow(dead_code)]
-    symbol: String,
+    symbol: Option<String>,
     risk_score: u32,
     #[allow(dead_code)]
     risk_level: String,
@@ -32,11 +32,52 @@ struct TokensafeLiteResponse {
     has_liquidity: bool,
     authorities_renounced: bool,
     #[allow(dead_code)]
-    token_age_hours: f64,
+    token_age_hours: Option<f64>,
     #[allow(dead_code)]
     is_token_2022: bool,
     #[allow(dead_code)]
     has_risky_extensions: bool,
+    /// "complete" or "partial" — indicates whether all checks succeeded.
+    data_confidence: Option<String>,
+    /// Human-readable explanation when data_confidence is "partial".
+    degraded_note: Option<String>,
+}
+
+/// Full response from `/v1/check` (used with API key for richer safety data).
+#[derive(Debug, Deserialize)]
+struct TokensafeFullResponse {
+    risk_score: u32,
+    #[allow(dead_code)]
+    risk_level: String,
+    #[allow(dead_code)]
+    #[serde(default)]
+    degraded: bool,
+    data_confidence: Option<String>,
+    degraded_note: Option<String>,
+    checks: TokensafeFullChecks,
+}
+
+#[derive(Debug, Deserialize)]
+struct TokensafeFullChecks {
+    mint_authority: Option<TokensafeAuthorityCheck>,
+    freeze_authority: Option<TokensafeAuthorityCheck>,
+    honeypot: Option<TokensafeHoneypotCheck>,
+    liquidity: Option<TokensafeLiquidityCheck>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TokensafeAuthorityCheck {
+    status: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct TokensafeHoneypotCheck {
+    can_sell: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct TokensafeLiquidityCheck {
+    has_liquidity: bool,
 }
 
 /// Triple-layer safety gate.
@@ -100,7 +141,21 @@ impl EdgeSafetyGate {
             return (false, vec![format!("shield HTTP {status}")]);
         }
 
-        let body: HashMap<String, Vec<String>> = match response.json().await {
+        #[derive(Clone, Deserialize)]
+        struct ShieldWarning {
+            #[serde(rename = "type")]
+            warning_type: String,
+            message: String,
+            #[allow(dead_code)]
+            severity: String,
+        }
+
+        #[derive(Deserialize)]
+        struct ShieldResponse {
+            warnings: HashMap<String, Vec<ShieldWarning>>,
+        }
+
+        let body: ShieldResponse = match response.json().await {
             Ok(b) => b,
             Err(e) => {
                 warn!(mint, error = %e, "jupiter shield parse failed, treating as unsafe");
@@ -108,9 +163,19 @@ impl EdgeSafetyGate {
             }
         };
 
-        let warnings = body.get(mint).cloned().unwrap_or_default();
-        let ok = warnings.is_empty();
-        (ok, warnings)
+        let raw_warnings = body.warnings.get(mint).cloned().unwrap_or_default();
+        // Only block on warning/error severity — "info" (e.g., NOT_VERIFIED) is logged but allowed.
+        let blocking: Vec<String> = raw_warnings
+            .iter()
+            .filter(|w| w.severity != "info")
+            .map(|w| format!("{}: {}", w.warning_type, w.message))
+            .collect();
+        let all_warnings: Vec<String> = raw_warnings
+            .into_iter()
+            .map(|w| format!("[{}] {}: {}", w.severity, w.warning_type, w.message))
+            .collect();
+        let ok = blocking.is_empty();
+        (ok, all_warnings)
     }
 
     // ── Layer 2: Token API audit fields ──
@@ -138,13 +203,24 @@ impl EdgeSafetyGate {
 
     // ── Layer 3: Tokensafe lite ──
 
-    async fn check_tokensafe(&self, mint: &str) -> (bool, u32, Option<bool>, bool, bool) {
-        let now = chrono::Utc::now().timestamp();
+    /// Whether an API key is configured (enterprise access).
+    fn has_api_key(&self) -> bool {
+        self.config.tokensafe_api_key.is_some()
+    }
 
-        // Check cache (30-minute TTL).
+    /// Cache TTL: 120s with API key (fresher data for live trading), 1800s without.
+    fn cache_ttl_secs(&self) -> i64 {
+        if self.has_api_key() { 120 } else { 1800 }
+    }
+
+    async fn check_tokensafe(&self, mint: &str) -> (bool, u32, Option<bool>, bool, bool, Option<String>) {
+        let now = chrono::Utc::now().timestamp();
+        let ttl = self.cache_ttl_secs();
+
+        // Check cache.
         if let Ok(cache) = self.cache.lock()
             && let Some((cached, cached_at)) = cache.get(mint)
-            && now - cached_at < 1800
+            && now - cached_at < ttl
         {
             return (
                 cached.is_safe,
@@ -152,11 +228,12 @@ impl EdgeSafetyGate {
                 cached.can_sell,
                 cached.has_liquidity,
                 cached.authorities_renounced,
+                cached.data_confidence.clone(),
             );
         }
 
-        // Rate limiter: enforce 6-second gap.
-        {
+        // Rate limiter: enforce 6-second gap only without API key.
+        if !self.has_api_key() {
             let last = {
                 let guard = self.rate_limiter.lock().unwrap_or_else(|e| e.into_inner());
                 *guard
@@ -166,46 +243,97 @@ impl EdgeSafetyGate {
             if elapsed < min_gap {
                 tokio::time::sleep(min_gap - elapsed).await;
             }
-            // Update last-call timestamp.
             let mut guard = self.rate_limiter.lock().unwrap_or_else(|e| e.into_inner());
             *guard = Instant::now();
         }
 
-        let url = format!("{}/v1/check/lite?mint={}", self.config.tokensafe_url, mint);
+        // Full endpoint with API key for richer data, lite without.
+        let url = if self.has_api_key() {
+            format!("{}/v1/check?mint={}", self.config.tokensafe_url, mint)
+        } else {
+            format!("{}/v1/check/lite?mint={}", self.config.tokensafe_url, mint)
+        };
 
-        let response = match self.http.get(&url).send().await {
+        // Attach API key header when available.
+        let req = self.http.get(&url);
+        let req = if let Some(ref key) = self.config.tokensafe_api_key {
+            req.header("X-API-Key", key.as_str())
+        } else {
+            req
+        };
+
+        let response = match req.send().await {
             Ok(r) => r,
             Err(e) => {
                 warn!(mint, error = %e, "tokensafe request failed, marking unsafe");
-                return (false, 100, None, false, false);
+                return (false, 100, None, false, false, None);
             }
         };
 
         if !response.status().is_success() {
             let status = response.status();
             warn!(mint, %status, "tokensafe returned non-200, marking unsafe");
-            return (false, 100, None, false, false);
+            return (false, 100, None, false, false, None);
         }
 
-        let resp: TokensafeLiteResponse = match response.json().await {
-            Ok(r) => r,
-            Err(e) => {
-                warn!(mint, error = %e, "tokensafe parse failed, marking unsafe");
-                return (false, 100, None, false, false);
+        if self.has_api_key() {
+            // Parse full /v1/check response — richer data with API key.
+            let resp: TokensafeFullResponse = match response.json().await {
+                Ok(r) => r,
+                Err(e) => {
+                    warn!(mint, error = %e, "tokensafe full response parse failed, marking unsafe");
+                    return (false, 100, None, false, false, None);
+                }
+            };
+
+            if resp.data_confidence.as_deref() == Some("partial") {
+                warn!(
+                    mint,
+                    degraded_note = resp.degraded_note.as_deref().unwrap_or("unknown"),
+                    "tokensafe returned partial data confidence, rejecting token"
+                );
             }
-        };
 
-        let tokensafe_ok = resp.risk_score <= self.config.max_risk_score
-            && resp.can_sell != Some(false)
-            && resp.has_liquidity;
+            let authorities_renounced = resp.checks.mint_authority.as_ref()
+                .map_or(false, |a| a.status == "RENOUNCED")
+                && resp.checks.freeze_authority.as_ref()
+                    .map_or(false, |a| a.status == "RENOUNCED");
+            let can_sell = resp.checks.honeypot.as_ref().and_then(|h| h.can_sell);
+            let has_liquidity = resp.checks.liquidity.as_ref().map_or(false, |l| l.has_liquidity);
 
-        (
-            tokensafe_ok,
-            resp.risk_score,
-            resp.can_sell,
-            resp.has_liquidity,
-            resp.authorities_renounced,
-        )
+            let tokensafe_ok = resp.risk_score <= self.config.max_risk_score
+                && can_sell != Some(false)
+                && has_liquidity
+                && authorities_renounced
+                && resp.data_confidence.as_deref() != Some("partial");
+
+            (tokensafe_ok, resp.risk_score, can_sell, has_liquidity, authorities_renounced, resp.data_confidence)
+        } else {
+            // Parse lite /v1/check/lite response — free tier, less data.
+            let resp: TokensafeLiteResponse = match response.json().await {
+                Ok(r) => r,
+                Err(e) => {
+                    warn!(mint, error = %e, "tokensafe lite parse failed, marking unsafe");
+                    return (false, 100, None, false, false, None);
+                }
+            };
+
+            if resp.data_confidence.as_deref() == Some("partial") {
+                warn!(
+                    mint,
+                    degraded_note = resp.degraded_note.as_deref().unwrap_or("unknown"),
+                    "tokensafe returned partial data confidence, rejecting token"
+                );
+            }
+
+            let tokensafe_ok = resp.risk_score <= self.config.max_risk_score
+                && resp.can_sell != Some(false)
+                && resp.has_liquidity
+                && resp.authorities_renounced
+                && resp.data_confidence.as_deref() != Some("partial");
+
+            (tokensafe_ok, resp.risk_score, resp.can_sell, resp.has_liquidity, resp.authorities_renounced, resp.data_confidence)
+        }
     }
 }
 
@@ -224,12 +352,12 @@ impl SafetyGate for EdgeSafetyGate {
         // Layer 2: Token API audit fields.
         let audit_ok = self.check_audit_fields(candidate);
 
-        // Layer 3: Tokensafe lite (skip if disabled).
-        let (tokensafe_ok, risk_score, can_sell, has_liquidity, authorities_renounced) =
+        // Layer 3: Tokensafe (skip if disabled).
+        let (tokensafe_ok, risk_score, can_sell, has_liquidity, authorities_renounced, data_confidence) =
             if self.config.tokensafe_enabled {
                 self.check_tokensafe(mint).await
             } else {
-                (true, 0, None, true, true)
+                (true, 0, None, true, true, None)
             };
 
         // Composite decision: all three gates must pass.
@@ -243,6 +371,7 @@ impl SafetyGate for EdgeSafetyGate {
             has_liquidity,
             authorities_renounced,
             is_safe,
+            data_confidence,
             checked_at: now,
         };
 
@@ -285,6 +414,7 @@ mod tests {
             copy_fixed_amount_usd: dec!(10.0),
             paper_mode: true,
             tokensafe_url: "http://localhost:3000".to_string(),
+            tokensafe_api_key: None,
             jupiter_api_key: None,
             helius_api_key: None,
             data_dir: "data".to_string(),
@@ -381,6 +511,7 @@ mod tests {
             has_liquidity: true,
             authorities_renounced: true,
             is_safe: true,
+            data_confidence: None,
             checked_at: now - 1801, // 1 second past TTL
         };
         {
@@ -411,6 +542,7 @@ mod tests {
             has_liquidity: true,
             authorities_renounced: true,
             is_safe: true,
+            data_confidence: None,
             checked_at: now,
         };
         {

@@ -8,12 +8,15 @@ use rust_decimal::prelude::ToPrimitive;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use solana_sdk::signer::keypair::Keypair;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::config::EdgeConfig;
 use crate::types::{
     ExitTier, OrderSide, Position, TriggerManager, TriggerOrder, TriggerOrderStatus, USDC_MINT,
 };
+
+const MAX_RETRIES: u32 = 3;
+const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 
 // ── Request / Response structs ──
 
@@ -107,6 +110,34 @@ impl EdgeTriggerManager {
             None => builder,
         }
     }
+
+    /// Send an HTTP request with retry on transient network errors.
+    async fn send_with_retry(
+        &self,
+        build_request: impl Fn() -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let mut last_err = None;
+        for attempt in 0..MAX_RETRIES {
+            let req = build_request();
+            match req.send().await {
+                Ok(resp) => return Ok(resp),
+                Err(e) if e.is_connect() || e.is_timeout() || e.is_request() => {
+                    last_err = Some(e);
+                    if attempt + 1 < MAX_RETRIES {
+                        let delay = RETRY_BASE_DELAY * 2u32.pow(attempt);
+                        warn!(
+                            attempt = attempt + 1,
+                            delay_ms = delay.as_millis(),
+                            "trigger api request failed, retrying"
+                        );
+                        tokio::time::sleep(delay).await;
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap())
+    }
 }
 
 #[async_trait::async_trait]
@@ -141,12 +172,13 @@ impl TriggerManager for EdgeTriggerManager {
         };
 
         let url = format!("{}/trigger/v1/createOrder", self.jupiter_base_url());
-        let req = self.http.post(&url).json(&body);
-        let req = self.add_api_key(req);
 
         debug!(mint, amount, %target_price, "placing take-profit trigger order");
 
-        let resp: CreateOrderResponse = req.send().await?.json().await?;
+        let resp = self.send_with_retry(|| {
+            self.add_api_key(self.http.post(&url).json(&body))
+        }).await?;
+        let resp: CreateOrderResponse = resp.json().await?;
         let order_info = resp
             .order
             .ok_or_else(|| anyhow::anyhow!("no order returned from Jupiter Trigger API"))?;
@@ -193,12 +225,13 @@ impl TriggerManager for EdgeTriggerManager {
         };
 
         let url = format!("{}/trigger/v1/createOrder", self.jupiter_base_url());
-        let req = self.http.post(&url).json(&body);
-        let req = self.add_api_key(req);
 
         debug!(mint, amount, %floor_price, "placing stop-loss trigger order");
 
-        let resp: CreateOrderResponse = req.send().await?.json().await?;
+        let resp = self.send_with_retry(|| {
+            self.add_api_key(self.http.post(&url).json(&body))
+        }).await?;
+        let resp: CreateOrderResponse = resp.json().await?;
         let order_info = resp
             .order
             .ok_or_else(|| anyhow::anyhow!("no order returned from Jupiter Trigger API"))?;
@@ -222,12 +255,12 @@ impl TriggerManager for EdgeTriggerManager {
         };
 
         let url = format!("{}/trigger/v1/cancelOrder", self.jupiter_base_url());
-        let req = self.http.post(&url).json(&body);
-        let req = self.add_api_key(req);
 
         debug!(order_id, "cancelling trigger order");
 
-        let resp = req.send().await?;
+        let resp = self.send_with_retry(|| {
+            self.add_api_key(self.http.post(&url).json(&body))
+        }).await?;
         if !resp.status().is_success() {
             return Err(anyhow::anyhow!(
                 "cancel order failed: HTTP {}",
@@ -244,10 +277,10 @@ impl TriggerManager for EdgeTriggerManager {
             self.jupiter_base_url(),
             self.wallet_pubkey,
         );
-        let req = self.http.get(&url);
-        let req = self.add_api_key(req);
-
-        let resp: GetOrdersResponse = req.send().await?.json().await?;
+        let resp = self.send_with_retry(|| {
+            self.add_api_key(self.http.get(&url))
+        }).await?;
+        let resp: GetOrdersResponse = resp.json().await?;
 
         let orders = resp
             .orders
