@@ -430,19 +430,18 @@ impl Orchestrator {
             let executor = Box::new(flowpilot_edge::PaperExecutor::new(config.clone()));
             let trigger = Box::new(flowpilot_edge::PaperTriggerManager::new(config.clone()));
 
-            let strategy = flowpilot_edge::EdgeStrategy::new(
-                config,
+            let deps = flowpilot_edge::EdgeDeps {
                 scanner,
                 safety,
                 executor,
                 trigger,
-                positions,
                 copy_trader,
                 risk_gate,
                 notifier,
                 sol_client,
-                Some(wallet_pubkey),
-            );
+                wallet_pubkey: Some(wallet_pubkey),
+            };
+            let strategy = flowpilot_edge::EdgeStrategy::new(config, positions, deps);
             Ok(Box::new(strategy))
         } else {
             let executor = Box::new(flowpilot_edge::EdgeExecutor::new(
@@ -454,19 +453,18 @@ impl Orchestrator {
                 keypair,
             ));
 
-            let strategy = flowpilot_edge::EdgeStrategy::new(
-                config,
+            let deps = flowpilot_edge::EdgeDeps {
                 scanner,
                 safety,
                 executor,
                 trigger,
-                positions,
                 copy_trader,
                 risk_gate,
                 notifier,
                 sol_client,
-                Some(wallet_pubkey),
-            );
+                wallet_pubkey: Some(wallet_pubkey),
+            };
+            let strategy = flowpilot_edge::EdgeStrategy::new(config, positions, deps);
             Ok(Box::new(strategy))
         }
     }

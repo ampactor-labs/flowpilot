@@ -159,6 +159,17 @@ pub enum ExitTier {
 
 // ── Position types ──
 
+/// Parameters for opening a new edge position.
+pub struct NewPosition {
+    pub mint: String,
+    pub symbol: String,
+    pub entry_price: Decimal,
+    pub invested_usd: Decimal,
+    pub token_amount: Decimal,
+    pub trigger_orders: Vec<TriggerOrder>,
+    pub token_decimals: u8,
+}
+
 /// A tracked trading position with graduated exit orders.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Position {

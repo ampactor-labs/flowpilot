@@ -31,6 +31,6 @@ pub use positions::EdgePositionManager;
 pub use safety::EdgeSafetyGate;
 pub use scanner::EdgeScanner;
 pub use scoring::score_candidate;
-pub use strategy::EdgeStrategy;
+pub use strategy::{EdgeDeps, EdgeStrategy};
 pub use trigger::EdgeTriggerManager;
 pub use types::*;

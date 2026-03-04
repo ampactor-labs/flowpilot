@@ -12,7 +12,8 @@ use tracing::{debug, info};
 
 use crate::config::EdgeConfig;
 use crate::types::{
-    CloseReason, ExitTier, PartialExit, Position, PositionStatus, TriggerOrder, TriggerOrderStatus,
+    CloseReason, ExitTier, NewPosition, PartialExit, Position, PositionStatus, TriggerOrder,
+    TriggerOrderStatus,
 };
 
 /// JSON file structure with positions + cumulative P&L for crash recovery.
@@ -44,29 +45,20 @@ impl EdgePositionManager {
     }
 
     /// Open a new position with trigger order references.
-    pub fn open_position(
-        &mut self,
-        mint: String,
-        symbol: String,
-        entry_price: Decimal,
-        invested_usd: Decimal,
-        token_amount: Decimal,
-        trigger_orders: Vec<TriggerOrder>,
-        token_decimals: u8,
-    ) -> Position {
+    pub fn open_position(&mut self, entry: NewPosition) -> Position {
         let position = Position {
             id: uuid::Uuid::new_v4().to_string(),
-            mint,
-            symbol,
-            entry_price,
-            entry_amount_usd: invested_usd,
-            token_amount,
-            remaining_tokens: token_amount,
-            token_decimals,
-            current_price: entry_price,
-            highest_price: entry_price,
+            mint: entry.mint,
+            symbol: entry.symbol,
+            entry_price: entry.entry_price,
+            entry_amount_usd: entry.invested_usd,
+            token_amount: entry.token_amount,
+            remaining_tokens: entry.token_amount,
+            token_decimals: entry.token_decimals,
+            current_price: entry.entry_price,
+            highest_price: entry.entry_price,
             pnl_pct: dec!(0),
-            trigger_orders,
+            trigger_orders: entry.trigger_orders,
             partial_exits: Vec::new(),
             opened_at: chrono::Utc::now().timestamp(),
             status: PositionStatus::Open,
@@ -577,6 +569,26 @@ mod tests {
         }
     }
 
+    fn new_pos(
+        mint: &str,
+        symbol: &str,
+        entry_price: Decimal,
+        invested_usd: Decimal,
+        token_amount: Decimal,
+        trigger_orders: Vec<TriggerOrder>,
+        token_decimals: u8,
+    ) -> NewPosition {
+        NewPosition {
+            mint: mint.to_string(),
+            symbol: symbol.to_string(),
+            entry_price,
+            invested_usd,
+            token_amount,
+            trigger_orders,
+            token_decimals,
+        }
+    }
+
     fn make_trigger_order(
         order_id: &str,
         tier: ExitTier,
@@ -604,15 +616,15 @@ mod tests {
             make_trigger_order("ORD-1", ExitTier::TakeProfit1, 330, dec!(1.50)),
             make_trigger_order("ORD-2", ExitTier::TrailingStop, 1000, dec!(0.85)),
         ];
-        let pos = mgr.open_position(
-            "MINT-A".to_string(),
-            "TKN".to_string(),
+        let pos = mgr.open_position(new_pos(
+            "MINT-A",
+            "TKN",
             dec!(1.00),
             dec!(100.00),
             dec!(1000),
             orders.clone(),
             9,
-        );
+        ));
 
         assert_eq!(pos.trigger_orders.len(), 2);
         assert_eq!(pos.remaining_tokens, dec!(1000));
@@ -626,15 +638,15 @@ mod tests {
         let mut mgr = EdgePositionManager::new(make_config(4, &tmp));
 
         // Open position
-        let pos = mgr.open_position(
-            "MINT-B".to_string(),
-            "TKN".to_string(),
+        let pos = mgr.open_position(new_pos(
+            "MINT-B",
+            "TKN",
             dec!(1.00),
             dec!(100.00),
             dec!(1000),
             vec![],
             9,
-        );
+        ));
         let id = pos.id.clone();
 
         // Update price while Open
@@ -669,9 +681,9 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let mut mgr = EdgePositionManager::new(make_config(4, &tmp));
 
-        let pos = mgr.open_position(
-            "MINT-C".to_string(),
-            "TKN".to_string(),
+        let pos = mgr.open_position(new_pos(
+            "MINT-C",
+            "TKN",
             dec!(1.00),
             dec!(100.00),
             dec!(1000),
@@ -682,7 +694,7 @@ mod tests {
                 dec!(1.50),
             )],
             9,
-        );
+        ));
         let id = pos.id.clone();
 
         mgr.record_trigger_fill(&id, "ORD-1", dec!(499.50), "SIG-A".to_string());
@@ -701,9 +713,9 @@ mod tests {
         let mut mgr = EdgePositionManager::new(make_config(4, &tmp));
 
         // Position with token_amount = 1000, single order selling all 1000
-        let pos = mgr.open_position(
-            "MINT-D".to_string(),
-            "TKN".to_string(),
+        let pos = mgr.open_position(new_pos(
+            "MINT-D",
+            "TKN",
             dec!(1.00),
             dec!(100.00),
             dec!(1000),
@@ -714,7 +726,7 @@ mod tests {
                 dec!(3.00),
             )],
             9,
-        );
+        ));
         let id = pos.id.clone();
 
         mgr.record_trigger_fill(&id, "ORD-FINAL", dec!(3000.00), "SIG-FINAL".to_string());
@@ -734,9 +746,9 @@ mod tests {
         // trailing_stop_pct = 15.0, so floor = highest * 0.85
         // If highest_price = 2.00, current floor should be 1.70
         // We'll place stop at 1.50 (below 1.70), so new floor is higher -> update
-        let pos = mgr.open_position(
-            "MINT-E".to_string(),
-            "TKN".to_string(),
+        let pos = mgr.open_position(new_pos(
+            "MINT-E",
+            "TKN",
             dec!(1.00),
             dec!(100.00),
             dec!(1000),
@@ -747,7 +759,7 @@ mod tests {
                 dec!(1.50),
             )],
             9,
-        );
+        ));
         let id = pos.id.clone();
 
         // Simulate new high
@@ -773,9 +785,9 @@ mod tests {
         let mut mgr = EdgePositionManager::new(make_config(4, &tmp));
 
         // Place stop at 0.85 (= 1.00 * 0.85), which is already the floor for entry=1.00
-        let pos = mgr.open_position(
-            "MINT-F".to_string(),
-            "TKN".to_string(),
+        let pos = mgr.open_position(new_pos(
+            "MINT-F",
+            "TKN",
             dec!(1.00),
             dec!(100.00),
             dec!(1000),
@@ -786,7 +798,7 @@ mod tests {
                 dec!(0.85),
             )],
             9,
-        );
+        ));
         let id = pos.id.clone();
 
         // Price went DOWN — no new high, floor stays same
@@ -817,24 +829,8 @@ mod tests {
         let mut mgr = EdgePositionManager::new(make_config(2, &tmp));
 
         // Fill both slots
-        mgr.open_position(
-            "MINT-G1".to_string(),
-            "T1".to_string(),
-            dec!(1.0),
-            dec!(50.0),
-            dec!(50),
-            vec![],
-            9,
-        );
-        mgr.open_position(
-            "MINT-G2".to_string(),
-            "T2".to_string(),
-            dec!(1.0),
-            dec!(50.0),
-            dec!(50),
-            vec![],
-            9,
-        );
+        mgr.open_position(new_pos("MINT-G1", "T1", dec!(1.0), dec!(50.0), dec!(50), vec![], 9));
+        mgr.open_position(new_pos("MINT-G2", "T2", dec!(1.0), dec!(50.0), dec!(50), vec![], 9));
 
         assert_eq!(mgr.open_count(), 2);
         let size = mgr.calculate_position_size(dec!(100.00), None);
@@ -847,25 +843,9 @@ mod tests {
         let mut mgr = EdgePositionManager::new(make_config(4, &tmp));
 
         // Position 1: 500 tokens @ $2.00 = $1000
-        mgr.open_position(
-            "MINT-H1".to_string(),
-            "T1".to_string(),
-            dec!(2.00),
-            dec!(1000.0),
-            dec!(500),
-            vec![],
-            9,
-        );
+        mgr.open_position(new_pos("MINT-H1", "T1", dec!(2.00), dec!(1000.0), dec!(500), vec![], 9));
         // Position 2: 200 tokens @ $5.00 = $1000
-        mgr.open_position(
-            "MINT-H2".to_string(),
-            "T2".to_string(),
-            dec!(5.00),
-            dec!(1000.0),
-            dec!(200),
-            vec![],
-            9,
-        );
+        mgr.open_position(new_pos("MINT-H2", "T2", dec!(5.00), dec!(1000.0), dec!(200), vec![], 9));
 
         let value = mgr.estimate_portfolio_value();
         // current_price defaults to entry_price
@@ -883,15 +863,15 @@ mod tests {
             make_trigger_order("ORD-TP1", ExitTier::TakeProfit1, 333, dec!(1.50)),
             make_trigger_order("ORD-STOP", ExitTier::TrailingStop, 1000, dec!(0.85)),
         ];
-        let pos = mgr.open_position(
-            "MINT-I".to_string(),
-            "TKN-I".to_string(),
+        let pos = mgr.open_position(new_pos(
+            "MINT-I",
+            "TKN-I",
             dec!(1.00),
             dec!(100.00),
             dec!(1000),
             orders,
             9,
-        );
+        ));
         let pos_id = pos.id.clone();
 
         // Add a partial exit
@@ -973,9 +953,9 @@ mod tests {
         let mut mgr = EdgePositionManager::new(config);
 
         // Open and close a profitable position
-        let pos = mgr.open_position(
-            "PROFIT".to_string(),
-            "P".to_string(),
+        let pos = mgr.open_position(new_pos(
+            "PROFIT",
+            "P",
             dec!(1.0),
             dec!(50.0),
             dec!(50),
@@ -986,7 +966,7 @@ mod tests {
                 dec!(2.0),
             )],
             9,
-        );
+        ));
         // Record sell at $100 (100% gain on $50 entry)
         mgr.record_trigger_fill(&pos.id, "ORD-P", dec!(100.0), "SIG".to_string());
 
@@ -1003,9 +983,9 @@ mod tests {
         let mut mgr = EdgePositionManager::new(config);
 
         // Open and close a losing position
-        let pos = mgr.open_position(
-            "LOSS".to_string(),
-            "L".to_string(),
+        let pos = mgr.open_position(new_pos(
+            "LOSS",
+            "L",
             dec!(1.0),
             dec!(20.0),
             dec!(20),
@@ -1016,7 +996,7 @@ mod tests {
                 dec!(0.1),
             )],
             9,
-        );
+        ));
         // Sell at $2 (90% loss on $20 entry)
         mgr.record_trigger_fill(&pos.id, "ORD-L", dec!(2.0), "SIG".to_string());
 
@@ -1033,9 +1013,9 @@ mod tests {
         let mut mgr = EdgePositionManager::new(config);
 
         // Same profitable position
-        let pos = mgr.open_position(
-            "PROFIT2".to_string(),
-            "P2".to_string(),
+        let pos = mgr.open_position(new_pos(
+            "PROFIT2",
+            "P2",
             dec!(1.0),
             dec!(50.0),
             dec!(50),
@@ -1046,7 +1026,7 @@ mod tests {
                 dec!(2.0),
             )],
             9,
-        );
+        ));
         mgr.record_trigger_fill(&pos.id, "ORD-P2", dec!(100.0), "SIG".to_string());
 
         assert_eq!(mgr.realized_pnl(), dec!(50.0));

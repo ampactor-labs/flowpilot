@@ -34,9 +34,22 @@ use crate::copy_trader::CopyTrader;
 use crate::positions::EdgePositionManager;
 use crate::scoring;
 use crate::types::{
-    CloseReason, Position, PositionStatus, SafetyGate, SwapExecutor, SwapOrder, TokenScanner,
-    TriggerManager, TriggerOrderStatus, USDC_MINT,
+    CloseReason, NewPosition, Position, PositionStatus, SafetyGate, SwapExecutor, SwapOrder,
+    TokenScanner, TriggerManager, TriggerOrderStatus, USDC_MINT,
 };
+
+/// Injected dependencies for EdgeStrategy construction.
+pub struct EdgeDeps {
+    pub scanner: Box<dyn TokenScanner>,
+    pub safety: Box<dyn SafetyGate>,
+    pub executor: Box<dyn SwapExecutor>,
+    pub trigger: Box<dyn TriggerManager>,
+    pub copy_trader: CopyTrader,
+    pub risk_gate: Arc<RwLock<dyn RiskGate>>,
+    pub notifier: Option<Arc<dyn Notifier>>,
+    pub sol_client: Option<SolanaClient>,
+    pub wallet_pubkey: Option<Pubkey>,
+}
 
 /// Edge trading strategy with on-chain exits and multi-source scoring.
 pub struct EdgeStrategy {
@@ -57,31 +70,19 @@ pub struct EdgeStrategy {
 
 impl EdgeStrategy {
     /// Create a new edge strategy with all dependencies injected.
-    pub fn new(
-        config: EdgeConfig,
-        scanner: Box<dyn TokenScanner>,
-        safety: Box<dyn SafetyGate>,
-        executor: Box<dyn SwapExecutor>,
-        trigger: Box<dyn TriggerManager>,
-        positions: EdgePositionManager,
-        copy_trader: CopyTrader,
-        risk_gate: Arc<RwLock<dyn RiskGate>>,
-        notifier: Option<Arc<dyn Notifier>>,
-        sol_client: Option<SolanaClient>,
-        wallet_pubkey: Option<Pubkey>,
-    ) -> Self {
+    pub fn new(config: EdgeConfig, positions: EdgePositionManager, deps: EdgeDeps) -> Self {
         Self {
             config,
-            scanner,
-            safety,
-            executor,
-            trigger,
+            scanner: deps.scanner,
+            safety: deps.safety,
+            executor: deps.executor,
+            trigger: deps.trigger,
             positions,
-            copy_trader,
-            risk_gate,
-            notifier,
-            sol_client,
-            wallet_pubkey,
+            copy_trader: deps.copy_trader,
+            risk_gate: deps.risk_gate,
+            notifier: deps.notifier,
+            sol_client: deps.sol_client,
+            wallet_pubkey: deps.wallet_pubkey,
             gas_alert_sent: false,
             state: StrategyState::Initializing,
         }
@@ -89,11 +90,10 @@ impl EdgeStrategy {
 
     /// Send a notification (no-op if notifier not configured).
     async fn notify(&self, alert: Alert) {
-        if let Some(ref notifier) = self.notifier {
-            if let Err(e) = notifier.send_alert(alert).await {
+        if let Some(ref notifier) = self.notifier
+            && let Err(e) = notifier.send_alert(alert).await {
                 warn!(error = %e, "failed to send notification");
             }
-        }
     }
 
     /// Check SOL gas balance. Returns true if sufficient, false if below reserve.
@@ -347,7 +347,7 @@ impl EdgeStrategy {
                         "trigger order filled"
                     );
                     self.notify(Alert::info(
-                        &format!(
+                        format!(
                             "EDGE {:?}",
                             order
                                 .tier
@@ -955,15 +955,15 @@ impl EdgeStrategy {
                         symbol = %candidate.symbol,
                         "CRITICAL: computed zero sell-back amount, opening position with NeedsExitPlacement"
                     );
-                    self.positions.open_position(
-                        candidate.mint.clone(),
-                        candidate.symbol.clone(),
+                    self.positions.open_position(NewPosition {
+                        mint: candidate.mint.clone(),
+                        symbol: candidate.symbol.clone(),
                         entry_price,
-                        position_size,
+                        invested_usd: position_size,
                         token_amount,
-                        Vec::new(),
-                        candidate.decimals,
-                    );
+                        trigger_orders: Vec::new(),
+                        token_decimals: candidate.decimals,
+                    });
                     self.positions
                         .mark_needs_exit_placement_by_mint(&candidate.mint);
                     if let Err(e) = self.positions.save() {
@@ -990,15 +990,15 @@ impl EdgeStrategy {
                             "CRITICAL: sell-back failed, opening position with NeedsExitPlacement"
                         );
                         // Open position marked as needing exit placement
-                        self.positions.open_position(
-                            candidate.mint.clone(),
-                            candidate.symbol.clone(),
+                        self.positions.open_position(NewPosition {
+                            mint: candidate.mint.clone(),
+                            symbol: candidate.symbol.clone(),
                             entry_price,
-                            position_size,
+                            invested_usd: position_size,
                             token_amount,
-                            Vec::new(),
-                            candidate.decimals,
-                        );
+                            trigger_orders: Vec::new(),
+                            token_decimals: candidate.decimals,
+                        });
                         self.positions
                             .mark_needs_exit_placement_by_mint(&candidate.mint);
                         if let Err(e) = self.positions.save() {
@@ -1010,15 +1010,15 @@ impl EdgeStrategy {
             }
 
             // Open position with trigger orders
-            let pos = self.positions.open_position(
-                candidate.mint.clone(),
-                candidate.symbol.clone(),
+            let pos = self.positions.open_position(NewPosition {
+                mint: candidate.mint.clone(),
+                symbol: candidate.symbol.clone(),
                 entry_price,
-                position_size,
+                invested_usd: position_size,
                 token_amount,
                 trigger_orders,
-                candidate.decimals,
-            );
+                token_decimals: candidate.decimals,
+            });
 
             // Eager save after opening position
             if let Err(e) = self.positions.save() {
