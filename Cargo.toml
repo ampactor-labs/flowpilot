@@ -34,7 +34,7 @@ async-trait = "0.1"
 
 # HTTP / WebSocket
 reqwest = { version = "0.13", features = ["json", "rustls"] }
-tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.28", features = ["native-tls"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }

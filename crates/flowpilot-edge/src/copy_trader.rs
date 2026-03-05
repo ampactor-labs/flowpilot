@@ -10,15 +10,17 @@
 use std::time::Duration;
 
 use serde::Deserialize;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use crate::config::EdgeConfig;
 use crate::types::{EdgeCandidate, SignalSource};
+use crate::wallet_discovery::SharedWalletList;
 
 /// Smart-money copy trader using Helius transaction polling.
 pub struct CopyTrader {
     config: EdgeConfig,
     http: reqwest::Client,
+    shared_wallets: Option<SharedWalletList>,
 }
 
 /// Helius enhanced transaction response.
@@ -59,13 +61,29 @@ impl CopyTrader {
                 .timeout(Duration::from_secs(10))
                 .build()
                 .expect("failed to build reqwest client"),
+            shared_wallets: None,
         }
+    }
+
+    /// Set the shared wallet list (used when dynamic discovery is enabled).
+    pub fn set_shared_wallets(&mut self, list: SharedWalletList) {
+        self.shared_wallets = Some(list);
     }
 
     /// Poll tracked wallets for recent swap activity.
     /// Returns EdgeCandidates with CopyTrade source for tokens recently bought.
     pub async fn check_wallet_activity(&self) -> anyhow::Result<Vec<EdgeCandidate>> {
-        if !self.config.copy_trade_enabled || self.config.copy_wallets.is_empty() {
+        if !self.config.copy_trade_enabled {
+            return Ok(Vec::new());
+        }
+
+        let mut wallets = self.config.copy_wallets.clone();
+        if let Some(ref shared) = self.shared_wallets {
+            let list = shared.read().await;
+            wallets = list.clone();
+        }
+
+        if wallets.is_empty() {
             return Ok(Vec::new());
         }
 
@@ -81,7 +99,7 @@ impl CopyTrader {
         let five_min_ago = now - 300;
         let mut candidates = Vec::new();
 
-        for wallet in &self.config.copy_wallets {
+        for wallet in &wallets {
             match self.fetch_wallet_swaps(wallet, api_key).await {
                 Ok(txs) => {
                     for tx in txs {
@@ -145,7 +163,14 @@ impl CopyTrader {
         let mut seen = std::collections::HashSet::new();
         candidates.retain(|c| seen.insert(c.mint.clone()));
 
-        debug!(count = candidates.len(), "copy trade signals found");
+        if candidates.is_empty() {
+            info!(
+                wallets = self.config.copy_wallets.len(),
+                "copy trade: no recent swaps from tracked wallets"
+            );
+        } else {
+            info!(count = candidates.len(), "copy trade signals found");
+        }
         Ok(candidates)
     }
 

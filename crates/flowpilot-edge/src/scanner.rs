@@ -396,21 +396,246 @@ impl EdgeScanner {
         tracing::info!(count = candidates.len(), "DexScreener scan complete");
         candidates
     }
+
+    /// Scan DexScreener latest token profiles for freshly listed tokens.
+    /// Catches pump.fun graduated tokens before they appear on trending lists.
+    async fn scan_dexscreener_new_listings(&self) -> Vec<EdgeCandidate> {
+        #[derive(Debug, Deserialize)]
+        struct NewProfile {
+            #[serde(default, rename = "chainId")]
+            chain_id: String,
+            #[serde(default, rename = "tokenAddress")]
+            token_address: String,
+        }
+
+        let profiles: Vec<NewProfile> = match self
+            .http
+            .get("https://api.dexscreener.com/token-profiles/latest/v1")
+            .timeout(HTTP_TIMEOUT)
+            .send()
+            .await
+        {
+            Ok(resp) => match resp.json().await {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!(error = %e, "DexScreener new listings JSON parse failed");
+                    return Vec::new();
+                }
+            },
+            Err(e) => {
+                tracing::warn!(error = %e, "DexScreener new listings request failed");
+                return Vec::new();
+            }
+        };
+
+        // Filter Solana tokens only, deduplicate
+        let mut seen = std::collections::HashSet::new();
+        let addresses: Vec<String> = profiles
+            .into_iter()
+            .filter(|p| p.chain_id == "solana")
+            .filter(|p| seen.insert(p.token_address.clone()))
+            .map(|p| p.token_address)
+            .take(30)
+            .collect();
+
+        if addresses.is_empty() {
+            return Vec::new();
+        }
+
+        // Enrich via DexScreener pairs endpoint
+        let now = chrono::Utc::now().timestamp();
+        let mut candidates = Vec::new();
+
+        for batch in addresses.chunks(30) {
+            let joined = batch.join(",");
+            let url = format!("https://api.dexscreener.com/tokens/v1/solana/{joined}");
+
+            let pairs: Vec<DexPair> = match self.http.get(&url).timeout(HTTP_TIMEOUT).send().await {
+                Ok(resp) => match resp.json().await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "DexScreener new listing pairs parse failed");
+                        continue;
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!(error = %e, "DexScreener new listing pairs request failed");
+                    continue;
+                }
+            };
+
+            let mut seen_mints = std::collections::HashSet::new();
+
+            for pair in pairs {
+                let base = match pair.base_token {
+                    Some(ref bt) if !bt.address.is_empty() => bt,
+                    _ => continue,
+                };
+
+                if !seen_mints.insert(base.address.clone()) {
+                    continue;
+                }
+
+                let liquidity = pair.liquidity.as_ref().and_then(|l| l.usd).unwrap_or(0.0);
+                let volume_24h = pair.volume.as_ref().and_then(|v| v.h24).unwrap_or(0.0);
+                let price_usd = pair
+                    .price_usd
+                    .as_deref()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                let price_change_1h = pair.price_change.as_ref().and_then(|p| p.h1).unwrap_or(0.0);
+                let price_change_24h = pair
+                    .price_change
+                    .as_ref()
+                    .and_then(|p| p.h24)
+                    .unwrap_or(0.0);
+
+                candidates.push(EdgeCandidate {
+                    mint: base.address.clone(),
+                    symbol: base.symbol.clone(),
+                    name: base.name.clone(),
+                    price_usd,
+                    price_change_5m: 0.0,
+                    price_change_1h,
+                    price_change_24h,
+                    volume_24h,
+                    liquidity_usd: liquidity,
+                    market_cap: pair.market_cap.or(pair.fdv),
+                    organic_score: None,
+                    holder_count: None,
+                    audit_mint_disabled: None,
+                    audit_freeze_disabled: None,
+                    source: SignalSource::DexScreenerNewListing,
+                    signal_score: 0.0,
+                    discovered_at: now,
+                    decimals: 9,
+                    buy_pressure_1h: None,
+                });
+            }
+        }
+
+        tracing::info!(
+            count = candidates.len(),
+            "DexScreener new listings scan complete"
+        );
+        candidates
+    }
+
+    /// Enrich a list of mint addresses via DexScreener pairs API.
+    ///
+    /// Reuses the same enrichment pipeline as `scan_dexscreener_new_listings()`.
+    /// Returns fully-populated `EdgeCandidate`s tagged with the given `source`.
+    /// Mints that fail enrichment (no DexScreener data) are silently skipped.
+    pub async fn enrich_mints(
+        &self,
+        mints: Vec<String>,
+        source: SignalSource,
+    ) -> Vec<EdgeCandidate> {
+        if mints.is_empty() {
+            return Vec::new();
+        }
+
+        let now = chrono::Utc::now().timestamp();
+        let mut candidates = Vec::new();
+
+        for batch in mints.chunks(30) {
+            let joined = batch.join(",");
+            let url = format!("https://api.dexscreener.com/tokens/v1/solana/{joined}");
+
+            let pairs: Vec<DexPair> = match self.http.get(&url).timeout(HTTP_TIMEOUT).send().await {
+                Ok(resp) => match resp.json().await {
+                    Ok(p) => p,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "enrich_mints: DexScreener pairs parse failed");
+                        continue;
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!(error = %e, "enrich_mints: DexScreener pairs request failed");
+                    continue;
+                }
+            };
+
+            let mut seen_mints = std::collections::HashSet::new();
+
+            for pair in pairs {
+                let base = match pair.base_token {
+                    Some(ref bt) if !bt.address.is_empty() => bt,
+                    _ => continue,
+                };
+
+                if !seen_mints.insert(base.address.clone()) {
+                    continue;
+                }
+
+                let liquidity = pair.liquidity.as_ref().and_then(|l| l.usd).unwrap_or(0.0);
+                let volume_24h = pair.volume.as_ref().and_then(|v| v.h24).unwrap_or(0.0);
+                let price_usd = pair
+                    .price_usd
+                    .as_deref()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                let price_change_1h = pair.price_change.as_ref().and_then(|p| p.h1).unwrap_or(0.0);
+                let price_change_24h = pair
+                    .price_change
+                    .as_ref()
+                    .and_then(|p| p.h24)
+                    .unwrap_or(0.0);
+
+                candidates.push(EdgeCandidate {
+                    mint: base.address.clone(),
+                    symbol: base.symbol.clone(),
+                    name: base.name.clone(),
+                    price_usd,
+                    price_change_5m: 0.0,
+                    price_change_1h,
+                    price_change_24h,
+                    volume_24h,
+                    liquidity_usd: liquidity,
+                    market_cap: pair.market_cap.or(pair.fdv),
+                    organic_score: None,
+                    holder_count: None,
+                    audit_mint_disabled: None,
+                    audit_freeze_disabled: None,
+                    source: source.clone(),
+                    signal_score: 0.0,
+                    discovered_at: now,
+                    decimals: 9,
+                    buy_pressure_1h: None,
+                });
+            }
+        }
+
+        tracing::info!(
+            count = candidates.len(),
+            requested = mints.len(),
+            source = ?source,
+            "enrich_mints complete"
+        );
+        candidates
+    }
 }
 
 #[async_trait::async_trait]
 impl TokenScanner for EdgeScanner {
     async fn scan(&self) -> anyhow::Result<Vec<EdgeCandidate>> {
-        let (jup_candidates, dex_candidates) =
-            tokio::join!(self.scan_jupiter(), self.scan_dexscreener());
+        let (jup_candidates, dex_candidates, new_listing_candidates) = tokio::join!(
+            self.scan_jupiter(),
+            self.scan_dexscreener(),
+            self.scan_dexscreener_new_listings()
+        );
 
         tracing::info!(
             jupiter = jup_candidates.len(),
             dexscreener = dex_candidates.len(),
+            new_listings = new_listing_candidates.len(),
             "Raw scan results"
         );
 
-        let all_candidates = jup_candidates.into_iter().chain(dex_candidates);
+        let all_candidates = jup_candidates
+            .into_iter()
+            .chain(dex_candidates)
+            .chain(new_listing_candidates);
 
         // Deduplicate by mint — keep candidate with higher organic_score
         let mut deduped: HashMap<String, EdgeCandidate> = HashMap::new();

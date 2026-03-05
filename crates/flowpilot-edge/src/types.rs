@@ -72,6 +72,10 @@ pub enum SignalSource {
     JupiterTrending,
     /// DexScreener — tokens with active boosts.
     DexScreenerBoosted,
+    /// DexScreener — freshly listed tokens (pump.fun graduates).
+    DexScreenerNewListing,
+    /// PumpPortal WebSocket — token just graduated from bonding curve (real-time).
+    PumpFunGraduated,
     /// Jupiter Token API v2 — most traded by volume.
     JupiterTopTraded,
     /// Jupiter Token API v2 — recently listed tokens.
@@ -80,12 +84,12 @@ pub enum SignalSource {
 
 // ── Safety types ──
 
-/// Result of the triple safety gate check.
+/// Result of the safety gate check (Shield + Audit).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SafetyResult {
     /// Token mint address.
     pub mint: String,
-    /// Tokensafe risk score 0-100 (lower is safer).
+    /// Risk score 0-100 (lower is safer). Reserved for future RugCheck integration.
     pub risk_score: u32,
     /// Warnings from Jupiter Shield.
     pub shield_warnings: Vec<String>,
@@ -95,11 +99,11 @@ pub struct SafetyResult {
     pub has_liquidity: bool,
     /// Whether both mint and freeze authorities are renounced.
     pub authorities_renounced: bool,
-    /// Composite safety decision (all 3 gates must pass).
+    /// Composite safety decision (all gates must pass).
     pub is_safe: bool,
-    /// Data confidence from TokenSafe ("complete" or "partial").
+    /// Data confidence level.
     pub data_confidence: Option<String>,
-    /// Token age in hours from TokenSafe.
+    /// Token age in hours (if known).
     #[serde(default)]
     pub token_age_hours: Option<f64>,
     /// Unix timestamp of the check.
@@ -318,6 +322,12 @@ pub struct EdgeStatusSnapshot {
 pub trait TokenScanner: Send + Sync {
     /// Discover trending/momentum tokens.
     async fn scan(&self) -> anyhow::Result<Vec<EdgeCandidate>>;
+
+    /// Enrich a list of mint addresses via external API (e.g. DexScreener).
+    /// Returns fully-populated candidates. Default: returns empty (no enrichment).
+    async fn enrich_mints(&self, _mints: Vec<String>, _source: SignalSource) -> Vec<EdgeCandidate> {
+        Vec::new()
+    }
 }
 
 /// Triple safety gate that checks tokens before trading.

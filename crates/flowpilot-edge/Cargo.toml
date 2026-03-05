@@ -18,9 +18,12 @@ chrono = { workspace = true }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
 solana-sdk = { workspace = true }
+solana-system-interface = { version = "3", features = ["bincode"] }
 uuid = { workspace = true }
 base64 = { workspace = true }
 bincode = { workspace = true }
+tokio-tungstenite = { workspace = true }
+futures = { workspace = true }
 
 [dev-dependencies]
 mockall = { workspace = true }

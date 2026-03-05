@@ -1200,6 +1200,9 @@ pub struct EdgeConfig {
     /// Trailing stop-loss percentage from peak.
     #[serde(default = "default_edge_trailing_stop")]
     pub trailing_stop_pct: Decimal,
+    /// Wider trailing stop for PumpFunGraduated positions (post-graduation dump tolerance).
+    #[serde(default = "default_edge_pumpfun_trailing_stop")]
+    pub pumpfun_trailing_stop_pct: Decimal,
     /// Take-profit tier 1: sell 33% at this % gain.
     #[serde(default = "default_edge_tp1")]
     pub take_profit_tier1_pct: Decimal,
@@ -1243,6 +1246,15 @@ pub struct EdgeConfig {
     /// Fixed USD amount per copy-trade signal.
     #[serde(default = "default_edge_copy_amount")]
     pub copy_fixed_amount_usd: Decimal,
+    /// Enable dynamic wallet discovery from kolscan.io leaderboard.
+    #[serde(default)]
+    pub wallet_discovery_enabled: bool,
+    /// Number of top KOL wallets to follow from the leaderboard.
+    #[serde(default = "default_wallet_discovery_top_n")]
+    pub wallet_discovery_top_n: usize,
+    /// How often (hours) to refresh the wallet list from kolscan.io.
+    #[serde(default = "default_wallet_discovery_refresh_hours")]
+    pub wallet_discovery_refresh_hours: u64,
 
     // ── Safety ──
     /// Minimum token age in hours (reject tokens younger than this).
@@ -1268,11 +1280,6 @@ pub struct EdgeConfig {
     pub paper_mode: bool,
 
     // ── APIs ──
-    /// Tokensafe API base URL.
-    #[serde(default = "default_edge_tokensafe_url")]
-    pub tokensafe_url: String,
-    /// Tokensafe API key (optional; removes rate limits, enables unlimited access).
-    pub tokensafe_api_key: Option<String>,
     /// Jupiter API key (optional; uses lite-api without).
     pub jupiter_api_key: Option<String>,
     /// Helius API key (for copy trading / enhanced transactions).
@@ -1280,16 +1287,34 @@ pub struct EdgeConfig {
     /// Position data directory.
     #[serde(default = "default_edge_data_dir")]
     pub data_dir: String,
-    /// Whether Tokensafe safety checks are enabled.
-    /// When false, layer 3 of the triple safety gate is bypassed.
+
+    // ── Jito + Speed Layer ──
+    /// Whether Jito bundle execution is enabled for pump.fun entries.
+    #[serde(default)]
+    pub jito_enabled: bool,
+    /// Base Jito tip in lamports (0.0001 SOL = 100_000 lamports).
+    #[serde(default = "default_jito_tip_lamports")]
+    pub jito_tip_lamports: u64,
+    /// Maximum Jito retries before falling back to Jupiter Ultra.
+    #[serde(default = "default_jito_max_retries")]
+    pub jito_max_retries: u32,
+    /// Scout buy amount in USD for pump.fun candidates.
+    #[serde(default = "default_scout_buy_usd")]
+    pub scout_buy_usd: Decimal,
+
+    // ── On-Chain Intelligence ──
+    /// Whether dev wallet intelligence is enabled.
     #[serde(default = "default_true")]
-    pub tokensafe_enabled: bool,
-    /// Maximum risk score to accept with partial data confidence.
-    /// When TokenSafe returns `data_confidence: "partial"` and risk_score ≤ this,
-    /// relax boolean gates (has_liquidity, authorities_renounced) since uncertainty
-    /// penalties are already baked into the score.
-    #[serde(default = "default_edge_tokensafe_partial_tolerance")]
-    pub tokensafe_partial_tolerance: u32,
+    pub dev_intel_enabled: bool,
+    /// Whether holder concentration analysis is enabled.
+    #[serde(default = "default_true")]
+    pub holder_intel_enabled: bool,
+    /// Maximum creator deployments in 24h before rejecting.
+    #[serde(default = "default_max_creator_deploys")]
+    pub max_creator_deploys_24h: u32,
+    /// Maximum top-1 holder percentage before rejecting.
+    #[serde(default = "default_max_top1_holder_pct")]
+    pub max_top1_holder_pct: f64,
 
     // ── Smart exits ──
     /// Minutes without reaching stagnation_exit_threshold_pct before force-exit. 0 = disabled.
@@ -1341,6 +1366,9 @@ fn default_edge_max_risk_score() -> u32 {
 fn default_edge_trailing_stop() -> Decimal {
     rust_decimal_macros::dec!(15.0)
 }
+fn default_edge_pumpfun_trailing_stop() -> Decimal {
+    rust_decimal_macros::dec!(20.0)
+}
 fn default_edge_tp1() -> Decimal {
     rust_decimal_macros::dec!(30.0)
 }
@@ -1374,9 +1402,13 @@ fn default_edge_slippage_emergency() -> u16 {
 fn default_edge_copy_amount() -> Decimal {
     rust_decimal_macros::dec!(5.00)
 }
-fn default_edge_tokensafe_url() -> String {
-    "https://tokensafe-production.up.railway.app".into()
+fn default_wallet_discovery_top_n() -> usize {
+    10
 }
+fn default_wallet_discovery_refresh_hours() -> u64 {
+    4
+}
+
 fn default_edge_data_dir() -> String {
     "data/edge".into()
 }
@@ -1434,8 +1466,20 @@ fn default_edge_compound_loss_pct() -> Decimal {
 fn default_edge_loss_cooldown_secs() -> u64 {
     120
 }
-fn default_edge_tokensafe_partial_tolerance() -> u32 {
-    20
+fn default_jito_tip_lamports() -> u64 {
+    100_000 // 0.0001 SOL
+}
+fn default_jito_max_retries() -> u32 {
+    3
+}
+fn default_scout_buy_usd() -> Decimal {
+    rust_decimal_macros::dec!(2.00)
+}
+fn default_max_creator_deploys() -> u32 {
+    5
+}
+fn default_max_top1_holder_pct() -> f64 {
+    30.0
 }
 
 impl AppConfig {
@@ -1628,9 +1672,9 @@ impl AppConfig {
                     "edge max_positions must be > 0".into(),
                 ));
             }
-            if edge.scan_interval_secs < 60 {
+            if edge.scan_interval_secs < 10 {
                 return Err(FlowpilotError::Config(
-                    "edge scan_interval_secs must be at least 60".into(),
+                    "edge scan_interval_secs must be at least 10".into(),
                 ));
             }
             if edge.max_risk_score > 100 {
@@ -1833,6 +1877,7 @@ mod tests {
                 min_price_change_1h: 2.0,
                 max_risk_score: 30,
                 trailing_stop_pct: dec!(15.0),
+                pumpfun_trailing_stop_pct: dec!(20.0),
                 take_profit_tier1_pct: dec!(30.0),
                 take_profit_tier2_pct: dec!(80.0),
                 take_profit_tier3_pct: dec!(200.0),
@@ -1846,19 +1891,26 @@ mod tests {
                 copy_trade_enabled: false,
                 copy_wallets: vec![],
                 copy_fixed_amount_usd: dec!(5.00),
+                wallet_discovery_enabled: false,
+                wallet_discovery_top_n: 10,
+                wallet_discovery_refresh_hours: 4,
                 min_token_age_hours: 1.0,
                 min_sol_reserve: 0.01,
                 gas_topup_enabled: false,
                 est_sol_per_trade: 0.005,
                 gas_topup_runway_trades: 5,
                 paper_mode: true,
-                tokensafe_url: "https://tokensafe.example.com".into(),
-                tokensafe_api_key: None,
                 jupiter_api_key: None,
                 helius_api_key: None,
                 data_dir: "data/edge".into(),
-                tokensafe_enabled: true,
-                tokensafe_partial_tolerance: 20,
+                jito_enabled: true,
+                jito_tip_lamports: 100_000,
+                jito_max_retries: 3,
+                scout_buy_usd: dec!(2.0),
+                dev_intel_enabled: true,
+                holder_intel_enabled: true,
+                max_creator_deploys_24h: 5,
+                max_top1_holder_pct: 30.0,
                 stagnation_exit_after_mins: 120,
                 stagnation_exit_threshold_pct: rust_decimal_macros::dec!(5.0),
                 deploy_reserve_pct: rust_decimal_macros::dec!(25.0),

@@ -35,7 +35,7 @@ pub fn score_candidate(candidate: &EdgeCandidate) -> f64 {
         + audit * 0.10;
 
     // Anti-chase multipliers
-    if candidate.price_change_1h > 100.0 {
+    if candidate.price_change_1h > 200.0 {
         score *= 0.2;
     }
     if candidate.price_change_24h > 500.0 {
@@ -52,7 +52,9 @@ pub fn score_candidate(candidate: &EdgeCandidate) -> f64 {
 fn source_quality_score(source: &SignalSource) -> f64 {
     match source {
         SignalSource::CopyTrade { .. } => 1.0,
+        SignalSource::PumpFunGraduated => 0.95,
         SignalSource::JupiterOrganicScore => 0.9,
+        SignalSource::DexScreenerNewListing => 0.85,
         SignalSource::JupiterTrending => 0.8,
         SignalSource::DexScreenerBoosted => 0.7,
         SignalSource::JupiterTopTraded => 0.6,
@@ -74,14 +76,15 @@ fn momentum_score(candidate: &EdgeCandidate) -> f64 {
     } else if change_1h <= 15.0 {
         // Linear: 0.7 at 5% to 1.0 at 15%
         0.7 + (change_1h - 5.0) / 10.0 * 0.3
-    } else if change_1h <= 30.0 {
-        // Linear: 1.0 at 15% to 0.6 at 30%
-        1.0 - (change_1h - 15.0) / 15.0 * 0.4
-    } else if change_1h <= 50.0 {
-        // Linear: 0.6 at 30% to 0.3 at 50%
-        0.6 - (change_1h - 30.0) / 20.0 * 0.3
+    } else if change_1h <= 40.0 {
+        // Sustained peak: 1.0 at 15% to 0.85 at 40% — pump.fun momentum stays high
+        1.0 - (change_1h - 15.0) / 25.0 * 0.15
+    } else if change_1h <= 80.0 {
+        // Linear decay: 0.85 at 40% to 0.5 at 80%
+        0.85 - (change_1h - 40.0) / 40.0 * 0.35
     } else {
-        0.2 // chasing — avoid
+        // >80%: 0.5 to 0.2 — chasing territory
+        (0.5 - (change_1h - 80.0) / 120.0 * 0.3).max(0.2)
     };
 
     // Multi-timeframe alignment bonus: 5m AND 1h both positive
@@ -179,6 +182,177 @@ fn audit_score(mint_disabled: Option<bool>, freeze_disabled: Option<bool>) -> f6
     }
 }
 
+// ── Pump.fun-specific scoring model ──
+
+use crate::intel::IntelReport;
+
+/// Score a pump.fun graduated token based on structural quality factors.
+/// Unlike `score_candidate` which uses price momentum, this scorer evaluates
+/// the fundamentals that predict whether a pump.fun token will pump or rug.
+///
+/// Returns 0.0 - 1.0 where:
+/// - 0.0 - 0.3: almost certainly a scam/rug
+/// - 0.3 - 0.5: risky, missing key signals
+/// - 0.5 - 0.7: decent candidate, worth a scout buy
+/// - 0.7 - 1.0: strong candidate, scale in aggressively
+pub fn score_pumpfun_candidate(report: &IntelReport) -> f64 {
+    let dev = dev_quality_score(report);
+    let holder = holder_fairness_score(report);
+    let liq = pumpfun_liquidity_score(report);
+    let social = social_presence_score(report);
+    let time = time_of_week_score();
+
+    // Weighted composite (weights sum to 1.0).
+    let score = dev * 0.25 + holder * 0.25 + liq * 0.20 + social * 0.15 + time * 0.15;
+
+    score.clamp(0.0, 1.0)
+}
+
+/// Dev wallet quality (0.0 - 1.0).
+/// - Serial deployer (5+ deploys in 24h) = 0.0
+/// - Previous rugs detected = 0.0
+/// - New wallet (< 24h) = 0.3
+/// - Clean wallet (< 3 deploys, no rugs, > 24h old) = 1.0
+fn dev_quality_score(report: &IntelReport) -> f64 {
+    // Serial deployer is an instant reject.
+    if report.creator_deploy_count_24h >= 5 {
+        return 0.0;
+    }
+
+    // Previous rug patterns.
+    if report.creator_prev_rug_count > 0 {
+        return 0.0;
+    }
+
+    // Wallet age scoring.
+    let age_score = if report.creator_wallet_age_hours < 1.0 {
+        0.2 // brand new wallet — very suspicious
+    } else if report.creator_wallet_age_hours < 24.0 {
+        0.4 // less than a day old — mildly suspicious
+    } else if report.creator_wallet_age_hours < 168.0 {
+        0.7 // less than a week old — somewhat new
+    } else {
+        1.0 // established wallet
+    };
+
+    // Deploy count penalty (even below the hard reject threshold).
+    let deploy_penalty = match report.creator_deploy_count_24h {
+        0 => 1.0,
+        1 => 0.9,
+        2 => 0.7,
+        3 => 0.5,
+        4 => 0.3,
+        _ => 0.0,
+    };
+
+    age_score * deploy_penalty
+}
+
+/// Holder fairness (0.0 - 1.0).
+/// Fair distribution = strong community = sustainable pump.
+/// - Top holder > 30% = 0.0 (whale will dump)
+/// - Top 5 > 50% = 0.3 (concentrated — risky)
+/// - Even distribution = 1.0
+fn holder_fairness_score(report: &IntelReport) -> f64 {
+    // Hard reject if a single whale holds >30%.
+    if report.top1_holder_pct > 30.0 {
+        return 0.0;
+    }
+
+    // Penalize concentration.
+    let top1_score = if report.top1_holder_pct < 5.0 {
+        1.0
+    } else if report.top1_holder_pct < 15.0 {
+        0.8
+    } else if report.top1_holder_pct < 25.0 {
+        0.5
+    } else {
+        0.2
+    };
+
+    let top5_score = if report.top5_holder_pct < 20.0 {
+        1.0
+    } else if report.top5_holder_pct < 35.0 {
+        0.8
+    } else if report.top5_holder_pct < 50.0 {
+        0.5
+    } else {
+        0.2 // top 5 hold >50% — very concentrated
+    };
+
+    // Holder count bonus.
+    let count_bonus = if report.holder_count >= 20 {
+        1.0 // 20 holders = strong (this is capped by getTokenLargestAccounts)
+    } else if report.holder_count >= 10 {
+        0.7
+    } else if report.holder_count >= 5 {
+        0.4
+    } else {
+        0.1 // very few holders
+    };
+
+    top1_score * 0.4 + top5_score * 0.3 + count_bonus * 0.3
+}
+
+/// Liquidity depth after graduation (0.0 - 1.0).
+/// Pump.fun tokens graduate with ~$12k liquidity, then LPs add more.
+fn pumpfun_liquidity_score(report: &IntelReport) -> f64 {
+    if report.liquidity_usd < 5_000.0 {
+        0.1 // very thin
+    } else if report.liquidity_usd < 10_000.0 {
+        0.4 // below graduation level
+    } else if report.liquidity_usd < 30_000.0 {
+        0.7 // normal post-graduation
+    } else if report.liquidity_usd < 100_000.0 {
+        0.9 // strong liquidity
+    } else {
+        1.0 // deep pool
+    }
+}
+
+/// Social presence from DexScreener data (0.0 - 1.0).
+/// Real projects have websites, Twitter, Telegram.
+/// Pure scams usually have none.
+fn social_presence_score(report: &IntelReport) -> f64 {
+    let mut score = 0.0;
+    if report.has_website {
+        score += 0.35;
+    }
+    if report.has_twitter {
+        score += 0.40; // Twitter is the strongest signal for memecoins
+    }
+    if report.has_telegram {
+        score += 0.25;
+    }
+    score
+}
+
+/// Time-of-week bonus (0.0 - 1.0).
+/// Data shows Friday-Sunday and 11-14 UTC have the best graduation rates.
+fn time_of_week_score() -> f64 {
+    let now = chrono::Utc::now();
+    let weekday = now.format("%a").to_string();
+    let hour = now.format("%H").to_string().parse::<u32>().unwrap_or(12);
+
+    let day_bonus = match weekday.as_str() {
+        "Fri" | "Sat" | "Sun" => 0.6,
+        "Mon" | "Thu" => 0.5,
+        _ => 0.4, // Tue, Wed — slowest days
+    };
+
+    let hour_bonus = if (11..=14).contains(&hour) {
+        0.6 // US morning + EU afternoon overlap — peak memecoin hours
+    } else if (15..=20).contains(&hour) {
+        0.5 // US afternoon
+    } else if (8..=10).contains(&hour) {
+        0.4 // EU morning
+    } else {
+        0.3 // off-peak
+    };
+
+    day_bonus * 0.5 + hour_bonus * 0.5
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -259,30 +433,33 @@ mod tests {
             "below 2% 1h should score below 0.45, got {score_low}"
         );
 
-        // Above 50%: base=0.2, +0.1 bonus = 0.3
-        c.price_change_1h = 60.0;
+        // Above 80% with positive 5m: base decays from 0.5, +0.1 bonus
+        c.price_change_1h = 100.0;
         c.price_change_5m = 5.0;
         let score_high = momentum_score(&c);
+        // (0.5 - (100-80)/120*0.3) + 0.1 = 0.45 + 0.1 = 0.55, capped at 1.0 — but actually max(0.2)
+        // base = (0.5 - 20/120*0.3).max(0.2) = (0.5-0.05).max(0.2) = 0.45
+        // + bonus 0.1 = 0.55
         assert!(
-            (score_high - 0.3).abs() < 1e-9,
-            "above 50% with positive 5m should be 0.3, got {score_high}"
+            score_high > 0.5 && score_high < 0.6,
+            "at 100% with positive 5m should be ~0.55, got {score_high}"
         );
 
-        // Above 50% with negative 5m: base=0.2
+        // Above 80% with negative 5m: base only
         c.price_change_5m = -1.0;
         let score_no_bonus = momentum_score(&c);
         assert!(
-            (score_no_bonus - 0.2).abs() < 1e-9,
-            "above 50% with negative 5m should be 0.2, got {score_no_bonus}"
+            (score_no_bonus - 0.45).abs() < 1e-9,
+            "at 100% with negative 5m should be 0.45, got {score_no_bonus}"
         );
 
-        // At 30% (late to move): base=0.6
+        // At 30% (sustained peak zone): base = 1.0 - (30-15)/25*0.15 = 0.91
         c.price_change_1h = 30.0;
         c.price_change_5m = -1.0; // no bonus
         let score_30 = momentum_score(&c);
         assert!(
-            (score_30 - 0.6).abs() < 1e-9,
-            "at 30% without bonus should be 0.6, got {score_30}"
+            (score_30 - 0.91).abs() < 1e-9,
+            "at 30% without bonus should be 0.91, got {score_30}"
         );
     }
 
@@ -451,14 +628,14 @@ mod tests {
     // ─── Anti-chase multipliers ───
 
     #[test]
-    fn anti_chase_1h_over_100() {
+    fn anti_chase_1h_over_200() {
         let mut c = base_candidate();
-        c.price_change_1h = 101.0; // triggers 0.2x multiplier
+        c.price_change_1h = 201.0; // triggers 0.2x multiplier (threshold raised to 200%)
 
         let score = score_candidate(&c);
         assert!(
             score < 0.25,
-            "1h > 100% should apply 0.2x penalty, score={score}"
+            "1h > 200% should apply 0.2x penalty, score={score}"
         );
     }
 

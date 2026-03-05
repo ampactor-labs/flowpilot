@@ -34,7 +34,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use solana_sdk::signer::Signer;
 use solana_sdk::signer::keypair::Keypair;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 const MAX_RETRIES: u32 = 3;
 const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
@@ -83,12 +83,23 @@ pub struct EdgeExecutor {
     http: reqwest::Client,
     wallet: Arc<Keypair>,
     wallet_pubkey: String,
+    jito_client: Option<crate::jito::JitoClient>,
 }
 
 impl EdgeExecutor {
     /// Create a new executor with the given config and wallet keypair.
     pub fn new(config: EdgeConfig, wallet: Arc<Keypair>) -> Self {
         let wallet_pubkey = wallet.pubkey().to_string();
+
+        let jito_client = if config.jito_enabled {
+            Some(crate::jito::JitoClient::new(
+                config.jito_tip_lamports,
+                config.jito_max_retries,
+            ))
+        } else {
+            None
+        };
+
         Self {
             config,
             http: reqwest::Client::builder()
@@ -97,6 +108,7 @@ impl EdgeExecutor {
                 .expect("failed to build reqwest client"),
             wallet,
             wallet_pubkey,
+            jito_client,
         }
     }
 
@@ -194,22 +206,64 @@ impl SwapExecutor for EdgeExecutor {
         let mut tx: solana_sdk::transaction::VersionedTransaction =
             bincode::deserialize(&tx_bytes).map_err(|e| anyhow::anyhow!("deserialize tx: {e}"))?;
 
+        // Store the recent blockhash for the Jito tip transaction
+        let recent_blockhash = *tx.message.recent_blockhash();
+
         // Sign the transaction: serialize the message, sign with keypair, set signature[0].
         let message_bytes = tx.message.serialize();
         let signature = self.wallet.sign_message(&message_bytes);
         tx.signatures[0] = signature;
-
-        debug!(
-            request_id = %order_resp.request_id,
-            "transaction signed, submitting to jupiter"
-        );
 
         // Serialize signed transaction back to base64.
         let signed_bytes =
             bincode::serialize(&tx).map_err(|e| anyhow::anyhow!("serialize tx: {e}"))?;
         let signed_base64 = base64::engine::general_purpose::STANDARD.encode(&signed_bytes);
 
-        // Step 3: Submit signed transaction.
+        // Step 3: Fast-path execution via Jito if enabled
+        if let Some(jito) = &self.jito_client {
+            debug!(
+                request_id = %order_resp.request_id,
+                "attempting execution via Jito bundle"
+            );
+
+            match jito
+                .send_bundle_with_tip(signed_base64.clone(), &self.wallet, recent_blockhash)
+                .await
+            {
+                Ok(bundle_id) => {
+                    info!(
+                        request_id = %order_resp.request_id,
+                        bundle_id = %bundle_id,
+                        "swap executed via jito bundle"
+                    );
+
+                    // Note: The bundle ID is not the transaction signature.
+                    // The actual swap transaction signature is what we signed above.
+                    return Ok(SwapResult {
+                        signature: signature.to_string(),
+                        input_mint: order.input_mint.clone(),
+                        output_mint: order.output_mint.clone(),
+                        in_amount: order_resp.in_amount,
+                        out_amount: order_resp.out_amount,
+                        price_impact: order_resp.price_impact,
+                    });
+                }
+                Err(e) => {
+                    warn!(
+                        request_id = %order_resp.request_id,
+                        error = %e,
+                        "jito bundle failed, falling back to Jupiter Ultra"
+                    );
+                }
+            }
+        }
+
+        debug!(
+            request_id = %order_resp.request_id,
+            "submitting signed transaction to jupiter"
+        );
+
+        // Step 4: Fallback (or default) execution via Jupiter Ultra
         let execute_url = format!("{}/ultra/v1/execute", base);
         let body = ExecuteRequest {
             signed_transaction: signed_base64,

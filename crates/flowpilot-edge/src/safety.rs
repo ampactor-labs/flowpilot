@@ -1,89 +1,27 @@
-//! Triple safety gate (Jupiter Shield + Token API audit + Tokensafe).
+//! Safety gate (Jupiter Shield + Token API audit + RugCheck).
 //!
-//! All three layers must pass for a token to be considered safe:
+//! Three layers must pass for a token to be considered safe:
 //!
-//! 1. **Jupiter Shield** — free, fast warning check via Jupiter's shield endpoint.
+//! 1. **Jupiter Shield** — free, fast honeypot/warning check via Jupiter's shield endpoint.
 //! 2. **Token API audit** — mint/freeze authority checks from EdgeCandidate audit fields.
-//! 3. **Tokensafe** — deep risk analysis (full or lite), with rate-limiting and caching.
+//! 3. **RugCheck** — free on-chain risk analysis (authority, LP, holder concentration).
+//!
+//! For high-conviction sources (CopyTrade, PumpFunGraduated), audit + RugCheck are
+//! bypassed since those tokens may be too new for indexing. Shield always runs.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 
 use serde::Deserialize;
-use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::config::EdgeConfig;
-use crate::types::{EdgeCandidate, SafetyGate, SafetyResult};
+use crate::types::{EdgeCandidate, SafetyGate, SafetyResult, SignalSource};
 
-/// Internal response type for the Tokensafe lite endpoint.
-#[derive(Debug, Deserialize)]
-struct TokensafeLiteResponse {
-    #[allow(dead_code)]
-    mint: String,
-    #[allow(dead_code)]
-    name: Option<String>,
-    #[allow(dead_code)]
-    symbol: Option<String>,
-    risk_score: u32,
-    #[allow(dead_code)]
-    risk_level: String,
-    can_sell: Option<bool>,
-    has_liquidity: bool,
-    authorities_renounced: bool,
-    token_age_hours: Option<f64>,
-    #[allow(dead_code)]
-    is_token_2022: bool,
-    #[allow(dead_code)]
-    has_risky_extensions: bool,
-    /// "complete" or "partial" — indicates whether all checks succeeded.
-    data_confidence: Option<String>,
-    /// Human-readable explanation when data_confidence is "partial".
-    degraded_note: Option<String>,
-}
-
-/// Full response from `/v1/check` (used with API key for richer safety data).
-#[derive(Debug, Deserialize)]
-struct TokensafeFullResponse {
-    risk_score: u32,
-    #[allow(dead_code)]
-    risk_level: String,
-    #[allow(dead_code)]
-    #[serde(default)]
-    degraded: bool,
-    data_confidence: Option<String>,
-    degraded_note: Option<String>,
-    checks: TokensafeFullChecks,
-}
-
-#[derive(Debug, Deserialize)]
-struct TokensafeFullChecks {
-    mint_authority: Option<TokensafeAuthorityCheck>,
-    freeze_authority: Option<TokensafeAuthorityCheck>,
-    honeypot: Option<TokensafeHoneypotCheck>,
-    liquidity: Option<TokensafeLiquidityCheck>,
-}
-
-#[derive(Debug, Deserialize)]
-struct TokensafeAuthorityCheck {
-    status: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct TokensafeHoneypotCheck {
-    can_sell: Option<bool>,
-}
-
-#[derive(Debug, Deserialize)]
-struct TokensafeLiquidityCheck {
-    has_liquidity: bool,
-}
-
-/// Triple-layer safety gate.
+/// Safety gate: Jupiter Shield + Token API audit fields.
 pub struct EdgeSafetyGate {
     config: EdgeConfig,
     http: reqwest::Client,
-    rate_limiter: Mutex<Instant>,
     cache: Mutex<HashMap<String, (SafetyResult, i64)>>,
 }
 
@@ -96,8 +34,6 @@ impl EdgeSafetyGate {
                 .timeout(std::time::Duration::from_secs(10))
                 .build()
                 .expect("failed to build reqwest client"),
-            // Initialize 10s in the past so the first call isn't delayed.
-            rate_limiter: Mutex::new(Instant::now() - std::time::Duration::from_secs(10)),
             cache: Mutex::new(HashMap::new()),
         }
     }
@@ -192,6 +128,12 @@ impl EdgeSafetyGate {
             return true;
         }
 
+        // Copy-trade candidates have no audit metadata from Helius —
+        // rely on Shield (Layer 1) which queries by mint.
+        if matches!(candidate.source, SignalSource::CopyTrade { .. }) {
+            return true;
+        }
+
         // Exception: high organic score overrides incomplete audit data.
         if candidate.organic_score > Some(80.0) {
             return true;
@@ -200,191 +142,80 @@ impl EdgeSafetyGate {
         false
     }
 
-    // ── Layer 3: Tokensafe lite ──
+    // ── Layer 3: RugCheck API ──
 
-    /// Whether an API key is configured (enterprise access).
-    fn has_api_key(&self) -> bool {
-        self.config.tokensafe_api_key.is_some()
-    }
+    /// Check token safety via RugCheck.xyz API (free, no API key required).
+    /// Returns (ok, risk_level).
+    async fn check_rugcheck(&self, mint: &str) -> (bool, String) {
+        let url = format!("https://api.rugcheck.xyz/v1/tokens/{}/report/summary", mint);
 
-    /// Cache TTL: 120s with API key (fresher data for live trading), 1800s without.
-    fn cache_ttl_secs(&self) -> i64 {
-        if self.has_api_key() { 120 } else { 1800 }
-    }
-
-    /// Returns (ok, risk_score, can_sell, has_liquidity, authorities_renounced, data_confidence, token_age_hours).
-    async fn check_tokensafe(
-        &self,
-        mint: &str,
-    ) -> (
-        bool,
-        u32,
-        Option<bool>,
-        bool,
-        bool,
-        Option<String>,
-        Option<f64>,
-    ) {
-        let now = chrono::Utc::now().timestamp();
-        let ttl = self.cache_ttl_secs();
-
-        // Check cache.
-        if let Ok(cache) = self.cache.lock()
-            && let Some((cached, cached_at)) = cache.get(mint)
-            && now - cached_at < ttl
-        {
-            return (
-                cached.is_safe,
-                cached.risk_score,
-                cached.can_sell,
-                cached.has_liquidity,
-                cached.authorities_renounced,
-                cached.data_confidence.clone(),
-                cached.token_age_hours,
-            );
-        }
-
-        // Rate limiter: enforce 6-second gap only without API key.
-        if !self.has_api_key() {
-            let last = {
-                let guard = self.rate_limiter.lock().unwrap_or_else(|e| e.into_inner());
-                *guard
-            };
-            let elapsed = last.elapsed();
-            let min_gap = std::time::Duration::from_secs(6);
-            if elapsed < min_gap {
-                tokio::time::sleep(min_gap - elapsed).await;
-            }
-            let mut guard = self.rate_limiter.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = Instant::now();
-        }
-
-        // Full endpoint with API key for richer data, lite without.
-        let url = if self.has_api_key() {
-            format!("{}/v1/check?mint={}", self.config.tokensafe_url, mint)
-        } else {
-            format!("{}/v1/check/lite?mint={}", self.config.tokensafe_url, mint)
-        };
-
-        // Attach API key header when available.
-        let req = self.http.get(&url);
-        let req = if let Some(ref key) = self.config.tokensafe_api_key {
-            req.header("X-API-Key", key.as_str())
-        } else {
-            req
-        };
-
-        let response = match req.send().await {
+        let response = match self.http.get(&url).send().await {
             Ok(r) => r,
             Err(e) => {
-                warn!(mint, error = %e, "tokensafe request failed, marking unsafe");
-                return (false, 100, None, false, false, None, None);
+                warn!(mint, error = %e, "rugcheck request failed, treating as unknown");
+                return (true, "Unknown".to_string()); // fail-open: don't block on API errors
             }
         };
 
         if !response.status().is_success() {
             let status = response.status();
-            warn!(mint, %status, "tokensafe returned non-200, marking unsafe");
-            return (false, 100, None, false, false, None, None);
+            warn!(mint, %status, "rugcheck returned non-200");
+            return (true, "Unknown".to_string());
         }
 
-        if self.has_api_key() {
-            // Parse full /v1/check response — richer data with API key.
-            let resp: TokensafeFullResponse = match response.json().await {
-                Ok(r) => r,
-                Err(e) => {
-                    warn!(mint, error = %e, "tokensafe full response parse failed, marking unsafe");
-                    return (false, 100, None, false, false, None, None);
-                }
-            };
+        #[derive(Debug, Deserialize)]
+        struct RugCheckSummary {
+            #[serde(default)]
+            risks: Vec<RugCheckRisk>,
+            #[serde(default, rename = "score")]
+            _score: Option<f64>,
+        }
 
-            let is_partial = resp.data_confidence.as_deref() == Some("partial");
-            let partial_low_risk =
-                is_partial && resp.risk_score <= self.config.tokensafe_partial_tolerance;
+        #[derive(Debug, Deserialize)]
+        struct RugCheckRisk {
+            name: String,
+            #[allow(dead_code)]
+            description: String,
+            level: String, // "info", "warn", "error", "danger"
+            #[allow(dead_code)]
+            score: f64,
+        }
 
-            if is_partial {
-                info!(
-                    mint,
-                    risk_score = resp.risk_score,
-                    partial_tolerance = self.config.tokensafe_partial_tolerance,
-                    partial_low_risk,
-                    degraded_note = resp.degraded_note.as_deref().unwrap_or("unknown"),
-                    "tokensafe returned partial data confidence (uncertainty penalties already applied to score)"
-                );
+        let body: RugCheckSummary = match response.json().await {
+            Ok(b) => b,
+            Err(e) => {
+                warn!(mint, error = %e, "rugcheck parse failed");
+                return (true, "Unknown".to_string());
             }
+        };
 
-            let authorities_renounced = resp
-                .checks
-                .mint_authority
-                .as_ref()
-                .is_some_and(|a| a.status == "RENOUNCED")
-                && resp
-                    .checks
-                    .freeze_authority
-                    .as_ref()
-                    .is_some_and(|a| a.status == "RENOUNCED");
-            let can_sell = resp.checks.honeypot.as_ref().and_then(|h| h.can_sell);
-            let has_liquidity = resp
-                .checks
-                .liquidity
-                .as_ref()
-                .is_some_and(|l| l.has_liquidity);
+        // Count danger/error-level risks.
+        let danger_risks: Vec<&RugCheckRisk> = body
+            .risks
+            .iter()
+            .filter(|r| r.level == "danger" || r.level == "error")
+            .collect();
 
-            let tokensafe_ok = resp.risk_score <= self.config.max_risk_score
-                && can_sell != Some(false)
-                && (has_liquidity || partial_low_risk)
-                && (authorities_renounced || partial_low_risk);
-
-            // Full endpoint doesn't have token_age_hours at top level; it's in checks.
-            (
-                tokensafe_ok,
-                resp.risk_score,
-                can_sell,
-                has_liquidity,
-                authorities_renounced,
-                resp.data_confidence,
-                None,
-            )
+        let risk_level = if danger_risks.is_empty() {
+            "Good".to_string()
         } else {
-            // Parse lite /v1/check/lite response — free tier, less data.
-            let resp: TokensafeLiteResponse = match response.json().await {
-                Ok(r) => r,
-                Err(e) => {
-                    warn!(mint, error = %e, "tokensafe lite parse failed, marking unsafe");
-                    return (false, 100, None, false, false, None, None);
-                }
-            };
+            let names: Vec<&str> = danger_risks.iter().map(|r| r.name.as_str()).collect();
+            format!("Risky: {}", names.join(", "))
+        };
 
-            let is_partial = resp.data_confidence.as_deref() == Some("partial");
-            let partial_low_risk =
-                is_partial && resp.risk_score <= self.config.tokensafe_partial_tolerance;
+        // Block on danger-level risks like "Mutable metadata", "Freeze authority not revoked"
+        let ok = danger_risks.is_empty();
 
-            if is_partial {
-                info!(
-                    mint,
-                    risk_score = resp.risk_score,
-                    partial_tolerance = self.config.tokensafe_partial_tolerance,
-                    partial_low_risk,
-                    degraded_note = resp.degraded_note.as_deref().unwrap_or("unknown"),
-                    "tokensafe returned partial data confidence (uncertainty penalties already applied to score)"
-                );
-            }
-
-            let tokensafe_ok = resp.risk_score <= self.config.max_risk_score
-                && resp.can_sell != Some(false)
-                && (resp.has_liquidity || partial_low_risk)
-                && (resp.authorities_renounced || partial_low_risk);
-
-            (
-                tokensafe_ok,
-                resp.risk_score,
-                resp.can_sell,
-                resp.has_liquidity,
-                resp.authorities_renounced,
-                resp.data_confidence,
-                resp.token_age_hours,
-            )
+        if !ok {
+            warn!(
+                mint,
+                risk_level = %risk_level,
+                danger_count = danger_risks.len(),
+                "rugcheck found danger-level risks"
+            );
         }
+
+        (ok, risk_level)
     }
 }
 
@@ -403,51 +234,47 @@ impl SafetyGate for EdgeSafetyGate {
         // Layer 2: Token API audit fields.
         let audit_ok = self.check_audit_fields(candidate);
 
-        // Layer 3: Tokensafe (skip if disabled).
-        let (
-            tokensafe_ok,
-            risk_score,
-            can_sell,
-            has_liquidity,
-            authorities_renounced,
-            data_confidence,
-            token_age_hours,
-        ) = if self.config.tokensafe_enabled {
-            self.check_tokensafe(mint).await
+        // High-conviction sources bypass audit + RugCheck (Shield still runs above).
+        // CopyTrade: we trust the KOL's wallet.
+        // PumpFunGraduated: too new for audit metadata / RugCheck indexing.
+        let is_high_conviction = matches!(
+            candidate,
+            Some(c) if matches!(
+                c.source,
+                SignalSource::CopyTrade { .. } | SignalSource::PumpFunGraduated
+            )
+        );
+
+        let audit_ok = if is_high_conviction {
+            info!(
+                mint,
+                source = ?candidate.map(|c| &c.source),
+                "bypassing audit + RugCheck for high-conviction source (Shield still active)"
+            );
+            true
         } else {
-            (true, 0, None, true, true, None, None)
+            audit_ok
         };
 
-        // Layer 4: Token age gate.
-        let age_ok = if let Some(age) = token_age_hours {
-            if age < self.config.min_token_age_hours {
-                warn!(
-                    mint,
-                    age,
-                    min = self.config.min_token_age_hours,
-                    "token too new — below min_token_age_hours"
-                );
-                false
-            } else {
-                true
-            }
+        // Layer 3: RugCheck (skip for high-conviction, run for everything else).
+        let (rugcheck_ok, _rugcheck_level) = if is_high_conviction {
+            (true, "Skipped".to_string())
         } else {
-            true // No age data available, don't block
+            self.check_rugcheck(mint).await
         };
 
-        // Composite decision: all gates must pass.
-        let is_safe = shield_ok && audit_ok && tokensafe_ok && age_ok;
+        let is_safe = shield_ok && audit_ok && rugcheck_ok;
 
         let result = SafetyResult {
             mint: mint.to_string(),
-            risk_score,
+            risk_score: 0,
             shield_warnings,
-            can_sell,
-            has_liquidity,
-            authorities_renounced,
+            can_sell: None,
+            has_liquidity: true,
+            authorities_renounced: audit_ok,
             is_safe,
-            data_confidence,
-            token_age_hours,
+            data_confidence: None,
+            token_age_hours: None,
             checked_at: now,
         };
 
@@ -490,6 +317,7 @@ mod tests {
             min_price_change_1h: 2.0,
             max_risk_score: 30,
             trailing_stop_pct: dec!(15.0),
+            pumpfun_trailing_stop_pct: dec!(20.0),
             take_profit_tier1_pct: dec!(30.0),
             take_profit_tier2_pct: dec!(80.0),
             take_profit_tier3_pct: dec!(200.0),
@@ -500,6 +328,9 @@ mod tests {
             slippage_entry_bps: 100,
             slippage_exit_bps: 200,
             slippage_emergency_bps: 500,
+            wallet_discovery_enabled: false,
+            wallet_discovery_top_n: 10,
+            wallet_discovery_refresh_hours: 4,
             min_token_age_hours: 1.0,
             min_sol_reserve: 0.01,
             gas_topup_enabled: false,
@@ -509,13 +340,17 @@ mod tests {
             copy_wallets: vec![],
             copy_fixed_amount_usd: dec!(10.0),
             paper_mode: true,
-            tokensafe_url: "http://localhost:3000".to_string(),
-            tokensafe_api_key: None,
             jupiter_api_key: None,
             helius_api_key: None,
             data_dir: "data".to_string(),
-            tokensafe_enabled: true,
-            tokensafe_partial_tolerance: 20,
+            jito_enabled: true,
+            jito_tip_lamports: 100_000,
+            jito_max_retries: 3,
+            scout_buy_usd: dec!(2.0),
+            dev_intel_enabled: true,
+            holder_intel_enabled: true,
+            max_creator_deploys_24h: 5,
+            max_top1_holder_pct: 30.0,
             stagnation_exit_after_mins: 120,
             stagnation_exit_threshold_pct: dec!(5.0),
             deploy_reserve_pct: dec!(25.0),
@@ -690,5 +525,20 @@ mod tests {
         let candidate = make_candidate(Some(false), Some(false), Some(30.0));
         let audit_ok = gate.check_audit_fields(Some(&candidate));
         assert!(!audit_ok, "any failing gate should cause is_safe=false");
+    }
+
+    #[test]
+    fn check_audit_fields_copy_trade_bypasses() {
+        let gate = make_gate();
+        // CopyTrade candidates have no audit metadata from Helius — bypass Layer 2
+        let mut candidate = make_candidate(None, None, None);
+        candidate.source = SignalSource::CopyTrade {
+            wallet: "abc".into(),
+            wallet_label: "smart money".into(),
+        };
+        assert!(
+            gate.check_audit_fields(Some(&candidate)),
+            "CopyTrade source should bypass audit layer even with None audit data"
+        );
     }
 }

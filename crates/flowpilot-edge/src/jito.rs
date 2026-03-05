@@ -1,0 +1,191 @@
+//! Jito bundle execution engine for MEV-protected swaps.
+//!
+//! Constructs and sends transaction bundles through the Jito block engine for:
+//! - MEV protection via tip transactions (validators prioritize bundled txs)
+//! - Atomic execution (if the swap fails, no gas is spent)
+//! - Front-running protection (bundle is executed atomically)
+//!
+//! Used for pump.fun scout buys and scale-in entries where speed is critical.
+//! Falls back to Jupiter Ultra if Jito bundle submission fails.
+
+use anyhow::{Context, Result};
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use solana_sdk::signer::Signer;
+use tracing::{debug, info, warn};
+
+/// Jito block engine endpoints.
+const JITO_BLOCK_ENGINE_URL: &str = "https://mainnet.block-engine.jito.wtf";
+
+/// Jito tip accounts — one is randomly selected for each bundle.
+/// These are the official Jito tip accounts that validators check.
+const JITO_TIP_ACCOUNTS: &[&str] = &[
+    "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
+    "HFqU5x63VTqvQss8hp11i4bPuSUnTM18arQYSATuDCFC",
+    "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY",
+    "ADaUMid9yfUytqMBgopwjb2DTLSLs2zGQ2XH94lCRGMo",
+    "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh",
+    "ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt",
+    "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL",
+    "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT",
+];
+
+/// Jito bundle submission request.
+#[derive(Debug, Serialize)]
+struct BundleRequest {
+    jsonrpc: String,
+    id: u64,
+    method: String,
+    params: Vec<Vec<String>>, // [[base64_encoded_tx, ...]]
+}
+
+/// Jito bundle submission response.
+#[derive(Debug, Deserialize)]
+struct BundleResponse {
+    result: Option<String>, // bundle ID
+    error: Option<serde_json::Value>,
+}
+
+/// Jito bundle engine client.
+pub struct JitoClient {
+    http: reqwest::Client,
+    tip_lamports: u64,
+    max_retries: u32,
+}
+
+impl JitoClient {
+    /// Create a new Jito client with the given tip amount.
+    pub fn new(tip_lamports: u64, max_retries: u32) -> Self {
+        Self {
+            http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .expect("failed to build reqwest client"),
+            tip_lamports,
+            max_retries,
+        }
+    }
+
+    /// Select a random tip account from the official Jito tip accounts.
+    fn random_tip_account(&self) -> &'static str {
+        use std::time::SystemTime;
+        let seed = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos() as usize;
+        JITO_TIP_ACCOUNTS[seed % JITO_TIP_ACCOUNTS.len()]
+    }
+
+    /// Create a tip transfer instruction to a Jito validator.
+    /// This instruction is added to the swap transaction to incentivize
+    /// validators to include our bundle.
+    pub fn create_tip_instruction(
+        &self,
+        from_pubkey: &solana_sdk::pubkey::Pubkey,
+        tip_lamports: u64,
+    ) -> solana_sdk::instruction::Instruction {
+        let tip_account = self.random_tip_account();
+        let tip_pubkey = tip_account
+            .parse::<solana_sdk::pubkey::Pubkey>()
+            .expect("invalid tip account pubkey");
+
+        solana_system_interface::instruction::transfer(from_pubkey, &tip_pubkey, tip_lamports)
+    }
+
+    /// Submit a bundle of signed transactions to the Jito block engine.
+    ///
+    /// Returns the bundle ID on success.
+    pub async fn send_bundle(&self, signed_txs_base64: Vec<String>) -> Result<String> {
+        let request = BundleRequest {
+            jsonrpc: "2.0".to_string(),
+            id: 1,
+            method: "sendBundle".to_string(),
+            params: vec![signed_txs_base64],
+        };
+
+        let url = format!("{}/api/v1/bundles", JITO_BLOCK_ENGINE_URL);
+
+        let mut last_err = None;
+
+        for attempt in 0..self.max_retries {
+            let response = match self.http.post(&url).json(&request).send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    warn!(attempt, error = %e, "jito bundle send failed, retrying");
+                    last_err = Some(anyhow::anyhow!("jito request failed: {e}"));
+                    tokio::time::sleep(std::time::Duration::from_millis(
+                        200 * (attempt as u64 + 1),
+                    ))
+                    .await;
+                    continue;
+                }
+            };
+
+            if !response.status().is_success() {
+                let status = response.status();
+                let body = response.text().await.unwrap_or_default();
+                warn!(attempt, %status, body = %body, "jito returned non-200");
+                last_err = Some(anyhow::anyhow!("jito HTTP {status}: {body}"));
+                tokio::time::sleep(std::time::Duration::from_millis(200 * (attempt as u64 + 1)))
+                    .await;
+                continue;
+            }
+
+            let resp: BundleResponse = response
+                .json()
+                .await
+                .context("failed to parse jito bundle response")?;
+
+            if let Some(err) = resp.error {
+                warn!(attempt, error = %err, "jito bundle error");
+                last_err = Some(anyhow::anyhow!("jito bundle error: {err}"));
+                tokio::time::sleep(std::time::Duration::from_millis(200 * (attempt as u64 + 1)))
+                    .await;
+                continue;
+            }
+
+            if let Some(bundle_id) = resp.result {
+                info!(bundle_id = %bundle_id, "jito bundle submitted successfully");
+                return Ok(bundle_id);
+            } else {
+                last_err = Some(anyhow::anyhow!("jito returned empty result"));
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("jito bundle failed after all retries")))
+    }
+
+    /// Submit a swap transaction alongside a tip transaction via Jito bundle.
+    ///
+    /// Jito requires bundles to include a tip to validators. Since Jupiter
+    /// returns a compiled VersionedTransaction, it's safer to send a 2-tx bundle
+    /// (swap tx, tip tx) rather than decompiling the swap tx to insert the tip.
+    pub async fn send_bundle_with_tip(
+        &self,
+        swap_tx_base64: String,
+        payer: &solana_sdk::signer::keypair::Keypair,
+        recent_blockhash: solana_sdk::hash::Hash,
+    ) -> Result<String> {
+        // Create the tip transaction.
+        let tip_ix = self.create_tip_instruction(&payer.pubkey(), self.tip_lamports);
+        let tip_msg = solana_sdk::message::Message::new(&[tip_ix], Some(&payer.pubkey()));
+        let mut tip_tx = solana_sdk::transaction::Transaction::new_unsigned(tip_msg);
+        tip_tx.sign(&[payer], recent_blockhash);
+
+        // Serialize and encode the tip transaction.
+        let tip_bytes = bincode::serialize(&tip_tx).context("serialize tip tx")?;
+        let tip_base64 = base64::engine::general_purpose::STANDARD.encode(&tip_bytes);
+
+        debug!(
+            tip_lamports = self.tip_lamports,
+            "submitting swap + tip via jito bundle"
+        );
+
+        self.send_bundle(vec![swap_tx_base64, tip_base64]).await
+    }
+
+    /// Get the current tip amount.
+    pub fn tip_lamports(&self) -> u64 {
+        self.tip_lamports
+    }
+}

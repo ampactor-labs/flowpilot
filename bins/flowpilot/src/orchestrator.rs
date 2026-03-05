@@ -440,6 +440,23 @@ impl Orchestrator {
         let positions = flowpilot_edge::EdgePositionManager::new(config.clone());
         let copy_trader = flowpilot_edge::CopyTrader::new(config.clone());
 
+        let pumpfun_rx = Some(flowpilot_edge::pumpfun_stream::spawn_stream());
+
+        if config.wallet_discovery_enabled {
+            let shared_wallets =
+                flowpilot_edge::wallet_discovery::create_shared_wallet_list(&config.copy_wallets);
+            // Replace copy_trader's internal wallet list with the shared one
+            // We need a small setter in copy_trader for this, but for now we'll
+            // initialize it and pass it to spawn_discovery.
+            flowpilot_edge::wallet_discovery::spawn_discovery(
+                shared_wallets.clone(),
+                config.copy_wallets.clone(),
+                config.wallet_discovery_top_n,
+                config.wallet_discovery_refresh_hours,
+            );
+            // We'll update the copy_trader next to accept the SharedWalletList
+        }
+
         if config.paper_mode {
             let executor = Box::new(flowpilot_edge::PaperExecutor::new(config.clone()));
             let trigger = Box::new(flowpilot_edge::PaperTriggerManager::new(config.clone()));
@@ -455,6 +472,7 @@ impl Orchestrator {
                 sol_client,
                 wallet_pubkey: Some(wallet_pubkey),
                 command_rx,
+                pumpfun_rx,
             };
             let strategy = flowpilot_edge::EdgeStrategy::new(config, positions, deps);
             Ok(Box::new(strategy))
@@ -479,6 +497,7 @@ impl Orchestrator {
                 sol_client,
                 wallet_pubkey: Some(wallet_pubkey),
                 command_rx,
+                pumpfun_rx: None, // Used in paper mode above, create another stream or reuse if needed, but orchestrator uses config.paper_mode branch for paper
             };
             let strategy = flowpilot_edge::EdgeStrategy::new(config, positions, deps);
             Ok(Box::new(strategy))

@@ -8,7 +8,7 @@
 //! 5. Scan for new entries if slots available
 //! 6. Persist state
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,11 +32,12 @@ use solana_sdk::pubkey::Pubkey;
 use crate::config::EdgeConfig;
 use crate::copy_trader::CopyTrader;
 use crate::positions::EdgePositionManager;
+use crate::pumpfun_stream::GraduatedToken;
 use crate::scoring;
 use crate::types::{
     CloseReason, EdgeCommand, EdgeStatusSnapshot, NewPosition, Position, PositionStatus,
-    SafetyGate, SwapExecutor, SwapOrder, TokenScanner, TriggerManager, TriggerOrderStatus,
-    USDC_MINT, WSOL_MINT,
+    SafetyGate, SignalSource, SwapExecutor, SwapOrder, TokenScanner, TriggerManager,
+    TriggerOrderStatus, USDC_MINT, WSOL_MINT,
 };
 
 /// Injected dependencies for EdgeStrategy construction.
@@ -61,6 +62,8 @@ pub struct EdgeDeps {
     pub wallet_pubkey: Option<Pubkey>,
     /// Optional command channel for remote control (Telegram /edge commands).
     pub command_rx: Option<tokio::sync::mpsc::UnboundedReceiver<EdgeCommand>>,
+    /// PumpPortal graduated token receiver (real-time pump.fun graduates).
+    pub pumpfun_rx: Option<tokio::sync::mpsc::Receiver<GraduatedToken>>,
 }
 
 /// Edge trading strategy with on-chain exits and multi-source scoring.
@@ -86,8 +89,12 @@ pub struct EdgeStrategy {
     last_loss_exit_at: Option<i64>,
     /// Command receiver for remote control (Telegram /edge commands).
     command_rx: Option<tokio::sync::mpsc::UnboundedReceiver<EdgeCommand>>,
+    /// PumpPortal graduated token receiver.
+    pumpfun_rx: Option<tokio::sync::mpsc::Receiver<GraduatedToken>>,
     /// When true, skip scan_and_enter but still run exits/stops/age checks.
     paused: bool,
+    /// Recently closed mints with close timestamps — prevents re-entry death loops.
+    recently_closed: HashMap<String, i64>,
 }
 
 impl EdgeStrategy {
@@ -113,7 +120,9 @@ impl EdgeStrategy {
             state: StrategyState::Initializing,
             last_loss_exit_at: None,
             command_rx: deps.command_rx,
+            pumpfun_rx: deps.pumpfun_rx,
             paused: false,
+            recently_closed: HashMap::new(),
         }
     }
 
@@ -329,6 +338,9 @@ impl EdgeStrategy {
         }
 
         self.positions.close_position(&pos.id, reason);
+        // Track mint for re-entry cooldown
+        self.recently_closed
+            .insert(pos.mint.clone(), chrono::Utc::now().timestamp());
         if let Err(e) = self.positions.save() {
             error!(error = %e, "failed to save after force-close");
         }
@@ -484,6 +496,11 @@ impl EdgeStrategy {
 
         // 1. CHECK TRIGGER FILLS
         self.check_trigger_fills().await;
+
+        // NEW: process pump.fun graduated tokens IMMEDIATELY
+        if !self.paused {
+            self.process_pumpfun_graduates().await;
+        }
 
         // 1b. RETRY EXIT PLACEMENT for positions that failed on entry
         let needs_exits: Vec<Position> = self.positions.positions_needing_exits();
@@ -1489,6 +1506,31 @@ impl EdgeStrategy {
             }
         };
 
+        // Add graduated tokens from PumpPortal WebSocket (real-time pump.fun graduates)
+        // Enrich via DexScreener so we have real symbol/liquidity/volume data.
+        if let Some(ref mut rx) = self.pumpfun_rx {
+            let mut graduated_mints = Vec::new();
+            while let Ok(token) = rx.try_recv() {
+                graduated_mints.push(token.mint);
+            }
+            if !graduated_mints.is_empty() {
+                let count = graduated_mints.len();
+                let enriched = self
+                    .scanner
+                    .enrich_mints(graduated_mints, SignalSource::PumpFunGraduated)
+                    .await;
+                info!(
+                    raw = count,
+                    enriched = enriched.len(),
+                    "pump.fun graduates: enriched via DexScreener"
+                );
+                for mut c in enriched {
+                    c.signal_score = scoring::score_candidate(&c);
+                    candidates.push(c);
+                }
+            }
+        }
+
         // Add copy trade signals (if enabled)
         match self.copy_trader.check_wallet_activity().await {
             Ok(copy_signals) => {
@@ -1534,7 +1576,13 @@ impl EdgeStrategy {
             );
         }
 
-        // Filter: min score, not already held (including NeedsExitPlacement)
+        // Prune recently_closed entries older than 30 minutes
+        let now_ts = Utc::now().timestamp();
+        const REENTRY_COOLDOWN_SECS: i64 = 1800; // 30 minutes
+        self.recently_closed
+            .retain(|_, closed_at| now_ts - *closed_at < REENTRY_COOLDOWN_SECS);
+
+        // Filter: min score, not already held, not recently closed
         candidates.retain(|c| {
             if c.signal_score < effective_min_score {
                 debug!(
@@ -1549,6 +1597,27 @@ impl EdgeStrategy {
             if held_mints.contains(&c.mint) {
                 return false;
             }
+            if self.recently_closed.contains_key(&c.mint) {
+                debug!(
+                    mint = %c.mint,
+                    symbol = %c.symbol,
+                    "skipping recently closed mint (re-entry cooldown)"
+                );
+                return false;
+            }
+            // Skip pump.fun / new listing candidates with insufficient liquidity
+            if c.liquidity_usd < self.config.min_liquidity_usd
+                && !matches!(c.source, SignalSource::CopyTrade { .. })
+            {
+                debug!(
+                    mint = %c.mint,
+                    symbol = %c.symbol,
+                    liquidity = c.liquidity_usd,
+                    min = self.config.min_liquidity_usd,
+                    "candidate below min liquidity"
+                );
+                return false;
+            }
             true
         });
 
@@ -1561,10 +1630,26 @@ impl EdgeStrategy {
         );
 
         let mut entries_made = 0;
-        for candidate in candidates
-            .iter()
-            .take(available_slots.min(self.config.max_entries_per_scan))
-        {
+        let mut projected_open = self.positions.open_count();
+
+        for candidate in candidates.iter() {
+            if entries_made >= self.config.max_entries_per_scan || projected_open >= dynamic_max {
+                break;
+            }
+
+            // Reserve the last slot exclusively for top-tier signals (Copy Trade & Pump Fun).
+            let is_top_tier = matches!(
+                candidate.source,
+                SignalSource::CopyTrade { .. } | SignalSource::PumpFunGraduated
+            );
+            if projected_open >= dynamic_max.saturating_sub(1) && !is_top_tier {
+                debug!(
+                    symbol = %candidate.symbol,
+                    source = ?candidate.source,
+                    "skipping generic candidate to reserve the last slot for top-tier signals"
+                );
+                continue;
+            }
             // Safety gate (triple check)
             let safety = match self.safety.check(&candidate.mint, Some(candidate)).await {
                 Ok(s) => s,
@@ -1601,11 +1686,16 @@ impl EdgeStrategy {
             let reserve_rem = effective * self.config.deploy_reserve_pct / dec!(100);
             let remaining_usdc = (raw_rem - reserve_rem).max(Decimal::ZERO);
             let pool_liquidity = Decimal::try_from(candidate.liquidity_usd).ok();
-            let position_size = self.positions.calculate_position_size(
-                remaining_usdc,
-                pool_liquidity,
-                candidate.signal_score,
-            );
+            let position_size = if matches!(candidate.source, SignalSource::CopyTrade { .. }) {
+                // Copy-trade: use fixed amount from config, capped by remaining budget
+                self.config.copy_fixed_amount_usd.min(remaining_usdc)
+            } else {
+                self.positions.calculate_position_size(
+                    remaining_usdc,
+                    pool_liquidity,
+                    candidate.signal_score,
+                )
+            };
             if position_size == Decimal::ZERO {
                 info!(
                     symbol = %candidate.symbol,
@@ -1780,8 +1870,13 @@ impl EdgeStrategy {
             }
 
             // Place trailing stop (always, for all exit modes)
-            let stop_floor =
-                entry_price * (Decimal::ONE - self.config.trailing_stop_pct / dec!(100));
+            // Use wider stop for PumpFunGraduated to survive post-graduation dumps
+            let trailing_pct = if candidate.source == SignalSource::PumpFunGraduated {
+                self.config.pumpfun_trailing_stop_pct
+            } else {
+                self.config.trailing_stop_pct
+            };
+            let stop_floor = entry_price * (Decimal::ONE - trailing_pct / dec!(100));
             let raw_stop_amount = (token_amount
                 * Decimal::from(10u64.pow(candidate.decimals as u32)))
             .to_u64()
@@ -1938,11 +2033,270 @@ impl EdgeStrategy {
             .await;
 
             entries_made += 1;
+            projected_open += 1;
         }
 
         if entries_made > 0 {
             info!(entries = entries_made, "new positions opened");
         }
+    }
+
+    /// Process pump.fun graduated tokens immediately.
+    async fn process_pumpfun_graduates(&mut self) {
+        if let Some(ref mut rx) = self.pumpfun_rx {
+            let mut graduated_mints = Vec::new();
+            while let Ok(token) = rx.try_recv() {
+                graduated_mints.push(token.mint);
+            }
+            if graduated_mints.is_empty() {
+                return;
+            }
+
+            let dynamic_max = self.positions.dynamic_max_positions();
+            let available_slots = dynamic_max.saturating_sub(self.positions.open_count());
+            if available_slots == 0 {
+                return;
+            }
+
+            for mint in graduated_mints.into_iter().take(available_slots) {
+                let is_held = self
+                    .positions
+                    .open_positions()
+                    .iter()
+                    .any(|p| p.mint == mint);
+                if is_held || self.recently_closed.contains_key(&mint) {
+                    continue;
+                }
+
+                if let Err(e) = self.scout_and_scale(mint).await {
+                    warn!(error = %e, "scout and scale failed");
+                }
+            }
+        }
+    }
+
+    /// The core Scout-and-Scale entry flow.
+    async fn scout_and_scale(&mut self, mint: String) -> anyhow::Result<()> {
+        info!(mint = %mint, "starting scout-and-scale flow");
+        let scout_usd = self.config.scout_buy_usd;
+        if scout_usd <= Decimal::ZERO {
+            warn!("scout buy disabled, skipping pump.fun token");
+            return Ok(());
+        }
+
+        // 1. Calculate scout lamports
+        let sol_price_f64 = self
+            .executor
+            .price("So11111111111111111111111111111111111111112")
+            .await
+            .unwrap_or(150.0);
+        let sol_price = Decimal::try_from(sol_price_f64).unwrap_or(dec!(150.0));
+        let scout_sol = scout_usd / sol_price;
+        let scout_lamports = (scout_sol * dec!(1_000_000_000)).to_u64().unwrap_or(0);
+
+        if scout_lamports == 0 {
+            return Ok(());
+        }
+
+        let swap_order = SwapOrder {
+            input_mint: "So11111111111111111111111111111111111111112".to_string(), // WSOL
+            output_mint: mint.clone(),
+            amount_lamports: scout_lamports,
+            slippage_bps: Some(self.config.slippage_entry_bps),
+            output_decimals: None,
+            pool_liquidity_usd: None,
+        };
+
+        // 2. Concurrently execute Jito Scout Buy && Gather Intel
+        let rpc_url = "https://api.mainnet-beta.solana.com";
+        let http_client = reqwest::Client::new();
+        let intel_fut = crate::intel::gather_intel(rpc_url, &mint, &http_client);
+        let swap_fut = self.executor.execute_swap(&swap_order);
+
+        let (intel_result, swap_result) = tokio::join!(intel_fut, swap_fut);
+
+        let swap_res = match swap_result {
+            Ok(r) => r,
+            Err(e) => {
+                warn!(mint = %mint, error = %e, "scout buy failed, aborting flow");
+                return Ok(());
+            }
+        };
+
+        info!(mint = %mint, signature = %swap_res.signature, "scout buy successful");
+
+        // 3. Score Intel
+        let score = crate::scoring::score_pumpfun_candidate(&intel_result);
+        info!(mint = %mint, score = score, "intel gathered and scored");
+
+        let mut token_amount_raw = swap_res.out_amount.parse::<u64>().unwrap_or(0);
+        let min_score = self.config.min_signal_score;
+        let mut total_invested_usd = scout_usd;
+
+        if score >= min_score {
+            // SCALE IN
+            info!(mint = %mint, score = score, "scout validated! SCALING IN");
+
+            let effective = self.positions.effective_budget();
+            let raw_rem = effective - self.positions.total_invested();
+            let reserve_rem = effective * self.config.deploy_reserve_pct / dec!(100);
+            let remaining_usdc = (raw_rem - reserve_rem).max(Decimal::ZERO);
+
+            let scale_in_usd = self.config.max_position_usd.min(remaining_usdc) - scout_usd;
+
+            if scale_in_usd > Decimal::ZERO {
+                let scale_in_sol = scale_in_usd / sol_price;
+                let scale_lamports = (scale_in_sol * dec!(1_000_000_000)).to_u64().unwrap_or(0);
+
+                if scale_lamports > 0 {
+                    let scale_order = SwapOrder {
+                        input_mint: "So11111111111111111111111111111111111111112".to_string(),
+                        output_mint: mint.clone(),
+                        amount_lamports: scale_lamports,
+                        slippage_bps: Some(self.config.slippage_entry_bps),
+                        output_decimals: None, // Executor fetches
+                        pool_liquidity_usd: None,
+                    };
+
+                    match self.executor.execute_swap(&scale_order).await {
+                        Ok(res) => {
+                            info!(mint = %mint, signature = %res.signature, "scale-in successful");
+                            token_amount_raw += res.out_amount.parse::<u64>().unwrap_or(0);
+                            total_invested_usd += scale_in_usd;
+                        }
+                        Err(e) => {
+                            warn!(mint = %mint, error = %e, "scale-in failed, proceeding with scout size");
+                        }
+                    }
+                }
+            }
+
+            // Convert to human units (assume 6 decimals for pump.fun tokens)
+            let token_decimals = 6;
+            let divisor = Decimal::from(10u64.pow(token_decimals as u32));
+            let token_amount = Decimal::from(token_amount_raw) / divisor;
+            if token_amount == Decimal::ZERO {
+                warn!(mint = %mint, "zero tokens received, aborting position creation");
+                return Ok(());
+            }
+            let entry_price = total_invested_usd / token_amount;
+
+            let exit_mode = self.positions.exit_mode(total_invested_usd);
+            let mut trigger_orders = Vec::new();
+            let mut exit_placement_ok = true;
+
+            let temp_pos = crate::types::Position {
+                id: String::new(),
+                mint: mint.clone(),
+                symbol: intel_result.symbol.clone(),
+                entry_price,
+                entry_amount_usd: total_invested_usd,
+                token_amount,
+                remaining_tokens: token_amount,
+                token_decimals,
+                current_price: entry_price,
+                highest_price: entry_price,
+                pnl_pct: Decimal::ZERO,
+                trigger_orders: Vec::new(),
+                partial_exits: Vec::new(),
+                opened_at: chrono::Utc::now().timestamp(),
+                status: crate::types::PositionStatus::Open,
+                exit_retry_count: 0,
+            };
+
+            match exit_mode {
+                "graduated" => match self.trigger.place_graduated_exits(&temp_pos).await {
+                    Ok(orders) => trigger_orders.extend(orders),
+                    Err(e) => {
+                        warn!(mint = %mint, error = %e, "failed to place graduated exits");
+                        exit_placement_ok = false;
+                    }
+                },
+                "simple" => {
+                    let tp_price = entry_price
+                        * (Decimal::ONE + self.config.take_profit_tier1_pct / dec!(100));
+                    match self
+                        .trigger
+                        .place_take_profit(&mint, token_amount_raw, tp_price, token_decimals)
+                        .await
+                    {
+                        Ok(mut order) => {
+                            order.tier = Some(crate::types::ExitTier::TakeProfit1);
+                            trigger_orders.push(order);
+                        }
+                        Err(e) => {
+                            warn!(mint = %mint, error = %e, "failed to place simple TP");
+                            exit_placement_ok = false;
+                        }
+                    }
+                }
+                _ => {}
+            }
+
+            // Wider trailing stop for PumpFunGraduated
+            let trailing_pct = self.config.pumpfun_trailing_stop_pct;
+            let stop_floor = entry_price * (Decimal::ONE - trailing_pct / dec!(100));
+            match self
+                .trigger
+                .place_stop_loss(&mint, token_amount_raw, stop_floor, token_decimals)
+                .await
+            {
+                Ok(stop_order) => trigger_orders.push(stop_order),
+                Err(e) => {
+                    warn!(mint = %mint, error = %e, "failed to place trailing stop");
+                    exit_placement_ok = false;
+                }
+            }
+
+            self.positions.open_position(crate::types::NewPosition {
+                mint: mint.clone(),
+                symbol: intel_result.symbol.clone(),
+                entry_price,
+                invested_usd: total_invested_usd,
+                token_amount,
+                trigger_orders,
+                token_decimals,
+            });
+
+            if !exit_placement_ok {
+                self.positions.mark_needs_exit_placement_by_mint(&mint);
+            }
+
+            if let Err(e) = self.positions.save() {
+                error!(error = %e, "failed to save positions after scout-and-scale entry");
+            }
+
+            info!(
+                mint = %mint,
+                tokens = %token_amount,
+                invested_usd = %total_invested_usd,
+                "scout-and-scale position opened"
+            );
+        } else {
+            // DUMP
+            info!(mint = %mint, score = score, "scout rejected. DUMPING");
+            if token_amount_raw > 0 {
+                let dump_order = SwapOrder {
+                    input_mint: mint.clone(),
+                    output_mint: "So11111111111111111111111111111111111111112".to_string(), // WSOL
+                    amount_lamports: token_amount_raw,
+                    slippage_bps: Some(self.config.slippage_emergency_bps),
+                    output_decimals: None,
+                    pool_liquidity_usd: None,
+                };
+
+                match self.executor.execute_swap(&dump_order).await {
+                    Ok(r) => {
+                        info!(mint = %mint, signature = %r.signature, "scout dump successful");
+                    }
+                    Err(e) => {
+                        warn!(mint = %mint, error = %e, "scout dump failed");
+                    }
+                }
+            }
+        }
+
+        Ok(())
     }
 }
 

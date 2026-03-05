@@ -92,6 +92,12 @@ impl EdgePositionManager {
 
     /// Check if a position should update its trailing stop (new high made).
     /// Returns Some(new_floor_price) if the trailing stop should be raised.
+    ///
+    /// Uses a dynamic trailing percentage that tightens as profit grows:
+    /// - <20% PnL: config trailing_stop_pct (e.g., 7%)
+    /// - 20-50% PnL: 5% (lock in early gains)
+    /// - 50-100% PnL: 4% (protect strong moves)
+    /// - >100% PnL: 3% (tight lock on moonshots)
     pub fn should_update_trailing_stop(&self, id: &str) -> Option<(Decimal, String)> {
         let pos = self.positions.iter().find(|p| p.id == id)?;
         if !self.is_open(&pos.status) {
@@ -104,8 +110,20 @@ impl EdgePositionManager {
         })?;
 
         let current_floor = stop_order.target_price;
-        let new_floor =
-            pos.highest_price * (Decimal::ONE - self.config.trailing_stop_pct / dec!(100));
+
+        // Dynamic trailing: tighten as profit grows
+        let pnl_pct = pos.pnl_pct;
+        let dynamic_trail = if pnl_pct > dec!(100) {
+            dec!(3)
+        } else if pnl_pct > dec!(50) {
+            dec!(4)
+        } else if pnl_pct > dec!(20) {
+            dec!(5)
+        } else {
+            self.config.trailing_stop_pct
+        };
+
+        let new_floor = pos.highest_price * (Decimal::ONE - dynamic_trail / dec!(100));
 
         // Only update if new floor is higher than current floor
         if new_floor > current_floor {
@@ -393,6 +411,17 @@ impl EdgePositionManager {
         let conviction = (0.5 + (signal_score - 0.3) / 0.6).clamp(0.5, 1.5);
         let mut size = base_size * Decimal::try_from(conviction).unwrap_or(Decimal::ONE);
 
+        // Slot preservation: if we have more slots to fill, don't spend so much that we
+        // starve the remaining slots below the minimum position size.
+        if remaining_slots > 1 {
+            let next_slots = Decimal::from((remaining_slots - 1) as u64);
+            let next_min_total = next_slots * self.config.min_position_usd;
+            let max_allowable = (available_usdc - next_min_total).max(Decimal::ZERO);
+            if size > max_allowable {
+                size = max_allowable;
+            }
+        }
+
         // Cap at max_position_usd
         if size > self.config.max_position_usd {
             size = self.config.max_position_usd;
@@ -580,6 +609,9 @@ mod tests {
             compound_profits: true,
             min_position_usd: dec!(5.00),
             max_position_usd: dec!(500.00),
+            wallet_discovery_enabled: false,
+            wallet_discovery_top_n: 10,
+            wallet_discovery_refresh_hours: 4,
             max_position_liquidity_pct: 2.0,
             target_position_usd: Decimal::ZERO,
             min_positions: 2,
@@ -591,6 +623,7 @@ mod tests {
             min_price_change_1h: 2.0,
             max_risk_score: 30,
             trailing_stop_pct: dec!(15.0),
+            pumpfun_trailing_stop_pct: dec!(20.0),
             take_profit_tier1_pct: dec!(30.0),
             take_profit_tier2_pct: dec!(80.0),
             take_profit_tier3_pct: dec!(200.0),
@@ -601,22 +634,26 @@ mod tests {
             slippage_entry_bps: 100,
             slippage_exit_bps: 200,
             slippage_emergency_bps: 500,
+            copy_trade_enabled: false,
+            copy_wallets: vec![],
+            copy_fixed_amount_usd: dec!(10.0),
             min_token_age_hours: 1.0,
             min_sol_reserve: 0.01,
             gas_topup_enabled: false,
             est_sol_per_trade: 0.005,
             gas_topup_runway_trades: 5,
-            copy_trade_enabled: false,
-            copy_wallets: vec![],
-            copy_fixed_amount_usd: dec!(10.0),
             paper_mode: true,
-            tokensafe_url: "http://localhost:3000".to_string(),
-            tokensafe_api_key: None,
             jupiter_api_key: None,
             helius_api_key: None,
             data_dir: tmp_dir.path().to_str().unwrap().to_string(),
-            tokensafe_enabled: true,
-            tokensafe_partial_tolerance: 20,
+            jito_enabled: true,
+            jito_tip_lamports: 100_000,
+            jito_max_retries: 3,
+            scout_buy_usd: dec!(2.0),
+            dev_intel_enabled: true,
+            holder_intel_enabled: true,
+            max_creator_deploys_24h: 5,
+            max_top1_holder_pct: 30.0,
             stagnation_exit_after_mins: 120,
             stagnation_exit_threshold_pct: dec!(5.0),
             deploy_reserve_pct: dec!(25.0),
@@ -807,9 +844,11 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let mut mgr = EdgePositionManager::new(make_config(4, &tmp));
 
-        // trailing_stop_pct = 15.0, so floor = highest * 0.85
-        // If highest_price = 2.00, current floor should be 1.70
-        // We'll place stop at 1.50 (below 1.70), so new floor is higher -> update
+        // Config trailing_stop_pct = 15%, but dynamic trailing tightens at high PnL.
+        // Entry = 1.00, price = 2.00 → PnL = exactly +100%
+        // +100% is NOT > 100 → falls in the 50-100% bracket → dynamic trail = 4%
+        // new_floor = 2.00 * (1 - 4/100) = 2.00 * 0.96 = 1.92
+        // Current stop at 1.50 is below 1.92 → should update
         let pos = mgr.open_position(new_pos(
             "MINT-E",
             "TKN",
@@ -836,10 +875,10 @@ mod tests {
         );
         let (new_floor, old_id) = result.unwrap();
         assert_eq!(old_id, "STOP-1");
-        // new_floor = 2.00 * (1 - 15/100) = 2.00 * 0.85 = 1.70
+        // Dynamic trail at exactly +100% PnL = 4% bracket, floor = 2.00 * 0.96 = 1.92
         assert_eq!(
             new_floor,
-            dec!(2.00) * (Decimal::ONE - dec!(15.0) / dec!(100))
+            dec!(2.00) * (Decimal::ONE - dec!(4.0) / dec!(100))
         );
     }
 
