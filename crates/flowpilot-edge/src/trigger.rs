@@ -286,8 +286,8 @@ impl EdgeTriggerManager {
             anyhow::anyhow!("failed to parse createOrder response: {e} body={resp_text}")
         })?;
 
-        // Check for errors
-        if resp.success == Some(false) || resp.code.is_some() {
+        // Check for errors (code=0 is success, only nonzero codes are errors)
+        if resp.success == Some(false) || resp.code.is_some_and(|c| c != 0) {
             return Err(anyhow::anyhow!(
                 "trigger createOrder error: code={:?} message={:?} error={:?}",
                 resp.code,
