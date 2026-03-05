@@ -50,6 +50,9 @@ pub struct EdgeCandidate {
     /// Token decimals (most SPL tokens = 9, USDC = 6).
     #[serde(default = "default_nine")]
     pub decimals: u8,
+    /// Buy volume / total volume ratio for 1h period (0.0–1.0). >0.5 = net buying.
+    #[serde(default)]
+    pub buy_pressure_1h: Option<f64>,
 }
 
 /// Data source that surfaced a token candidate.
@@ -161,12 +164,19 @@ pub enum ExitTier {
 
 /// Parameters for opening a new edge position.
 pub struct NewPosition {
+    /// Token mint address.
     pub mint: String,
+    /// Token ticker symbol.
     pub symbol: String,
+    /// Entry price in USD.
     pub entry_price: Decimal,
+    /// USD amount invested.
     pub invested_usd: Decimal,
+    /// Token amount in decimal units (not raw lamports).
     pub token_amount: Decimal,
+    /// Initial trigger orders (TP tiers + trailing stop).
     pub trigger_orders: Vec<TriggerOrder>,
+    /// Token decimal places (e.g., 9 for most SPL tokens).
     pub token_decimals: u8,
 }
 
@@ -244,6 +254,8 @@ pub enum CloseReason {
     TakeProfit,
     /// Trailing stop triggered.
     TrailingStop,
+    /// Hard stop-loss from entry price triggered.
+    HardStopLoss,
     /// Exceeded max position age.
     AgeExpired,
     /// Manually closed by user.
@@ -252,6 +264,8 @@ pub enum CloseReason {
     CopyTradeExit,
     /// Exit placement failed and sell-back also failed.
     ExitPlacementRollbackFailed,
+    /// Position stagnated: held too long without reaching minimum gain threshold.
+    Stagnation,
 }
 
 // ── Traits ──
@@ -284,6 +298,8 @@ pub trait SwapExecutor: Send + Sync {
     async fn execute_swap(&self, order: &SwapOrder) -> anyhow::Result<SwapResult>;
     /// Get the current USD price of a token.
     async fn price(&self, mint: &str) -> anyhow::Result<f64>;
+    /// Credit balance after a trigger fill (paper mode only; live is a no-op).
+    fn credit_balance(&self, _amount: Decimal) {}
 }
 
 /// Manages on-chain Jupiter Trigger limit orders.
@@ -360,6 +376,7 @@ mod tests {
             signal_score: 0.8,
             discovered_at: 1_700_000_000,
             decimals: 9,
+            buy_pressure_1h: None,
         }
     }
 

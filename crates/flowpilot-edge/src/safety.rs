@@ -11,7 +11,7 @@ use std::sync::Mutex;
 
 use serde::Deserialize;
 use tokio::time::Instant;
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::config::EdgeConfig;
 use crate::types::{EdgeCandidate, SafetyGate, SafetyResult};
@@ -299,10 +299,10 @@ impl EdgeSafetyGate {
             };
 
             if resp.data_confidence.as_deref() == Some("partial") {
-                warn!(
+                info!(
                     mint,
                     degraded_note = resp.degraded_note.as_deref().unwrap_or("unknown"),
-                    "tokensafe returned partial data confidence, rejecting token"
+                    "tokensafe returned partial data confidence (uncertainty penalties already applied to score)"
                 );
             }
 
@@ -326,8 +326,7 @@ impl EdgeSafetyGate {
             let tokensafe_ok = resp.risk_score <= self.config.max_risk_score
                 && can_sell != Some(false)
                 && has_liquidity
-                && authorities_renounced
-                && resp.data_confidence.as_deref() != Some("partial");
+                && authorities_renounced;
 
             // Full endpoint doesn't have token_age_hours at top level; it's in checks.
             (
@@ -350,18 +349,17 @@ impl EdgeSafetyGate {
             };
 
             if resp.data_confidence.as_deref() == Some("partial") {
-                warn!(
+                info!(
                     mint,
                     degraded_note = resp.degraded_note.as_deref().unwrap_or("unknown"),
-                    "tokensafe returned partial data confidence, rejecting token"
+                    "tokensafe returned partial data confidence (uncertainty penalties already applied to score)"
                 );
             }
 
             let tokensafe_ok = resp.risk_score <= self.config.max_risk_score
                 && resp.can_sell != Some(false)
                 && resp.has_liquidity
-                && resp.authorities_renounced
-                && resp.data_confidence.as_deref() != Some("partial");
+                && resp.authorities_renounced;
 
             (
                 tokensafe_ok,
@@ -460,6 +458,8 @@ mod tests {
         EdgeConfig {
             enabled: true,
             scan_interval_secs: 300,
+            fast_tick_secs: 15,
+            telegram_summary_interval_ticks: 20,
             max_positions: 4,
             seed_budget_usd: dec!(100.00),
             compound_profits: true,
@@ -480,10 +480,17 @@ mod tests {
             take_profit_tier2_pct: dec!(80.0),
             take_profit_tier3_pct: dec!(200.0),
             max_position_age_hours: 48,
+            hard_stop_loss_pct: dec!(20.0),
+            daily_summary_hour_utc: 0,
             circuit_breaker_pct: dec!(20.0),
-            max_slippage_bps: 100,
+            slippage_entry_bps: 100,
+            slippage_exit_bps: 200,
+            slippage_emergency_bps: 500,
             min_token_age_hours: 1.0,
-            min_sol_reserve: 0.05,
+            min_sol_reserve: 0.01,
+            gas_topup_enabled: false,
+            est_sol_per_trade: 0.005,
+            gas_topup_runway_trades: 5,
             copy_trade_enabled: false,
             copy_wallets: vec![],
             copy_fixed_amount_usd: dec!(10.0),
@@ -494,6 +501,12 @@ mod tests {
             helius_api_key: None,
             data_dir: "data".to_string(),
             tokensafe_enabled: true,
+            stagnation_exit_after_mins: 120,
+            stagnation_exit_threshold_pct: dec!(5.0),
+            deploy_reserve_pct: dec!(25.0),
+            max_entries_per_scan: 2,
+            compound_loss_pct: dec!(50.0),
+            loss_cooldown_secs: 120,
         }
     }
 
@@ -525,6 +538,7 @@ mod tests {
             signal_score: 0.8,
             discovered_at: 0,
             decimals: 9,
+            buy_pressure_1h: None,
         }
     }
 

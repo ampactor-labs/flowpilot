@@ -1140,6 +1140,12 @@ pub struct EdgeConfig {
     /// Seconds between scanning cycles.
     #[serde(default = "default_edge_scan_interval")]
     pub scan_interval_secs: u64,
+    /// Seconds between fast ticks (price updates, trailing stops, trigger fills).
+    #[serde(default = "default_edge_fast_tick_secs")]
+    pub fast_tick_secs: u64,
+    /// Fast ticks between Telegram portfolio summaries. 0 = disabled.
+    #[serde(default = "default_edge_telegram_summary_ticks")]
+    pub telegram_summary_interval_ticks: u64,
     /// Maximum simultaneous open positions (legacy; prefer target_position_usd + min/max caps).
     #[serde(default = "default_edge_max_positions")]
     pub max_positions: usize,
@@ -1206,14 +1212,26 @@ pub struct EdgeConfig {
     /// Maximum hours to hold a position before force-closing.
     #[serde(default = "default_edge_max_age")]
     pub max_position_age_hours: u64,
+    /// Hard stop-loss: force-sell if price drops this % below entry. 0 = disabled.
+    #[serde(default = "default_edge_hard_stop_loss")]
+    pub hard_stop_loss_pct: Decimal,
+    /// Hour (0-23 UTC) to send daily P&L summary. Set to 255 to disable.
+    #[serde(default = "default_edge_daily_summary_hour")]
+    pub daily_summary_hour_utc: u8,
 
     // ── Risk ──
     /// Circuit breaker: halt new entries at this % portfolio drawdown.
     #[serde(default = "default_edge_circuit_breaker")]
     pub circuit_breaker_pct: Decimal,
-    /// Maximum slippage in basis points.
-    #[serde(default = "default_edge_max_slippage")]
-    pub max_slippage_bps: u16,
+    /// Slippage for normal entries and take-profit exits (bps).
+    #[serde(default = "default_edge_slippage_entry")]
+    pub slippage_entry_bps: u16,
+    /// Slippage for trailing stop and normal exits (bps).
+    #[serde(default = "default_edge_slippage_exit")]
+    pub slippage_exit_bps: u16,
+    /// Slippage for emergency exits: hard stop, age expired, force-sell, gas topup (bps).
+    #[serde(default = "default_edge_slippage_emergency")]
+    pub slippage_emergency_bps: u16,
 
     // ── Copy trading ──
     /// Enable copy trading from smart-money wallets.
@@ -1230,10 +1248,19 @@ pub struct EdgeConfig {
     /// Minimum token age in hours (reject tokens younger than this).
     #[serde(default = "default_edge_min_token_age_hours")]
     pub min_token_age_hours: f64,
-    /// Minimum SOL balance to keep as gas reserve.
-    /// Entries pause when wallet SOL drops below this.
+    /// Absolute floor SOL balance — halt everything if below this.
     #[serde(default = "default_edge_min_sol_reserve")]
     pub min_sol_reserve: f64,
+    /// Enable automatic USDC → SOL gas top-up when balance drops below dynamic threshold.
+    #[serde(default)]
+    pub gas_topup_enabled: bool,
+    /// Estimated SOL cost per swap transaction (base + priority fees).
+    #[serde(default = "default_edge_est_sol_per_trade")]
+    pub est_sol_per_trade: f64,
+    /// Number of trades' worth of SOL to trigger gas topup.
+    /// Topup fires when balance < est_sol_per_trade * this value.
+    #[serde(default = "default_edge_gas_topup_runway")]
+    pub gas_topup_runway_trades: u32,
 
     // ── Mode ──
     /// Paper trading mode (default: true for safety).
@@ -1257,6 +1284,28 @@ pub struct EdgeConfig {
     /// When false, layer 3 of the triple safety gate is bypassed.
     #[serde(default = "default_true")]
     pub tokensafe_enabled: bool,
+
+    // ── Smart exits ──
+    /// Minutes without reaching stagnation_exit_threshold_pct before force-exit. 0 = disabled.
+    #[serde(default = "default_edge_stagnation_after_mins")]
+    pub stagnation_exit_after_mins: u64,
+    /// Minimum P&L% required to avoid stagnation exit.
+    #[serde(default = "default_edge_stagnation_threshold")]
+    pub stagnation_exit_threshold_pct: Decimal,
+
+    // ── Capital deployment ──
+    /// Percentage of effective budget to keep liquid (not deployed). 0 = fully deploy.
+    #[serde(default = "default_edge_deploy_reserve")]
+    pub deploy_reserve_pct: Decimal,
+    /// Maximum new entries per scan cycle.
+    #[serde(default = "default_edge_max_entries_per_scan")]
+    pub max_entries_per_scan: usize,
+    /// Fraction (0–100) of losses absorbed into effective budget. 100 = symmetric, 50 = half.
+    #[serde(default = "default_edge_compound_loss_pct")]
+    pub compound_loss_pct: Decimal,
+    /// Seconds to raise entry bar after a losing exit (loss cooldown).
+    #[serde(default = "default_edge_loss_cooldown_secs")]
+    pub loss_cooldown_secs: u64,
 }
 
 fn default_edge_scan_interval() -> u64 {
@@ -1298,11 +1347,23 @@ fn default_edge_tp3() -> Decimal {
 fn default_edge_max_age() -> u64 {
     48
 }
+fn default_edge_hard_stop_loss() -> Decimal {
+    rust_decimal_macros::dec!(20.0)
+}
+fn default_edge_daily_summary_hour() -> u8 {
+    0
+}
 fn default_edge_circuit_breaker() -> Decimal {
     rust_decimal_macros::dec!(25.0)
 }
-fn default_edge_max_slippage() -> u16 {
-    300
+fn default_edge_slippage_entry() -> u16 {
+    100
+}
+fn default_edge_slippage_exit() -> u16 {
+    200
+}
+fn default_edge_slippage_emergency() -> u16 {
+    500
 }
 fn default_edge_copy_amount() -> Decimal {
     rust_decimal_macros::dec!(5.00)
@@ -1312,6 +1373,12 @@ fn default_edge_tokensafe_url() -> String {
 }
 fn default_edge_data_dir() -> String {
     "data/edge".into()
+}
+fn default_edge_fast_tick_secs() -> u64 {
+    15
+}
+fn default_edge_telegram_summary_ticks() -> u64 {
+    20 // 20 × 15s = 5 min
 }
 fn default_edge_min_position_usd() -> Decimal {
     rust_decimal_macros::dec!(5.00)
@@ -1335,7 +1402,31 @@ fn default_edge_min_token_age_hours() -> f64 {
     1.0
 }
 fn default_edge_min_sol_reserve() -> f64 {
-    0.05
+    0.01
+}
+fn default_edge_est_sol_per_trade() -> f64 {
+    0.005
+}
+fn default_edge_gas_topup_runway() -> u32 {
+    5
+}
+fn default_edge_stagnation_after_mins() -> u64 {
+    120
+}
+fn default_edge_stagnation_threshold() -> Decimal {
+    rust_decimal_macros::dec!(5.0)
+}
+fn default_edge_deploy_reserve() -> Decimal {
+    rust_decimal_macros::dec!(25.0)
+}
+fn default_edge_max_entries_per_scan() -> usize {
+    2
+}
+fn default_edge_compound_loss_pct() -> Decimal {
+    rust_decimal_macros::dec!(50.0)
+}
+fn default_edge_loss_cooldown_secs() -> u64 {
+    120
 }
 
 impl AppConfig {
@@ -1572,9 +1663,19 @@ impl AppConfig {
                     "edge circuit_breaker_pct must be between 0 and 100".into(),
                 ));
             }
-            if edge.max_slippage_bps > 1000 {
+            if edge.slippage_entry_bps > 1000
+                || edge.slippage_exit_bps > 1000
+                || edge.slippage_emergency_bps > 1000
+            {
                 return Err(FlowpilotError::Config(
-                    "edge max_slippage_bps cannot exceed 1000 (10%)".into(),
+                    "edge slippage tiers cannot exceed 1000 (10%)".into(),
+                ));
+            }
+            if edge.slippage_entry_bps > edge.slippage_exit_bps
+                || edge.slippage_exit_bps > edge.slippage_emergency_bps
+            {
+                return Err(FlowpilotError::Config(
+                    "edge slippage must be entry <= exit <= emergency".into(),
                 ));
             }
             // Dynamic sizing validation
@@ -1705,6 +1806,8 @@ mod tests {
             edge: Some(EdgeConfig {
                 enabled: true,
                 scan_interval_secs: 300,
+                fast_tick_secs: 15,
+                telegram_summary_interval_ticks: 20,
                 max_positions: 4,
                 seed_budget_usd: dec!(100.00),
                 compound_profits: true,
@@ -1725,13 +1828,20 @@ mod tests {
                 take_profit_tier2_pct: dec!(80.0),
                 take_profit_tier3_pct: dec!(200.0),
                 max_position_age_hours: 48,
+                hard_stop_loss_pct: dec!(20.0),
+                daily_summary_hour_utc: 0,
                 circuit_breaker_pct: dec!(25.0),
-                max_slippage_bps: 300,
+                slippage_entry_bps: 100,
+                slippage_exit_bps: 200,
+                slippage_emergency_bps: 500,
                 copy_trade_enabled: false,
                 copy_wallets: vec![],
                 copy_fixed_amount_usd: dec!(5.00),
                 min_token_age_hours: 1.0,
-                min_sol_reserve: 0.05,
+                min_sol_reserve: 0.01,
+                gas_topup_enabled: false,
+                est_sol_per_trade: 0.005,
+                gas_topup_runway_trades: 5,
                 paper_mode: true,
                 tokensafe_url: "https://tokensafe.example.com".into(),
                 tokensafe_api_key: None,
@@ -1739,6 +1849,12 @@ mod tests {
                 helius_api_key: None,
                 data_dir: "data/edge".into(),
                 tokensafe_enabled: true,
+                stagnation_exit_after_mins: 120,
+                stagnation_exit_threshold_pct: rust_decimal_macros::dec!(5.0),
+                deploy_reserve_pct: rust_decimal_macros::dec!(25.0),
+                max_entries_per_scan: 2,
+                compound_loss_pct: rust_decimal_macros::dec!(50.0),
+                loss_cooldown_secs: 120,
             }),
         }
     }

@@ -103,7 +103,7 @@ data_dir = "data"
 # copy_fixed_amount_usd = "5.00"
 # tokensafe_url = "https://tokensafe-production.up.railway.app"
 # jupiter_api_key = "${JUP_API_KEY}"
-# helius_api_key = "${HELIUS_API_KEY}"  # Required for copy trading
+# helius_api_key = "..."  # uncomment + set HELIUS_API_KEY env var for copy trading
 # data_dir = "data/edge"
 
 # --- Liquidity Provision (Concentrated LP) Strategy ---

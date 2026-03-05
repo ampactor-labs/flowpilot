@@ -1,8 +1,11 @@
 //! Multi-factor signal scoring for edge candidates.
 //!
-//! Computes a composite score (0.0 - 1.0) based on seven weighted factors:
-//! source quality, momentum, organic score, volume/liquidity ratio,
+//! Computes a composite score (0.0 - 1.0) based on eight weighted factors:
+//! source quality, momentum, organic score, buy pressure, volume/liquidity ratio,
 //! liquidity depth, holder count, and audit cleanliness.
+//!
+//! Scoring curves are peaked (not flat plateaus) to create meaningful spread
+//! between candidates: a "perfect" candidate scores ~0.75–0.80, a mediocre one ~0.45–0.55.
 //!
 //! Anti-chase multipliers penalize parabolic movers to avoid buying tops.
 
@@ -13,6 +16,7 @@ pub fn score_candidate(candidate: &EdgeCandidate) -> f64 {
     let source = source_quality_score(&candidate.source);
     let momentum = momentum_score(candidate);
     let organic = organic_score_factor(candidate.organic_score);
+    let buy_pressure = buy_pressure_score(candidate.buy_pressure_1h);
     let vol_liq = vol_liq_ratio_score(candidate.volume_24h, candidate.liquidity_usd);
     let depth = liquidity_depth_score(candidate.liquidity_usd);
     let holders = holder_count_score(candidate.holder_count);
@@ -22,9 +26,10 @@ pub fn score_candidate(candidate: &EdgeCandidate) -> f64 {
     );
 
     let mut score = source * 0.15
-        + momentum * 0.25
+        + momentum * 0.20
         + organic * 0.20
-        + vol_liq * 0.15
+        + buy_pressure * 0.10
+        + vol_liq * 0.10
         + depth * 0.10
         + holders * 0.05
         + audit * 0.10;
@@ -55,28 +60,33 @@ fn source_quality_score(source: &SignalSource) -> f64 {
     }
 }
 
-/// Momentum: sweet spot is 5-30% 1h change. Penalize very low and very high.
-/// Bonus for multi-timeframe alignment (5m AND 1h both positive).
+/// Momentum: peaked curve peaking at 5–15% 1h change.
+/// <2%: too slow. 5–15%: ideal entry. 15–30%: late to move. >30%: chasing.
+/// Multi-timeframe bonus: +0.1 when both 5m and 1h positive.
 fn momentum_score(candidate: &EdgeCandidate) -> f64 {
     let change_1h = candidate.price_change_1h;
 
     let base = if change_1h < 2.0 {
-        0.3
-    } else if (5.0..=30.0).contains(&change_1h) {
-        1.0
-    } else if change_1h > 50.0 {
-        0.5
+        0.2
     } else if change_1h < 5.0 {
-        // Linear interpolation from 0.3 at 2% to 1.0 at 5%
-        0.3 + (change_1h - 2.0) / 3.0 * 0.7
+        // Linear: 0.2 at 2% to 0.6 at 5%
+        0.2 + (change_1h - 2.0) / 3.0 * 0.4
+    } else if change_1h <= 15.0 {
+        // Linear: 0.6 at 5% to 1.0 at 15%
+        0.6 + (change_1h - 5.0) / 10.0 * 0.4
+    } else if change_1h <= 30.0 {
+        // Linear: 1.0 at 15% to 0.6 at 30%
+        1.0 - (change_1h - 15.0) / 15.0 * 0.4
+    } else if change_1h <= 50.0 {
+        // Linear: 0.6 at 30% to 0.3 at 50%
+        0.6 - (change_1h - 30.0) / 20.0 * 0.3
     } else {
-        // 30% to 50%: linear interpolation from 1.0 to 0.5
-        1.0 - (change_1h - 30.0) / 20.0 * 0.5
+        0.2 // chasing — avoid
     };
 
     // Multi-timeframe alignment bonus: 5m AND 1h both positive
     let bonus = if candidate.price_change_5m > 0.0 && candidate.price_change_1h > 0.0 {
-        0.2
+        0.1
     } else {
         0.0
     };
@@ -84,33 +94,50 @@ fn momentum_score(candidate: &EdgeCandidate) -> f64 {
     (base + bonus).min(1.0)
 }
 
-/// Organic score factor: organic_score / 100, fallback 0.5 if None.
+/// Organic score factor: organic_score / 100, fallback 0.3 if None (unknown = pessimistic).
 fn organic_score_factor(organic_score: Option<f64>) -> f64 {
     match organic_score {
         Some(s) => (s / 100.0).clamp(0.0, 1.0),
-        None => 0.5,
+        None => 0.3,
     }
 }
 
-/// Volume/Liquidity ratio: sweet spot 2-10x = 1.0, <1 = 0.3, >20 = 0.5.
+/// Buy pressure: buy_volume / (buy_volume + sell_volume) for 1h.
+/// >0.65 = strong accumulation, <0.35 = distribution (bearish). None = neutral.
+fn buy_pressure_score(buy_pressure: Option<f64>) -> f64 {
+    match buy_pressure {
+        None => 0.5, // unknown = neutral
+        Some(p) if p >= 0.7 => 1.0,
+        Some(p) if p >= 0.55 => 0.6 + (p - 0.55) / 0.15 * 0.4,
+        Some(p) if p >= 0.45 => 0.5,
+        Some(p) if p >= 0.3 => 0.5 - (0.45 - p) / 0.15 * 0.3,
+        Some(_) => 0.1, // heavy selling — avoid
+    }
+}
+
+/// Volume/Liquidity ratio: peaked at ~3–3.5x. <0.5x = dead. >15x = wash trading.
 fn vol_liq_ratio_score(volume_24h: f64, liquidity_usd: f64) -> f64 {
     if liquidity_usd <= 0.0 {
         return 0.0;
     }
     let ratio = volume_24h / liquidity_usd;
 
-    if ratio < 1.0 {
-        0.3
-    } else if (2.0..=10.0).contains(&ratio) {
-        1.0
-    } else if ratio > 20.0 {
-        0.5
+    if ratio < 0.5 {
+        0.2
     } else if ratio < 2.0 {
-        // Linear interpolation from 0.3 at 1.0 to 1.0 at 2.0
-        0.3 + (ratio - 1.0) * 0.7
+        // 0.5–2x: ramp 0.2→0.7
+        0.2 + (ratio - 0.5) / 1.5 * 0.5
+    } else if ratio <= 3.5 {
+        // 2–3.5x: rise 0.7→1.0
+        0.7 + (ratio - 2.0) / 1.5 * 0.3
+    } else if ratio <= 5.0 {
+        // 3.5–5x: decay 1.0→0.8
+        1.0 - (ratio - 3.5) / 1.5 * 0.2
+    } else if ratio <= 15.0 {
+        // 5–15x: decay 0.8→0.4
+        0.8 - (ratio - 5.0) / 10.0 * 0.4
     } else {
-        // 10 to 20: linear interpolation from 1.0 to 0.5
-        1.0 - (ratio - 10.0) / 10.0 * 0.5
+        0.3 // >15x: wash trading signal
     }
 }
 
@@ -141,13 +168,13 @@ fn holder_count_score(holder_count: Option<u64>) -> f64 {
     }
 }
 
-/// Audit cleanliness: both disabled = 1.0, one missing = 0.5, both active = 0.1.
+/// Audit cleanliness: both disabled = 1.0, one true = 0.7, both active = 0.3, unknown = 0.5.
 fn audit_score(mint_disabled: Option<bool>, freeze_disabled: Option<bool>) -> f64 {
     match (mint_disabled, freeze_disabled) {
         (Some(true), Some(true)) => 1.0,
-        (Some(true), _) | (_, Some(true)) => 0.5,
-        (Some(false), Some(false)) => 0.1,
-        _ => 0.5, // Unknown / None treated as "one missing"
+        (Some(true), _) | (_, Some(true)) => 0.7,
+        (Some(false), Some(false)) => 0.3,
+        _ => 0.5, // Unknown / None treated as neutral
     }
 }
 
@@ -164,7 +191,7 @@ mod tests {
             name: "Symbol".to_string(),
             price_usd: 1.0,
             price_change_5m: 3.0,
-            price_change_1h: 15.0,
+            price_change_1h: 10.0,
             price_change_24h: 40.0,
             volume_24h: 500_000.0,
             liquidity_usd: 100_000.0,
@@ -177,6 +204,7 @@ mod tests {
             signal_score: 0.0,
             discovered_at: 0,
             decimals: 9,
+            buy_pressure_1h: Some(0.65),
         }
     }
 
@@ -200,75 +228,97 @@ mod tests {
     // ─── Momentum ───
 
     #[test]
-    fn momentum_sweet_spot_5_to_30() {
-        // In sweet spot: both 5m and 1h positive means +0.2 bonus, capped at 1.0
+    fn momentum_sweet_spot_5_to_15() {
         let mut c = base_candidate();
 
-        // Inside 5-30% sweet spot: score should be 1.0 before bonus
-        c.price_change_1h = 20.0;
-        c.price_change_5m = 5.0; // positive -> bonus applies
-        let score = momentum_score(&c);
-        assert_eq!(score, 1.0, "sweet spot should yield 1.0 (bonus capped)");
+        // Peak at 15%: base=1.0
+        c.price_change_1h = 15.0;
+        c.price_change_5m = 5.0; // positive -> +0.1 bonus, capped at 1.0
+        let score_peak = momentum_score(&c);
+        assert!(
+            (score_peak - 1.0).abs() < 1e-9,
+            "peak at 15% should yield 1.0, got {score_peak}"
+        );
 
-        // Below 2% -> 0.3 base; bonus still applies if 5m positive
+        // At 10% (in sweet spot): base=0.8, +0.1 bonus = 0.9
+        c.price_change_1h = 10.0;
+        c.price_change_5m = 5.0;
+        let score_sweet = momentum_score(&c);
+        assert!(
+            (score_sweet - 0.9).abs() < 1e-9,
+            "at 10% with bonus should be 0.9, got {score_sweet}"
+        );
+
+        // Below 2%: base=0.2, bonus applies if 5m positive
         c.price_change_1h = 1.0;
         c.price_change_5m = 1.0;
         let score_low = momentum_score(&c);
         assert!(
-            score_low < 0.55,
-            "below 2% 1h should score below 0.55, got {score_low}"
+            score_low < 0.35,
+            "below 2% 1h should score below 0.35, got {score_low}"
         );
 
-        // Above 50% -> 0.5 base; with positive 5m bonus capped at 1.0
+        // Above 50%: base=0.2, +0.1 bonus = 0.3
         c.price_change_1h = 60.0;
         c.price_change_5m = 5.0;
         let score_high = momentum_score(&c);
-        // 0.5 + 0.2 = 0.7 (not capped)
         assert!(
-            (score_high - 0.7).abs() < 1e-9,
-            "above 50% with positive 5m should be 0.7, got {score_high}"
+            (score_high - 0.3).abs() < 1e-9,
+            "above 50% with positive 5m should be 0.3, got {score_high}"
         );
 
-        // Above 50% with negative 5m -> 0.5 (no bonus)
+        // Above 50% with negative 5m: base=0.2
         c.price_change_5m = -1.0;
         let score_no_bonus = momentum_score(&c);
         assert!(
-            (score_no_bonus - 0.5).abs() < 1e-9,
-            "above 50% with negative 5m should be 0.5, got {score_no_bonus}"
+            (score_no_bonus - 0.2).abs() < 1e-9,
+            "above 50% with negative 5m should be 0.2, got {score_no_bonus}"
+        );
+
+        // At 30% (late to move): base=0.6
+        c.price_change_1h = 30.0;
+        c.price_change_5m = -1.0; // no bonus
+        let score_30 = momentum_score(&c);
+        assert!(
+            (score_30 - 0.6).abs() < 1e-9,
+            "at 30% without bonus should be 0.6, got {score_30}"
         );
     }
 
     #[test]
     fn multi_timeframe_bonus() {
         let mut c = base_candidate();
-        // 5m AND 1h both positive -> +0.2 bonus
-        c.price_change_1h = 10.0; // in sweet spot (base=1.0) -> capped at 1.0
+        // At 10%: base=0.8; with both positive -> +0.1 = 0.9
+        c.price_change_1h = 10.0;
         c.price_change_5m = 2.0;
         let score_both_positive = momentum_score(&c);
-        assert_eq!(score_both_positive, 1.0);
-
-        // Only 1h positive, 5m negative -> no bonus
-        c.price_change_5m = -1.0;
-        let score_no_bonus = momentum_score(&c);
-        assert_eq!(
-            score_no_bonus, 1.0,
-            "in sweet spot without bonus still 1.0 base"
+        assert!(
+            (score_both_positive - 0.9).abs() < 1e-9,
+            "10% + bonus should be 0.9, got {score_both_positive}"
         );
 
-        // Use a value below sweet spot so bonus makes a visible difference
-        c.price_change_1h = 1.0; // base = 0.3
+        // Same but 5m negative -> no bonus, base=0.8
+        c.price_change_5m = -1.0;
+        let score_no_bonus = momentum_score(&c);
+        assert!(
+            (score_no_bonus - 0.8).abs() < 1e-9,
+            "10% without bonus should be 0.8, got {score_no_bonus}"
+        );
+
+        // Use 1% (below 2%) so bonus makes a visible difference
+        c.price_change_1h = 1.0; // base = 0.2
         c.price_change_5m = 1.0; // positive
         let with_bonus = momentum_score(&c);
-        // 0.3 + 0.2 = 0.5
+        // 0.2 + 0.1 = 0.3
         assert!(
-            (with_bonus - 0.5).abs() < 1e-9,
-            "bonus should add 0.2, got {with_bonus}"
+            (with_bonus - 0.3).abs() < 1e-9,
+            "bonus should add 0.1, got {with_bonus}"
         );
 
         c.price_change_5m = -1.0; // negative
         let without_bonus = momentum_score(&c);
         assert!(
-            (without_bonus - 0.3).abs() < 1e-9,
+            (without_bonus - 0.2).abs() < 1e-9,
             "no bonus, got {without_bonus}"
         );
     }
@@ -276,26 +326,62 @@ mod tests {
     // ─── Organic score ───
 
     #[test]
-    fn organic_none_fallback_half() {
-        assert_eq!(organic_score_factor(None), 0.5);
+    fn organic_none_fallback_pessimistic() {
+        assert_eq!(organic_score_factor(None), 0.3);
         assert!((organic_score_factor(Some(100.0)) - 1.0).abs() < 1e-9);
         assert!((organic_score_factor(Some(0.0)) - 0.0).abs() < 1e-9);
         assert!((organic_score_factor(Some(50.0)) - 0.5).abs() < 1e-9);
     }
 
+    // ─── Buy pressure ───
+
+    #[test]
+    fn buy_pressure_score_thresholds() {
+        // None = neutral 0.5
+        assert_eq!(buy_pressure_score(None), 0.5);
+        // Strong accumulation
+        assert_eq!(buy_pressure_score(Some(0.7)), 1.0);
+        assert_eq!(buy_pressure_score(Some(0.9)), 1.0);
+        // Heavy selling
+        assert_eq!(buy_pressure_score(Some(0.2)), 0.1);
+        assert_eq!(buy_pressure_score(Some(0.0)), 0.1);
+        // Neutral zone
+        assert_eq!(buy_pressure_score(Some(0.5)), 0.5);
+        // Ramping zone (0.55–0.7): at 0.55 = 0.6
+        let score_ramp = buy_pressure_score(Some(0.55));
+        assert!(
+            (score_ramp - 0.6).abs() < 1e-9,
+            "at 0.55 should be 0.6, got {score_ramp}"
+        );
+    }
+
     // ─── Vol/Liq ratio ───
 
     #[test]
-    fn vol_liq_ratio_sweet_spot() {
-        // 2-10x is 1.0
-        assert_eq!(vol_liq_ratio_score(200.0, 100.0), 1.0); // ratio = 2.0
-        assert_eq!(vol_liq_ratio_score(1000.0, 100.0), 1.0); // ratio = 10.0
+    fn vol_liq_ratio_peaked_curve() {
+        // Peak: ~3-3.5x range
+        let peak = vol_liq_ratio_score(350.0, 100.0); // ratio = 3.5 -> 1.0
+        assert!((peak - 1.0).abs() < 1e-9, "3.5x should be 1.0, got {peak}");
 
-        // < 1x -> 0.3
-        assert_eq!(vol_liq_ratio_score(50.0, 100.0), 0.3); // ratio = 0.5
+        // At 2.0x (entering peak zone): 0.7
+        let at_2x = vol_liq_ratio_score(200.0, 100.0);
+        assert!(
+            (at_2x - 0.7).abs() < 1e-9,
+            "2.0x should be 0.7, got {at_2x}"
+        );
 
-        // > 20x -> 0.5
-        assert_eq!(vol_liq_ratio_score(2100.0, 100.0), 0.5); // ratio = 21
+        // At 10x (5–15x decay zone): 0.8 - (10-5)/10*0.4 = 0.6
+        let at_10x = vol_liq_ratio_score(1000.0, 100.0);
+        assert!(
+            (at_10x - 0.6).abs() < 1e-9,
+            "10x should be 0.6, got {at_10x}"
+        );
+
+        // < 0.5x: 0.2
+        assert_eq!(vol_liq_ratio_score(40.0, 100.0), 0.2); // ratio = 0.4
+
+        // > 15x: 0.3 (wash trading)
+        assert_eq!(vol_liq_ratio_score(2100.0, 100.0), 0.3); // ratio = 21
     }
 
     #[test]
@@ -353,12 +439,12 @@ mod tests {
     #[test]
     fn audit_both_disabled_max_score() {
         assert_eq!(audit_score(Some(true), Some(true)), 1.0);
-        assert_eq!(audit_score(Some(false), Some(false)), 0.1);
-        // One missing -> 0.5
+        assert_eq!(audit_score(Some(false), Some(false)), 0.3); // was 0.1
+        // Unknown / None -> 0.5
         assert_eq!(audit_score(None, None), 0.5);
-        // One true -> 0.5
-        assert_eq!(audit_score(Some(true), Some(false)), 0.5);
-        assert_eq!(audit_score(Some(false), Some(true)), 0.5);
+        // One true -> 0.7 (was 0.5)
+        assert_eq!(audit_score(Some(true), Some(false)), 0.7);
+        assert_eq!(audit_score(Some(false), Some(true)), 0.7);
     }
 
     // ─── Anti-chase multipliers ───
@@ -369,9 +455,6 @@ mod tests {
         c.price_change_1h = 101.0; // triggers 0.2x multiplier
 
         let score = score_candidate(&c);
-        // Score should be well below what it would be without the penalty
-        // Without penalty: roughly 0.15*0.8 + 0.25*(0.5+0.2) + 0.20*0.7 + 0.15*1.0 + 0.10*1.0 + 0.05*0.8 + 0.10*1.0 ~= 0.6625
-        // With 0.2x penalty: ~0.1325
         assert!(
             score < 0.25,
             "1h > 100% should apply 0.2x penalty, score={score}"
@@ -434,11 +517,12 @@ mod tests {
             wallet_label: "y".to_string(),
         };
         c.organic_score = Some(100.0);
+        c.buy_pressure_1h = Some(0.8);
         c.holder_count = Some(100_000);
         c.audit_mint_disabled = Some(true);
         c.audit_freeze_disabled = Some(true);
-        c.volume_24h = 500_000.0;
-        c.liquidity_usd = 100_000.0;
+        c.volume_24h = 300_000.0;
+        c.liquidity_usd = 100_000.0; // ratio 3x -> near peak
         let score_high = score_candidate(&c);
         assert!(
             (0.0..=1.0).contains(&score_high),

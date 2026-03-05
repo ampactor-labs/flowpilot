@@ -153,7 +153,7 @@ impl SwapExecutor for EdgeExecutor {
         let base = self.jupiter_base_url();
 
         // Step 1: Get unsigned transaction from Jupiter Ultra.
-        let slippage = order.slippage_bps.unwrap_or(self.config.max_slippage_bps);
+        let slippage = order.slippage_bps.unwrap_or(self.config.slippage_exit_bps);
         let url = format!(
             "{}/ultra/v1/order?inputMint={}&outputMint={}&amount={}&taker={}&slippageBps={}",
             base,

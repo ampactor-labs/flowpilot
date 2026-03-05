@@ -108,6 +108,17 @@ pub enum Command {
         db: String,
     },
 
+    /// Reset strategy state (clear positions and start fresh)
+    Reset {
+        /// Which strategy to reset
+        #[arg(short, long)]
+        strategy: StrategyChoice,
+
+        /// Path to TOML config file (to find data_dir)
+        #[arg(short, long, default_value = "config/default.toml")]
+        config: String,
+    },
+
     /// Generate tax report for a given year
     TaxReport {
         /// Tax year to generate report for

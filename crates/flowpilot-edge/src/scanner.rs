@@ -204,6 +204,13 @@ impl EdgeScanner {
             .map(|s| s.buy_volume.unwrap_or(0.0) + s.sell_volume.unwrap_or(0.0))
             .unwrap_or(0.0);
 
+        let buy_pressure_1h = t.stats_1h.as_ref().and_then(|s| {
+            let buy = s.buy_volume.unwrap_or(0.0);
+            let sell = s.sell_volume.unwrap_or(0.0);
+            let total = buy + sell;
+            if total > 0.0 { Some(buy / total) } else { None }
+        });
+
         let price_change_5m = t
             .stats_5m
             .as_ref()
@@ -239,6 +246,7 @@ impl EdgeScanner {
             signal_score: 0.0,
             discovered_at: now,
             decimals: t.decimals.unwrap_or(9),
+            buy_pressure_1h,
         }
     }
 
@@ -380,6 +388,7 @@ impl EdgeScanner {
                     signal_score: 0.0,
                     discovered_at: now,
                     decimals: 9, // DexScreener doesn't provide decimals
+                    buy_pressure_1h: None, // DexScreener doesn't provide buy/sell split
                 });
             }
         }

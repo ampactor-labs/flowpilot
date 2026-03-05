@@ -195,6 +195,7 @@ impl AlphaStrategy {
                     amount_lamports,
                     slippage_bps: Some(100),
                     output_decimals: Some(candidate.decimals),
+                    pool_liquidity_usd: None,
                 };
 
                 let result = self.executor.execute_swap(&order).await?;
@@ -326,6 +327,7 @@ impl AlphaStrategy {
                 amount_lamports: raw_amount,
                 slippage_bps: Some(200),
                 output_decimals: Some(6),
+                pool_liquidity_usd: None,
             };
 
             match self.executor.execute_swap(&order).await {

@@ -65,6 +65,12 @@ impl PaperExecutor {
 
 #[async_trait::async_trait]
 impl SwapExecutor for PaperExecutor {
+    fn credit_balance(&self, amount: Decimal) {
+        let mut balance = self.balance_usdc.lock().unwrap_or_else(|e| e.into_inner());
+        *balance += amount;
+        debug!(balance_usdc = %*balance, credited = %amount, "paper balance credited from trigger fill");
+    }
+
     async fn execute_swap(&self, order: &SwapOrder) -> anyhow::Result<SwapResult> {
         // Get real prices for input and output mints.
         let input_price = self.price(&order.input_mint).await?;
@@ -72,8 +78,19 @@ impl SwapExecutor for PaperExecutor {
 
         let in_amount_dec = Decimal::from(order.amount_lamports);
 
-        // Simulate fill with 0.3% slippage.
-        let slippage_factor = Decimal::new(997, 3); // 0.997
+        // Simulate fill with liquidity-aware slippage.
+        // Model: constant-product AMM impact + 0.25% Jupiter base fee.
+        // Falls back to 0.3% if pool_liquidity_usd is not provided.
+        let slippage_pct = if let Some(pool_liq) = order.pool_liquidity_usd {
+            let in_usd_est = in_amount_dec.to_f64().unwrap_or(0.0)
+                / if order.input_mint.len() > 10 { 1_000_000.0 } else { 1.0 };
+            let impact_pct = in_usd_est / (2.0 * pool_liq) * 100.0;
+            (0.25 + impact_pct).clamp(0.1, 15.0)
+        } else {
+            0.3
+        };
+        let slippage_factor =
+            Decimal::try_from(1.0 - slippage_pct / 100.0).unwrap_or(Decimal::new(997, 3));
 
         let out_decimals = order.output_decimals.unwrap_or(9);
 
@@ -406,6 +423,8 @@ mod tests {
         EdgeConfig {
             enabled: true,
             scan_interval_secs: 300,
+            fast_tick_secs: 15,
+            telegram_summary_interval_ticks: 20,
             max_positions: 4,
             seed_budget_usd: budget,
             compound_profits: true,
@@ -426,10 +445,17 @@ mod tests {
             take_profit_tier2_pct: dec!(80.0),
             take_profit_tier3_pct: dec!(200.0),
             max_position_age_hours: 48,
+            hard_stop_loss_pct: dec!(20.0),
+            daily_summary_hour_utc: 0,
             circuit_breaker_pct: dec!(20.0),
-            max_slippage_bps: 100,
+            slippage_entry_bps: 100,
+            slippage_exit_bps: 200,
+            slippage_emergency_bps: 500,
             min_token_age_hours: 1.0,
-            min_sol_reserve: 0.05,
+            min_sol_reserve: 0.01,
+            gas_topup_enabled: false,
+            est_sol_per_trade: 0.005,
+            gas_topup_runway_trades: 5,
             copy_trade_enabled: false,
             copy_wallets: vec![],
             copy_fixed_amount_usd: dec!(10.0),
@@ -440,6 +466,12 @@ mod tests {
             helius_api_key: None,
             data_dir: "data".to_string(),
             tokensafe_enabled: true,
+            stagnation_exit_after_mins: 120,
+            stagnation_exit_threshold_pct: dec!(5.0),
+            deploy_reserve_pct: dec!(25.0),
+            max_entries_per_scan: 2,
+            compound_loss_pct: dec!(50.0),
+            loss_cooldown_secs: 120,
         }
     }
 

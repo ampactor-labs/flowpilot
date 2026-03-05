@@ -8,7 +8,7 @@ use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::config::EdgeConfig;
 use crate::types::{
@@ -150,11 +150,28 @@ impl EdgePositionManager {
         {
             order.status = TriggerOrderStatus::Filled;
             tier = order.tier.clone();
-            amount_sold = Decimal::from(order.amount);
+            let divisor = Decimal::from(10u64.pow(pos.token_decimals as u32));
+            amount_sold = Decimal::from(order.amount) / divisor;
         }
 
         // Record partial exit
         if let Some(tier) = tier {
+            // Guard: skip if position already fully exited
+            if pos.remaining_tokens <= Decimal::ZERO {
+                warn!(
+                    position = %pos.id,
+                    symbol = %pos.symbol,
+                    order = %order_id,
+                    "trigger fill skipped — no remaining tokens (position already closed)"
+                );
+                return;
+            }
+
+            // Clamp to remaining (handles rounding edge cases)
+            if amount_sold > pos.remaining_tokens {
+                amount_sold = pos.remaining_tokens;
+            }
+
             pos.remaining_tokens -= amount_sold;
             pos.partial_exits.push(PartialExit {
                 tier: tier.clone(),
@@ -177,6 +194,12 @@ impl EdgePositionManager {
             // Check if all tokens are sold
             if pos.remaining_tokens <= Decimal::ZERO {
                 pos.status = PositionStatus::Closed(CloseReason::TakeProfit);
+                // Cancel any remaining open trigger orders (e.g. trailing stop after TP fills all)
+                for o in &mut pos.trigger_orders {
+                    if o.status == TriggerOrderStatus::Open {
+                        o.status = TriggerOrderStatus::Cancelled;
+                    }
+                }
             } else {
                 pos.status = PositionStatus::PartiallyExited;
             }
@@ -285,10 +308,16 @@ impl EdgePositionManager {
     }
 
     /// Total USD currently invested in open positions.
+    ///
+    /// Subtracts partial exit proceeds so that money recovered from TP fills is
+    /// immediately available for new entries, not locked until full close.
     pub fn total_invested(&self) -> Decimal {
         self.open_positions()
             .iter()
-            .map(|p| p.entry_amount_usd)
+            .map(|p| {
+                let exits: Decimal = p.partial_exits.iter().map(|e| e.usd_received).sum();
+                (p.entry_amount_usd - exits).max(Decimal::ZERO)
+            })
             .sum()
     }
 
@@ -314,10 +343,17 @@ impl EdgePositionManager {
     }
 
     /// Effective budget: base budget + realized profits (if compounding enabled).
-    /// Floored at zero to prevent negative budgets.
+    /// Asymmetric: gains compound 100%, losses are absorbed at compound_loss_pct%.
+    /// Floored at min_position_usd to keep the bot tradeable after a drawdown.
     pub fn effective_budget(&self) -> Decimal {
         if self.config.compound_profits {
-            (self.config.seed_budget_usd + self.realized_pnl()).max(Decimal::ZERO)
+            let pnl = self.realized_pnl();
+            if pnl >= Decimal::ZERO {
+                (self.config.seed_budget_usd + pnl).max(Decimal::ZERO)
+            } else {
+                let loss_factor = self.config.compound_loss_pct / dec!(100);
+                (self.config.seed_budget_usd + pnl * loss_factor).max(self.config.min_position_usd)
+            }
         } else {
             self.config.seed_budget_usd
         }
@@ -337,12 +373,13 @@ impl EdgePositionManager {
         }
     }
 
-    /// Calculate position size for a new entry with bounds and liquidity cap.
+    /// Calculate position size for a new entry with conviction weighting, bounds, and liquidity cap.
     /// Returns 0 if size would be below minimum (skip this entry).
     pub fn calculate_position_size(
         &self,
         available_usdc: Decimal,
         pool_liquidity_usd: Option<Decimal>,
+        signal_score: f64,
     ) -> Decimal {
         let max_positions = self.dynamic_max_positions();
         let remaining_slots = max_positions.saturating_sub(self.open_count());
@@ -350,7 +387,11 @@ impl EdgePositionManager {
             return Decimal::ZERO;
         }
 
-        let mut size = available_usdc / Decimal::from(remaining_slots as u64);
+        let base_size = available_usdc / Decimal::from(remaining_slots as u64);
+
+        // Conviction multiplier: 0.5x at score=0.3, 1.0x at score=0.6, 1.5x at score=0.9+
+        let conviction = (0.5 + (signal_score - 0.3) / 0.6).clamp(0.5, 1.5);
+        let mut size = base_size * Decimal::try_from(conviction).unwrap_or(Decimal::ONE);
 
         // Cap at max_position_usd
         if size > self.config.max_position_usd {
@@ -532,6 +573,8 @@ mod tests {
         EdgeConfig {
             enabled: true,
             scan_interval_secs: 300,
+            fast_tick_secs: 15,
+            telegram_summary_interval_ticks: 20,
             max_positions,
             seed_budget_usd: dec!(100.00),
             compound_profits: true,
@@ -552,10 +595,17 @@ mod tests {
             take_profit_tier2_pct: dec!(80.0),
             take_profit_tier3_pct: dec!(200.0),
             max_position_age_hours: 48,
+            hard_stop_loss_pct: dec!(20.0),
+            daily_summary_hour_utc: 0,
             circuit_breaker_pct: dec!(20.0),
-            max_slippage_bps: 100,
+            slippage_entry_bps: 100,
+            slippage_exit_bps: 200,
+            slippage_emergency_bps: 500,
             min_token_age_hours: 1.0,
-            min_sol_reserve: 0.05,
+            min_sol_reserve: 0.01,
+            gas_topup_enabled: false,
+            est_sol_per_trade: 0.005,
+            gas_topup_runway_trades: 5,
             copy_trade_enabled: false,
             copy_wallets: vec![],
             copy_fixed_amount_usd: dec!(10.0),
@@ -566,6 +616,12 @@ mod tests {
             helius_api_key: None,
             data_dir: tmp_dir.path().to_str().unwrap().to_string(),
             tokensafe_enabled: true,
+            stagnation_exit_after_mins: 120,
+            stagnation_exit_threshold_pct: dec!(5.0),
+            deploy_reserve_pct: dec!(25.0),
+            max_entries_per_scan: 2,
+            compound_loss_pct: dec!(50.0),
+            loss_cooldown_secs: 120,
         }
     }
 
@@ -613,8 +669,8 @@ mod tests {
         let mut mgr = EdgePositionManager::new(make_config(4, &tmp));
 
         let orders = vec![
-            make_trigger_order("ORD-1", ExitTier::TakeProfit1, 330, dec!(1.50)),
-            make_trigger_order("ORD-2", ExitTier::TrailingStop, 1000, dec!(0.85)),
+            make_trigger_order("ORD-1", ExitTier::TakeProfit1, 330_000_000_000, dec!(1.50)),
+            make_trigger_order("ORD-2", ExitTier::TrailingStop, 1_000_000_000_000, dec!(0.85)),
         ];
         let pos = mgr.open_position(new_pos(
             "MINT-A",
@@ -663,7 +719,7 @@ mod tests {
             pos_mut.trigger_orders.push(make_trigger_order(
                 "ORD-X",
                 ExitTier::TakeProfit1,
-                333,
+                333_000_000_000,
                 dec!(1.50),
             ));
         }
@@ -681,6 +737,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let mut mgr = EdgePositionManager::new(make_config(4, &tmp));
 
+        // 333 tokens × 10^9 = 333_000_000_000 raw lamports
         let pos = mgr.open_position(new_pos(
             "MINT-C",
             "TKN",
@@ -690,7 +747,7 @@ mod tests {
             vec![make_trigger_order(
                 "ORD-1",
                 ExitTier::TakeProfit1,
-                333,
+                333_000_000_000,
                 dec!(1.50),
             )],
             9,
@@ -713,6 +770,7 @@ mod tests {
         let mut mgr = EdgePositionManager::new(make_config(4, &tmp));
 
         // Position with token_amount = 1000, single order selling all 1000
+        // 1000 tokens × 10^9 = 1_000_000_000_000 raw lamports
         let pos = mgr.open_position(new_pos(
             "MINT-D",
             "TKN",
@@ -722,7 +780,7 @@ mod tests {
             vec![make_trigger_order(
                 "ORD-FINAL",
                 ExitTier::TakeProfit3,
-                1000,
+                1_000_000_000_000,
                 dec!(3.00),
             )],
             9,
@@ -755,7 +813,7 @@ mod tests {
             vec![make_trigger_order(
                 "STOP-1",
                 ExitTier::TrailingStop,
-                1000,
+                1_000_000_000_000,
                 dec!(1.50),
             )],
             9,
@@ -794,7 +852,7 @@ mod tests {
             vec![make_trigger_order(
                 "STOP-2",
                 ExitTier::TrailingStop,
-                1000,
+                1_000_000_000_000,
                 dec!(0.85),
             )],
             9,
@@ -819,7 +877,7 @@ mod tests {
         let mgr = EdgePositionManager::new(make_config(4, &tmp));
 
         // No open positions: 4 slots, $100 available -> $25 each
-        let size = mgr.calculate_position_size(dec!(100.00), None);
+        let size = mgr.calculate_position_size(dec!(100.00), None, 0.6);
         assert_eq!(size, dec!(25.00));
     }
 
@@ -833,7 +891,7 @@ mod tests {
         mgr.open_position(new_pos("MINT-G2", "T2", dec!(1.0), dec!(50.0), dec!(50), vec![], 9));
 
         assert_eq!(mgr.open_count(), 2);
-        let size = mgr.calculate_position_size(dec!(100.00), None);
+        let size = mgr.calculate_position_size(dec!(100.00), None, 0.6);
         assert_eq!(size, Decimal::ZERO);
     }
 
@@ -915,7 +973,7 @@ mod tests {
         let mgr = EdgePositionManager::new(config);
 
         // 4 slots, $1000 available → $250 each, but capped at $50
-        let size = mgr.calculate_position_size(dec!(1000.00), None);
+        let size = mgr.calculate_position_size(dec!(1000.00), None, 0.6);
         assert_eq!(size, dec!(50.00));
     }
 
@@ -928,7 +986,7 @@ mod tests {
 
         // 4 slots, $100 available → $25 each
         // But pool liquidity is $500, 2% = $10 → capped at $10
-        let size = mgr.calculate_position_size(dec!(100.00), Some(dec!(500.00)));
+        let size = mgr.calculate_position_size(dec!(100.00), Some(dec!(500.00)), 0.6);
         assert_eq!(size, dec!(10.00));
     }
 
@@ -940,7 +998,7 @@ mod tests {
         let mgr = EdgePositionManager::new(config);
 
         // 4 slots, $10 available → $2.50 each, below $5 min → zero
-        let size = mgr.calculate_position_size(dec!(10.00), None);
+        let size = mgr.calculate_position_size(dec!(10.00), None, 0.6);
         assert_eq!(size, Decimal::ZERO);
     }
 
@@ -953,6 +1011,7 @@ mod tests {
         let mut mgr = EdgePositionManager::new(config);
 
         // Open and close a profitable position
+        // 50 tokens × 10^9 = 50_000_000_000 raw lamports
         let pos = mgr.open_position(new_pos(
             "PROFIT",
             "P",
@@ -962,7 +1021,7 @@ mod tests {
             vec![make_trigger_order(
                 "ORD-P",
                 ExitTier::TakeProfit1,
-                50,
+                50_000_000_000,
                 dec!(2.0),
             )],
             9,
@@ -975,14 +1034,16 @@ mod tests {
     }
 
     #[test]
-    fn compounding_losses_decrease_budget_floored_at_zero() {
+    fn compounding_losses_absorbed_asymmetrically() {
         let tmp = TempDir::new().unwrap();
         let mut config = make_config(4, &tmp);
         config.seed_budget_usd = dec!(20.00);
         config.compound_profits = true;
+        config.compound_loss_pct = dec!(50.0); // 50% of losses absorbed
         let mut mgr = EdgePositionManager::new(config);
 
         // Open and close a losing position
+        // 20 tokens × 10^9 = 20_000_000_000 raw lamports
         let pos = mgr.open_position(new_pos(
             "LOSS",
             "L",
@@ -992,16 +1053,17 @@ mod tests {
             vec![make_trigger_order(
                 "ORD-L",
                 ExitTier::TrailingStop,
-                20,
+                20_000_000_000,
                 dec!(0.1),
             )],
             9,
         ));
-        // Sell at $2 (90% loss on $20 entry)
+        // Sell at $2 (90% loss on $20 entry → pnl = -$18)
         mgr.record_trigger_fill(&pos.id, "ORD-L", dec!(2.0), "SIG".to_string());
 
         assert_eq!(mgr.realized_pnl(), dec!(-18.0)); // $2 - $20 = -$18
-        assert_eq!(mgr.effective_budget(), dec!(2.0)); // $20 - $18 = $2
+        // Asymmetric: $20 + (-$18 × 0.50) = $20 - $9 = $11
+        assert_eq!(mgr.effective_budget(), dec!(11.0));
     }
 
     #[test]
@@ -1013,6 +1075,7 @@ mod tests {
         let mut mgr = EdgePositionManager::new(config);
 
         // Same profitable position
+        // 50 tokens × 10^9 = 50_000_000_000 raw lamports
         let pos = mgr.open_position(new_pos(
             "PROFIT2",
             "P2",
@@ -1022,7 +1085,7 @@ mod tests {
             vec![make_trigger_order(
                 "ORD-P2",
                 ExitTier::TakeProfit1,
-                50,
+                50_000_000_000,
                 dec!(2.0),
             )],
             9,
@@ -1114,6 +1177,42 @@ mod tests {
         // < $5 → stop_only
         assert_eq!(mgr.exit_mode(dec!(4.99)), "stop_only");
         assert_eq!(mgr.exit_mode(dec!(1.00)), "stop_only");
+    }
+
+    #[test]
+    fn record_trigger_fill_converts_raw_to_decimal() {
+        let tmp = TempDir::new().unwrap();
+        let mut mgr = EdgePositionManager::new(make_config(4, &tmp));
+
+        // Position with 1000 tokens (decimal), token_decimals=9
+        // Trigger order amount is in raw lamports: 330 tokens × 10^9 = 330_000_000_000
+        let raw_amount: u64 = 330_000_000_000;
+        let pos = mgr.open_position(new_pos(
+            "MINT-RAW",
+            "RAW",
+            dec!(0.001),
+            dec!(100.00),
+            dec!(1000),
+            vec![make_trigger_order(
+                "ORD-RAW",
+                ExitTier::TakeProfit1,
+                raw_amount,
+                dec!(0.0015),
+            )],
+            9,
+        ));
+        let id = pos.id.clone();
+
+        mgr.record_trigger_fill(&id, "ORD-RAW", dec!(495.00), "SIG-RAW".to_string());
+
+        let p = mgr.open_positions();
+        let pos = p.iter().find(|p| p.id == id).unwrap();
+        // remaining_tokens should be 1000 - 330 = 670 (not 1000 - 330_000_000_000)
+        assert_eq!(pos.remaining_tokens, dec!(670));
+        assert!(
+            pos.remaining_tokens > Decimal::ZERO,
+            "remaining_tokens must not go negative"
+        );
     }
 
     // ── Duplicate mint guard test ──

@@ -13,7 +13,7 @@ use rust_decimal::Decimal;
 use tokio::sync::RwLock;
 use tracing_subscriber::{EnvFilter, fmt};
 
-use cli::{Cli, Command, LpSubcommand};
+use cli::{Cli, Command, LpSubcommand, StrategyChoice};
 use flowpilot_core::config::AppConfig;
 use flowpilot_core::types::Portfolio;
 use orchestrator::Orchestrator;
@@ -199,6 +199,11 @@ async fn main() -> anyhow::Result<()> {
         } => {
             fmt().with_target(false).with_ansi(true).init();
             run_tax_report(&db, year, &method, &output)?;
+        }
+
+        Command::Reset { strategy, config } => {
+            fmt().with_target(false).with_ansi(true).init();
+            run_reset(strategy, &config)?;
         }
     }
 
@@ -582,6 +587,45 @@ fn run_metrics(db_path: &str, strategy_filter: Option<&str>) -> anyhow::Result<(
             first_trade.timestamp.format("%Y-%m-%d"),
             last_trade.timestamp.format("%Y-%m-%d")
         );
+    }
+
+    Ok(())
+}
+
+/// Reset strategy state by deleting the positions file.
+fn run_reset(strategy: StrategyChoice, config_path: &str) -> anyhow::Result<()> {
+    let app_config = AppConfig::load(config_path)?;
+
+    match strategy {
+        StrategyChoice::Edge => {
+            let edge_cfg = app_config
+                .edge
+                .ok_or_else(|| anyhow::anyhow!("no [edge] section in config {}", config_path))?;
+            let positions_file =
+                std::path::Path::new(&edge_cfg.data_dir).join("edge_positions.json");
+
+            if positions_file.exists() {
+                // Count positions before deleting so we can report
+                let contents = std::fs::read_to_string(&positions_file).unwrap_or_default();
+                let count = contents.matches("\"id\"").count();
+                std::fs::remove_file(&positions_file).map_err(|e| {
+                    anyhow::anyhow!("failed to delete {}: {}", positions_file.display(), e)
+                })?;
+                println!(
+                    "Reset edge strategy — deleted {} position(s) from {}",
+                    count,
+                    positions_file.display()
+                );
+            } else {
+                println!(
+                    "Nothing to reset — {} does not exist",
+                    positions_file.display()
+                );
+            }
+        }
+        other => {
+            anyhow::bail!("reset not implemented for strategy {:?}", other);
+        }
     }
 
     Ok(())

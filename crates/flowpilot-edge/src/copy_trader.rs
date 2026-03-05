@@ -124,6 +124,7 @@ impl CopyTrader {
                                 signal_score: 0.0,
                                 discovered_at: now,
                                 decimals: 9,
+                                buy_pressure_1h: None,
                             });
 
                             info!(
