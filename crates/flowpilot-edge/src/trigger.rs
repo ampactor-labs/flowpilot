@@ -1,12 +1,25 @@
-//! Jupiter Trigger API client for on-chain limit orders.
+//! Jupiter Trigger API v1 client for on-chain limit orders.
+//!
+//! The Trigger API uses a 2-step flow (like Ultra):
+//! 1. `POST /trigger/v1/createOrder` — returns unsigned transaction + requestId
+//! 2. Sign the transaction with the wallet keypair
+//! 3. `POST /trigger/v1/execute` — submit signed transaction
+//!
+//! Cancel follows the same pattern:
+//! 1. `POST /trigger/v1/cancelOrder` — returns unsigned transaction + requestId
+//! 2. Sign + execute
+//!
+//! Query: `GET /trigger/v1/getTriggerOrders?wallet=...&orderStatus=active`
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
+use solana_sdk::signer::Signer;
 use solana_sdk::signer::keypair::Keypair;
 use tracing::{debug, warn};
 
@@ -20,6 +33,16 @@ const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 
 // ── Request / Response structs ──
 
+/// Params for creating a trigger order.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OrderParams {
+    making_amount: String,
+    taking_amount: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expired_at: Option<u64>,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CreateOrderRequest {
@@ -27,34 +50,80 @@ struct CreateOrderRequest {
     output_mint: String,
     maker: String,
     payer: String,
-    making_amount: String,
-    taking_amount: String,
-    expired_at: Option<String>,
+    params: OrderParams,
+    compute_unit_price: String,
 }
 
-#[derive(Deserialize)]
-struct CreateOrderResponse {
-    order: Option<OrderInfo>,
-}
-
-#[derive(Deserialize)]
+/// Response from createOrder — returns a transaction to sign.
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct OrderInfo {
-    order_key: String,
+struct CreateOrderResponse {
+    order: Option<String>,
+    transaction: Option<String>,
+    request_id: Option<String>,
+    // Error fields
+    #[serde(default)]
+    error: Option<serde_json::Value>,
+    #[serde(default)]
+    code: Option<i32>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    success: Option<bool>,
 }
 
+/// Request body for execute endpoint.
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExecuteRequest {
+    signed_transaction: String,
+    request_id: String,
+}
+
+/// Response from execute endpoint.
+#[derive(Debug, Deserialize)]
+struct ExecuteResponse {
+    status: Option<String>,
+    signature: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+/// Cancel a single order — returns transaction to sign.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct CancelOrderRequest {
     maker: String,
-    orders: Vec<String>,
+    compute_unit_price: String,
+    order: String,
 }
 
-#[derive(Deserialize)]
+/// Response from cancelOrder.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CancelOrderResponse {
+    transaction: Option<String>,
+    request_id: Option<String>,
+    #[serde(default)]
+    error: Option<serde_json::Value>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+/// Response from getTriggerOrders.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct GetOrdersResponse {
     orders: Vec<ApiTriggerOrder>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    total_pages: Option<u32>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    page: Option<u32>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ApiTriggerOrder {
     order_key: String,
@@ -72,7 +141,6 @@ struct ApiTriggerOrder {
 pub struct EdgeTriggerManager {
     config: EdgeConfig,
     http: reqwest::Client,
-    #[allow(dead_code)]
     wallet: Arc<Keypair>,
     wallet_pubkey: String,
 }
@@ -80,7 +148,6 @@ pub struct EdgeTriggerManager {
 impl EdgeTriggerManager {
     /// Create a new trigger manager.
     pub fn new(config: EdgeConfig, wallet: Arc<Keypair>) -> Self {
-        use solana_sdk::signer::Signer;
         let wallet_pubkey = wallet.pubkey().to_string();
         Self {
             config,
@@ -93,8 +160,7 @@ impl EdgeTriggerManager {
         }
     }
 
-    /// Base URL for Jupiter API: uses `api.jup.ag` if an API key is configured,
-    /// otherwise `lite-api.jup.ag`.
+    /// Base URL for Jupiter API.
     fn jupiter_base_url(&self) -> &str {
         if self.config.jupiter_api_key.is_some() {
             "https://api.jup.ag"
@@ -138,6 +204,122 @@ impl EdgeTriggerManager {
         }
         Err(last_err.unwrap())
     }
+
+    /// Sign a base64-encoded transaction and return the signed base64.
+    fn sign_transaction(&self, tx_base64: &str) -> anyhow::Result<String> {
+        let tx_bytes = base64::engine::general_purpose::STANDARD
+            .decode(tx_base64)
+            .map_err(|e| anyhow::anyhow!("base64 decode: {e}"))?;
+
+        let mut tx: solana_sdk::transaction::VersionedTransaction =
+            bincode::deserialize(&tx_bytes).map_err(|e| anyhow::anyhow!("deserialize tx: {e}"))?;
+
+        let message_bytes = tx.message.serialize();
+        let signature = self.wallet.sign_message(&message_bytes);
+        tx.signatures[0] = signature;
+
+        let signed_bytes =
+            bincode::serialize(&tx).map_err(|e| anyhow::anyhow!("serialize tx: {e}"))?;
+        Ok(base64::engine::general_purpose::STANDARD.encode(&signed_bytes))
+    }
+
+    /// Submit a signed transaction via /trigger/v1/execute.
+    async fn execute_signed_tx(
+        &self,
+        signed_tx: String,
+        request_id: String,
+    ) -> anyhow::Result<String> {
+        let url = format!("{}/trigger/v1/execute", self.jupiter_base_url());
+        let body = ExecuteRequest {
+            signed_transaction: signed_tx,
+            request_id,
+        };
+
+        let resp: ExecuteResponse = self
+            .send_with_retry(|| self.add_api_key(self.http.post(&url).json(&body)))
+            .await?
+            .json()
+            .await?;
+
+        if resp.status.as_deref() != Some("Success") {
+            return Err(anyhow::anyhow!(
+                "trigger execute failed: status={:?} error={:?}",
+                resp.status,
+                resp.error,
+            ));
+        }
+
+        resp.signature
+            .ok_or_else(|| anyhow::anyhow!("no signature in trigger execute response"))
+    }
+
+    /// Create an order: POST createOrder → sign → POST execute. Returns order key.
+    async fn create_and_execute_order(
+        &self,
+        input_mint: &str,
+        output_mint: &str,
+        making_amount: u64,
+        taking_amount: u64,
+    ) -> anyhow::Result<String> {
+        let body = CreateOrderRequest {
+            input_mint: input_mint.to_string(),
+            output_mint: output_mint.to_string(),
+            maker: self.wallet_pubkey.clone(),
+            payer: self.wallet_pubkey.clone(),
+            params: OrderParams {
+                making_amount: making_amount.to_string(),
+                taking_amount: taking_amount.to_string(),
+                expired_at: None,
+            },
+            compute_unit_price: "auto".to_string(),
+        };
+
+        let url = format!("{}/trigger/v1/createOrder", self.jupiter_base_url());
+
+        let resp_text = self
+            .send_with_retry(|| self.add_api_key(self.http.post(&url).json(&body)))
+            .await?
+            .text()
+            .await?;
+
+        let resp: CreateOrderResponse = serde_json::from_str(&resp_text).map_err(|e| {
+            anyhow::anyhow!("failed to parse createOrder response: {e} body={resp_text}")
+        })?;
+
+        // Check for errors
+        if resp.success == Some(false) || resp.code.is_some() {
+            return Err(anyhow::anyhow!(
+                "trigger createOrder error: code={:?} message={:?} error={:?}",
+                resp.code,
+                resp.message,
+                resp.error,
+            ));
+        }
+
+        let tx_base64 = resp.transaction.ok_or_else(|| {
+            anyhow::anyhow!(
+                "no transaction in createOrder response: order={:?} error={:?} message={:?} body={}",
+                resp.order,
+                resp.error,
+                resp.message,
+                resp_text,
+            )
+        })?;
+
+        let request_id = resp.request_id.ok_or_else(|| {
+            anyhow::anyhow!("no requestId in createOrder response")
+        })?;
+
+        let order_key = resp.order.ok_or_else(|| {
+            anyhow::anyhow!("no order key in createOrder response")
+        })?;
+
+        // Sign and execute
+        let signed_tx = self.sign_transaction(&tx_base64)?;
+        self.execute_signed_tx(signed_tx, request_id).await?;
+
+        Ok(order_key)
+    }
 }
 
 #[async_trait::async_trait]
@@ -149,7 +331,6 @@ impl TriggerManager for EdgeTriggerManager {
         target_price: Decimal,
         token_decimals: u8,
     ) -> anyhow::Result<TriggerOrder> {
-        // amount = raw token lamports, target_price = USD per human token
         let human_tokens = Decimal::from(amount) / Decimal::from(10u64.pow(token_decimals as u32));
         let taking_amount = (human_tokens * target_price * Decimal::from(1_000_000u64))
             .to_u64()
@@ -161,30 +342,14 @@ impl TriggerManager for EdgeTriggerManager {
             ));
         }
 
-        let body = CreateOrderRequest {
-            input_mint: mint.to_string(),
-            output_mint: USDC_MINT.to_string(),
-            maker: self.wallet_pubkey.clone(),
-            payer: self.wallet_pubkey.clone(),
-            making_amount: amount.to_string(),
-            taking_amount: taking_amount.to_string(),
-            expired_at: None,
-        };
+        debug!(mint, amount, %target_price, taking_amount, "placing take-profit trigger order");
 
-        let url = format!("{}/trigger/v1/createOrder", self.jupiter_base_url());
-
-        debug!(mint, amount, %target_price, "placing take-profit trigger order");
-
-        let resp = self
-            .send_with_retry(|| self.add_api_key(self.http.post(&url).json(&body)))
+        let order_key = self
+            .create_and_execute_order(mint, USDC_MINT, amount, taking_amount)
             .await?;
-        let resp: CreateOrderResponse = resp.json().await?;
-        let order_info = resp
-            .order
-            .ok_or_else(|| anyhow::anyhow!("no order returned from Jupiter Trigger API"))?;
 
         Ok(TriggerOrder {
-            order_id: order_info.order_key,
+            order_id: order_key,
             mint: mint.to_string(),
             side: OrderSide::Sell,
             amount,
@@ -202,7 +367,6 @@ impl TriggerManager for EdgeTriggerManager {
         floor_price: Decimal,
         token_decimals: u8,
     ) -> anyhow::Result<TriggerOrder> {
-        // amount = raw token lamports, floor_price = USD per human token
         let human_tokens = Decimal::from(amount) / Decimal::from(10u64.pow(token_decimals as u32));
         let taking_amount = (human_tokens * floor_price * Decimal::from(1_000_000u64))
             .to_u64()
@@ -214,30 +378,14 @@ impl TriggerManager for EdgeTriggerManager {
             ));
         }
 
-        let body = CreateOrderRequest {
-            input_mint: mint.to_string(),
-            output_mint: USDC_MINT.to_string(),
-            maker: self.wallet_pubkey.clone(),
-            payer: self.wallet_pubkey.clone(),
-            making_amount: amount.to_string(),
-            taking_amount: taking_amount.to_string(),
-            expired_at: None,
-        };
+        debug!(mint, amount, %floor_price, taking_amount, "placing stop-loss trigger order");
 
-        let url = format!("{}/trigger/v1/createOrder", self.jupiter_base_url());
-
-        debug!(mint, amount, %floor_price, "placing stop-loss trigger order");
-
-        let resp = self
-            .send_with_retry(|| self.add_api_key(self.http.post(&url).json(&body)))
+        let order_key = self
+            .create_and_execute_order(mint, USDC_MINT, amount, taking_amount)
             .await?;
-        let resp: CreateOrderResponse = resp.json().await?;
-        let order_info = resp
-            .order
-            .ok_or_else(|| anyhow::anyhow!("no order returned from Jupiter Trigger API"))?;
 
         Ok(TriggerOrder {
-            order_id: order_info.order_key,
+            order_id: order_key,
             mint: mint.to_string(),
             side: OrderSide::Sell,
             amount,
@@ -251,36 +399,58 @@ impl TriggerManager for EdgeTriggerManager {
     async fn cancel_order(&self, order_id: &str) -> anyhow::Result<()> {
         let body = CancelOrderRequest {
             maker: self.wallet_pubkey.clone(),
-            orders: vec![order_id.to_string()],
+            compute_unit_price: "auto".to_string(),
+            order: order_id.to_string(),
         };
 
         let url = format!("{}/trigger/v1/cancelOrder", self.jupiter_base_url());
 
         debug!(order_id, "cancelling trigger order");
 
-        let resp = self
+        let resp_text = self
             .send_with_retry(|| self.add_api_key(self.http.post(&url).json(&body)))
+            .await?
+            .text()
             .await?;
-        if !resp.status().is_success() {
-            return Err(anyhow::anyhow!(
-                "cancel order failed: HTTP {}",
-                resp.status()
-            ));
-        }
+
+        let resp: CancelOrderResponse = serde_json::from_str(&resp_text).map_err(|e| {
+            anyhow::anyhow!("failed to parse cancelOrder response: {e} body={resp_text}")
+        })?;
+
+        let tx_base64 = resp.transaction.ok_or_else(|| {
+            anyhow::anyhow!(
+                "no transaction in cancelOrder response: error={:?} message={:?}",
+                resp.error,
+                resp.message,
+            )
+        })?;
+
+        let request_id = resp.request_id.ok_or_else(|| {
+            anyhow::anyhow!("no requestId in cancelOrder response")
+        })?;
+
+        let signed_tx = self.sign_transaction(&tx_base64)?;
+        self.execute_signed_tx(signed_tx, request_id).await?;
 
         Ok(())
     }
 
     async fn open_orders(&self) -> anyhow::Result<Vec<TriggerOrder>> {
         let url = format!(
-            "{}/trigger/v1/getTriggerOrders?wallet={}&status=open",
+            "{}/trigger/v1/getTriggerOrders?wallet={}&orderStatus=active",
             self.jupiter_base_url(),
             self.wallet_pubkey,
         );
-        let resp = self
+
+        let resp_text = self
             .send_with_retry(|| self.add_api_key(self.http.get(&url)))
+            .await?
+            .text()
             .await?;
-        let resp: GetOrdersResponse = resp.json().await?;
+
+        let resp: GetOrdersResponse = serde_json::from_str(&resp_text).map_err(|e| {
+            anyhow::anyhow!("failed to parse getTriggerOrders response: {e} body={resp_text}")
+        })?;
 
         let orders = resp
             .orders
@@ -294,7 +464,7 @@ impl TriggerManager for EdgeTriggerManager {
                     Decimal::ZERO
                 };
                 let status = match o.status.as_str() {
-                    "open" => TriggerOrderStatus::Open,
+                    "open" | "active" => TriggerOrderStatus::Open,
                     "filled" => TriggerOrderStatus::Filled,
                     "cancelled" => TriggerOrderStatus::Cancelled,
                     _ => TriggerOrderStatus::Open,
@@ -327,7 +497,6 @@ impl TriggerManager for EdgeTriggerManager {
         let tier2_price = position.entry_price * (dec!(1) + tp2_pct / dec!(100));
         let tier3_price = position.entry_price * (dec!(1) + tp3_pct / dec!(100));
 
-        // Convert human token_amount to raw lamports for the API
         let decimals = position.token_decimals;
         let raw_total = position.token_amount * Decimal::from(10u64.pow(decimals as u32));
         let tier1_amount = (raw_total * dec!(33) / dec!(100)).to_u64().unwrap_or(0);
@@ -350,15 +519,16 @@ impl TriggerManager for EdgeTriggerManager {
             "placing graduated exit orders"
         );
 
-        let (r1, r2, r3) = tokio::join!(
-            self.place_take_profit(&position.mint, tier1_amount, tier1_price, decimals),
-            self.place_take_profit(&position.mint, tier2_amount, tier2_price, decimals),
-            self.place_take_profit(&position.mint, tier3_amount, tier3_price, decimals),
-        );
-
-        let mut order1 = r1?;
-        let mut order2 = r2?;
-        let mut order3 = r3?;
+        // Place sequentially to avoid nonce/slot conflicts
+        let mut order1 = self
+            .place_take_profit(&position.mint, tier1_amount, tier1_price, decimals)
+            .await?;
+        let mut order2 = self
+            .place_take_profit(&position.mint, tier2_amount, tier2_price, decimals)
+            .await?;
+        let mut order3 = self
+            .place_take_profit(&position.mint, tier3_amount, tier3_price, decimals)
+            .await?;
 
         order1.tier = Some(ExitTier::TakeProfit1);
         order2.tier = Some(ExitTier::TakeProfit2);
