@@ -330,18 +330,90 @@ impl EdgeStrategy {
                 continue;
             }
 
-            match self.trigger.place_graduated_exits(&position).await {
+            let exit_mode = self.positions.exit_mode(position.entry_amount_usd);
+            let exit_result: anyhow::Result<Vec<crate::types::TriggerOrder>> = match exit_mode {
+                "graduated" => self.trigger.place_graduated_exits(&position).await,
+                "simple" => {
+                    // Single TP at tier1 price — full position
+                    let tp_price = position.entry_price
+                        * (Decimal::ONE + self.config.take_profit_tier1_pct / dec!(100));
+                    let raw_amount = (position.remaining_tokens
+                        * Decimal::from(10u64.pow(position.token_decimals as u32)))
+                    .to_u64()
+                    .unwrap_or(0);
+                    if raw_amount > 0 {
+                        match self
+                            .trigger
+                            .place_take_profit(
+                                &position.mint,
+                                raw_amount,
+                                tp_price,
+                                position.token_decimals,
+                            )
+                            .await
+                        {
+                            Ok(mut order) => {
+                                order.tier = Some(crate::types::ExitTier::TakeProfit1);
+                                // Also place trailing stop
+                                let stop_price = position.entry_price
+                                    * (Decimal::ONE
+                                        - self.config.trailing_stop_pct / dec!(100));
+                                match self
+                                    .trigger
+                                    .place_stop_loss(
+                                        &position.mint,
+                                        raw_amount,
+                                        stop_price,
+                                        position.token_decimals,
+                                    )
+                                    .await
+                                {
+                                    Ok(stop) => Ok(vec![order, stop]),
+                                    Err(_) => Ok(vec![order]), // TP placed, stop failed — acceptable
+                                }
+                            }
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        Err(anyhow::anyhow!("zero raw amount for simple exit"))
+                    }
+                }
+                _ => {
+                    // stop_only or unknown — just trailing stop
+                    let raw_amount = (position.remaining_tokens
+                        * Decimal::from(10u64.pow(position.token_decimals as u32)))
+                    .to_u64()
+                    .unwrap_or(0);
+                    let stop_price = position.entry_price
+                        * (Decimal::ONE - self.config.trailing_stop_pct / dec!(100));
+                    if raw_amount > 0 {
+                        self.trigger
+                            .place_stop_loss(
+                                &position.mint,
+                                raw_amount,
+                                stop_price,
+                                position.token_decimals,
+                            )
+                            .await
+                            .map(|o| vec![o])
+                    } else {
+                        Err(anyhow::anyhow!("zero raw amount for stop-only exit"))
+                    }
+                }
+            };
+            match exit_result {
                 Ok(orders) => {
                     self.positions.attach_trigger_orders(&position.id, orders);
                     self.positions
                         .set_status(&position.id, PositionStatus::Open);
-                    info!(symbol = %position.symbol, "retry: exit orders placed");
+                    info!(symbol = %position.symbol, %exit_mode, "retry: exit orders placed");
                 }
                 Err(e) => {
                     warn!(
                         symbol = %position.symbol,
                         error = %e,
                         retry = retry_count,
+                        %exit_mode,
                         "retry: exit placement still failing"
                     );
                 }
@@ -1395,7 +1467,8 @@ impl EdgeStrategy {
                 }
             };
             let divisor = Decimal::from(10u64.pow(candidate.decimals as u32));
-            let token_amount = raw_amount / divisor; // Now in human units
+            // Use raw lamports directly — avoids recording fractional tokens beyond wallet precision
+            let token_amount = Decimal::from(raw_amount.to_u64().unwrap_or(0)) / divisor;
             let entry_price = position_size / token_amount; // Now USD/token
 
             // ── Adaptive exit strategy ──
