@@ -298,9 +298,16 @@ impl EdgeSafetyGate {
                 }
             };
 
-            if resp.data_confidence.as_deref() == Some("partial") {
+            let is_partial = resp.data_confidence.as_deref() == Some("partial");
+            let partial_low_risk =
+                is_partial && resp.risk_score <= self.config.tokensafe_partial_tolerance;
+
+            if is_partial {
                 info!(
                     mint,
+                    risk_score = resp.risk_score,
+                    partial_tolerance = self.config.tokensafe_partial_tolerance,
+                    partial_low_risk,
                     degraded_note = resp.degraded_note.as_deref().unwrap_or("unknown"),
                     "tokensafe returned partial data confidence (uncertainty penalties already applied to score)"
                 );
@@ -325,8 +332,8 @@ impl EdgeSafetyGate {
 
             let tokensafe_ok = resp.risk_score <= self.config.max_risk_score
                 && can_sell != Some(false)
-                && has_liquidity
-                && authorities_renounced;
+                && (has_liquidity || partial_low_risk)
+                && (authorities_renounced || partial_low_risk);
 
             // Full endpoint doesn't have token_age_hours at top level; it's in checks.
             (
@@ -348,9 +355,16 @@ impl EdgeSafetyGate {
                 }
             };
 
-            if resp.data_confidence.as_deref() == Some("partial") {
+            let is_partial = resp.data_confidence.as_deref() == Some("partial");
+            let partial_low_risk =
+                is_partial && resp.risk_score <= self.config.tokensafe_partial_tolerance;
+
+            if is_partial {
                 info!(
                     mint,
+                    risk_score = resp.risk_score,
+                    partial_tolerance = self.config.tokensafe_partial_tolerance,
+                    partial_low_risk,
                     degraded_note = resp.degraded_note.as_deref().unwrap_or("unknown"),
                     "tokensafe returned partial data confidence (uncertainty penalties already applied to score)"
                 );
@@ -358,8 +372,8 @@ impl EdgeSafetyGate {
 
             let tokensafe_ok = resp.risk_score <= self.config.max_risk_score
                 && resp.can_sell != Some(false)
-                && resp.has_liquidity
-                && resp.authorities_renounced;
+                && (resp.has_liquidity || partial_low_risk)
+                && (resp.authorities_renounced || partial_low_risk);
 
             (
                 tokensafe_ok,
@@ -501,6 +515,7 @@ mod tests {
             helius_api_key: None,
             data_dir: "data".to_string(),
             tokensafe_enabled: true,
+            tokensafe_partial_tolerance: 20,
             stagnation_exit_after_mins: 120,
             stagnation_exit_threshold_pct: dec!(5.0),
             deploy_reserve_pct: dec!(25.0),

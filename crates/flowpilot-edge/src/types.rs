@@ -5,6 +5,7 @@ use mockall::automock;
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use tokio::sync::oneshot;
 
 pub use flowpilot_solana::{USDC_MINT, WSOL_MINT};
 
@@ -266,6 +267,47 @@ pub enum CloseReason {
     ExitPlacementRollbackFailed,
     /// Position stagnated: held too long without reaching minimum gain threshold.
     Stagnation,
+}
+
+// ── Remote command types ──
+
+/// Commands sent from Telegram to the running EdgeStrategy.
+pub enum EdgeCommand {
+    /// Query current status (positions, PnL, budget). Response via oneshot.
+    Status(oneshot::Sender<EdgeStatusSnapshot>),
+    /// Force-close a position by token symbol.
+    CloseBySymbol(String),
+    /// Force-close all open positions.
+    CloseAll,
+    /// Pause new entries (exits still run).
+    Pause,
+    /// Resume full operation after pause.
+    Resume,
+    /// Query key config values. Response via oneshot.
+    Config(oneshot::Sender<String>),
+    /// Check SOL gas balance + runway. Response via oneshot.
+    GasCheck(oneshot::Sender<String>),
+    /// Reset positions + PnL (after manual cleanup).
+    Reset,
+}
+
+/// Snapshot of edge strategy state for Telegram status responses.
+#[derive(Debug, Clone, Serialize)]
+pub struct EdgeStatusSnapshot {
+    /// Open position summaries: (symbol, entry_usd, current_pnl_pct).
+    pub positions: Vec<(String, Decimal, Decimal)>,
+    /// Total realized PnL.
+    pub realized_pnl: Decimal,
+    /// Effective budget.
+    pub effective_budget: Decimal,
+    /// Total currently invested.
+    pub total_invested: Decimal,
+    /// Whether the strategy is paused.
+    pub paused: bool,
+    /// Number of completed trades.
+    pub closed_count: usize,
+    /// Win rate (0.0 - 1.0).
+    pub win_rate: f64,
 }
 
 // ── Traits ──

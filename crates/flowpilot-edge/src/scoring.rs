@@ -42,7 +42,7 @@ pub fn score_candidate(candidate: &EdgeCandidate) -> f64 {
         score *= 0.1;
     }
     if candidate.organic_score.is_none() && candidate.source == SignalSource::JupiterRecent {
-        score *= 0.5;
+        score *= 0.7;
     }
 
     score.clamp(0.0, 1.0)
@@ -67,13 +67,13 @@ fn momentum_score(candidate: &EdgeCandidate) -> f64 {
     let change_1h = candidate.price_change_1h;
 
     let base = if change_1h < 2.0 {
-        0.2
+        0.3
     } else if change_1h < 5.0 {
-        // Linear: 0.2 at 2% to 0.6 at 5%
-        0.2 + (change_1h - 2.0) / 3.0 * 0.4
+        // Linear: 0.4 at 2% to 0.7 at 5% — early mover bonus
+        0.4 + (change_1h - 2.0) / 3.0 * 0.3
     } else if change_1h <= 15.0 {
-        // Linear: 0.6 at 5% to 1.0 at 15%
-        0.6 + (change_1h - 5.0) / 10.0 * 0.4
+        // Linear: 0.7 at 5% to 1.0 at 15%
+        0.7 + (change_1h - 5.0) / 10.0 * 0.3
     } else if change_1h <= 30.0 {
         // Linear: 1.0 at 15% to 0.6 at 30%
         1.0 - (change_1h - 15.0) / 15.0 * 0.4
@@ -94,11 +94,12 @@ fn momentum_score(candidate: &EdgeCandidate) -> f64 {
     (base + bonus).min(1.0)
 }
 
-/// Organic score factor: organic_score / 100, fallback 0.3 if None (unknown = pessimistic).
+/// Organic score factor: organic_score / 100, fallback 0.5 if None (unknown = neutral).
+/// DexScreener-sourced tokens always have None — safety gate handles scam detection.
 fn organic_score_factor(organic_score: Option<f64>) -> f64 {
     match organic_score {
         Some(s) => (s / 100.0).clamp(0.0, 1.0),
-        None => 0.3,
+        None => 0.5,
     }
 }
 
@@ -125,8 +126,8 @@ fn vol_liq_ratio_score(volume_24h: f64, liquidity_usd: f64) -> f64 {
     if ratio < 0.5 {
         0.2
     } else if ratio < 2.0 {
-        // 0.5–2x: ramp 0.2→0.7
-        0.2 + (ratio - 0.5) / 1.5 * 0.5
+        // 0.5–2x: ramp 0.4→0.7 — values early accumulation
+        0.4 + (ratio - 0.5) / 1.5 * 0.3
     } else if ratio <= 3.5 {
         // 2–3.5x: rise 0.7→1.0
         0.7 + (ratio - 2.0) / 1.5 * 0.3
@@ -240,22 +241,22 @@ mod tests {
             "peak at 15% should yield 1.0, got {score_peak}"
         );
 
-        // At 10% (in sweet spot): base=0.8, +0.1 bonus = 0.9
+        // At 10% (in sweet spot): base=0.85, +0.1 bonus = 0.95
         c.price_change_1h = 10.0;
         c.price_change_5m = 5.0;
         let score_sweet = momentum_score(&c);
         assert!(
-            (score_sweet - 0.9).abs() < 1e-9,
-            "at 10% with bonus should be 0.9, got {score_sweet}"
+            (score_sweet - 0.95).abs() < 1e-9,
+            "at 10% with bonus should be 0.95, got {score_sweet}"
         );
 
-        // Below 2%: base=0.2, bonus applies if 5m positive
+        // Below 2%: base=0.3, bonus applies if 5m positive
         c.price_change_1h = 1.0;
         c.price_change_5m = 1.0;
         let score_low = momentum_score(&c);
         assert!(
-            score_low < 0.35,
-            "below 2% 1h should score below 0.35, got {score_low}"
+            score_low < 0.45,
+            "below 2% 1h should score below 0.45, got {score_low}"
         );
 
         // Above 50%: base=0.2, +0.1 bonus = 0.3
@@ -288,37 +289,37 @@ mod tests {
     #[test]
     fn multi_timeframe_bonus() {
         let mut c = base_candidate();
-        // At 10%: base=0.8; with both positive -> +0.1 = 0.9
+        // At 10%: base=0.85; with both positive -> +0.1 = 0.95
         c.price_change_1h = 10.0;
         c.price_change_5m = 2.0;
         let score_both_positive = momentum_score(&c);
         assert!(
-            (score_both_positive - 0.9).abs() < 1e-9,
-            "10% + bonus should be 0.9, got {score_both_positive}"
+            (score_both_positive - 0.95).abs() < 1e-9,
+            "10% + bonus should be 0.95, got {score_both_positive}"
         );
 
-        // Same but 5m negative -> no bonus, base=0.8
+        // Same but 5m negative -> no bonus, base=0.85
         c.price_change_5m = -1.0;
         let score_no_bonus = momentum_score(&c);
         assert!(
-            (score_no_bonus - 0.8).abs() < 1e-9,
-            "10% without bonus should be 0.8, got {score_no_bonus}"
+            (score_no_bonus - 0.85).abs() < 1e-9,
+            "10% without bonus should be 0.85, got {score_no_bonus}"
         );
 
         // Use 1% (below 2%) so bonus makes a visible difference
-        c.price_change_1h = 1.0; // base = 0.2
+        c.price_change_1h = 1.0; // base = 0.3
         c.price_change_5m = 1.0; // positive
         let with_bonus = momentum_score(&c);
-        // 0.2 + 0.1 = 0.3
+        // 0.3 + 0.1 = 0.4
         assert!(
-            (with_bonus - 0.3).abs() < 1e-9,
+            (with_bonus - 0.4).abs() < 1e-9,
             "bonus should add 0.1, got {with_bonus}"
         );
 
         c.price_change_5m = -1.0; // negative
         let without_bonus = momentum_score(&c);
         assert!(
-            (without_bonus - 0.2).abs() < 1e-9,
+            (without_bonus - 0.3).abs() < 1e-9,
             "no bonus, got {without_bonus}"
         );
     }
@@ -326,8 +327,8 @@ mod tests {
     // ─── Organic score ───
 
     #[test]
-    fn organic_none_fallback_pessimistic() {
-        assert_eq!(organic_score_factor(None), 0.3);
+    fn organic_none_fallback_neutral() {
+        assert_eq!(organic_score_factor(None), 0.5);
         assert!((organic_score_factor(Some(100.0)) - 1.0).abs() < 1e-9);
         assert!((organic_score_factor(Some(0.0)) - 0.0).abs() < 1e-9);
         assert!((organic_score_factor(Some(50.0)) - 0.5).abs() < 1e-9);
@@ -477,7 +478,7 @@ mod tests {
     fn anti_chase_recent_no_organic() {
         let mut c = base_candidate();
         c.source = SignalSource::JupiterRecent;
-        c.organic_score = None; // triggers 0.5x multiplier
+        c.organic_score = None; // triggers 0.7x multiplier
 
         let score_penalized = score_candidate(&c);
 
@@ -486,10 +487,10 @@ mod tests {
         c_no_penalty.organic_score = Some(50.0);
         let score_no_penalty = score_candidate(&c_no_penalty);
 
-        // Penalized score should be significantly lower
+        // Penalized score should be meaningfully lower (0.7x multiplier)
         assert!(
-            score_penalized < score_no_penalty * 0.8,
-            "JupiterRecent + None organic should apply 0.5x penalty: penalized={score_penalized}, no_penalty={score_no_penalty}"
+            score_penalized < score_no_penalty * 0.85,
+            "JupiterRecent + None organic should apply 0.7x penalty: penalized={score_penalized}, no_penalty={score_no_penalty}"
         );
     }
 

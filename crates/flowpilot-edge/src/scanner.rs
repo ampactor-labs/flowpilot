@@ -387,7 +387,7 @@ impl EdgeScanner {
                     source: SignalSource::DexScreenerBoosted,
                     signal_score: 0.0,
                     discovered_at: now,
-                    decimals: 9, // DexScreener doesn't provide decimals
+                    decimals: 9,           // DexScreener doesn't provide decimals
                     buy_pressure_1h: None, // DexScreener doesn't provide buy/sell split
                 });
             }

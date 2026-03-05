@@ -1284,6 +1284,12 @@ pub struct EdgeConfig {
     /// When false, layer 3 of the triple safety gate is bypassed.
     #[serde(default = "default_true")]
     pub tokensafe_enabled: bool,
+    /// Maximum risk score to accept with partial data confidence.
+    /// When TokenSafe returns `data_confidence: "partial"` and risk_score ≤ this,
+    /// relax boolean gates (has_liquidity, authorities_renounced) since uncertainty
+    /// penalties are already baked into the score.
+    #[serde(default = "default_edge_tokensafe_partial_tolerance")]
+    pub tokensafe_partial_tolerance: u32,
 
     // ── Smart exits ──
     /// Minutes without reaching stagnation_exit_threshold_pct before force-exit. 0 = disabled.
@@ -1427,6 +1433,9 @@ fn default_edge_compound_loss_pct() -> Decimal {
 }
 fn default_edge_loss_cooldown_secs() -> u64 {
     120
+}
+fn default_edge_tokensafe_partial_tolerance() -> u32 {
+    20
 }
 
 impl AppConfig {
@@ -1849,6 +1858,7 @@ mod tests {
                 helius_api_key: None,
                 data_dir: "data/edge".into(),
                 tokensafe_enabled: true,
+                tokensafe_partial_tolerance: 20,
                 stagnation_exit_after_mins: 120,
                 stagnation_exit_threshold_pct: rust_decimal_macros::dec!(5.0),
                 deploy_reserve_pct: rust_decimal_macros::dec!(25.0),

@@ -1,13 +1,16 @@
 //! Interactive Telegram bot for flowpilot commands.
 //!
-//! Handles /lp commands via Telegram for remote management.
+//! Handles /lp and /edge commands via Telegram for remote management.
 
 use std::sync::Arc;
 
+use rust_decimal::Decimal;
 use teloxide::prelude::*;
+use tokio::sync::{mpsc, oneshot};
 use tracing::{error, info};
 
 use flowpilot_core::config::AppConfig;
+use flowpilot_edge::{EdgeCommand, EdgeStatusSnapshot};
 use flowpilot_lp::{
     ILMetrics, LpCommand, OrcaClient, PositionReader, format_invalid_command, format_lp_help,
     format_lp_pools, format_lp_position, format_lp_status, format_position_not_found,
@@ -201,4 +204,201 @@ async fn handle_pools(orca_client: &OrcaClient, wallet: &Wallet) -> String {
     }
 
     format_lp_pools(&pools)
+}
+
+// ── Edge command listener ──
+
+/// Spawn a Telegram polling task that listens for /edge commands and routes them
+/// to the running EdgeStrategy via the provided mpsc channel.
+///
+/// This runs alongside the strategy (not as a standalone bot) and is spawned from
+/// the orchestrator when edge strategy + telegram are both configured.
+pub fn spawn_edge_command_listener(
+    bot_token: String,
+    chat_id: i64,
+    command_tx: mpsc::UnboundedSender<EdgeCommand>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let bot = Bot::new(&bot_token);
+        info!("edge Telegram command listener started");
+
+        let tx = Arc::new(command_tx);
+        let expected_chat_id = ChatId(chat_id);
+
+        let handler = Update::filter_message().branch(
+            dptree::filter(|msg: Message| msg.text().is_some()).endpoint(handle_edge_message),
+        );
+
+        let deps = dptree::deps![tx, expected_chat_id];
+
+        Dispatcher::builder(bot, handler)
+            .dependencies(deps)
+            .enable_ctrlc_handler()
+            .build()
+            .dispatch()
+            .await;
+    })
+}
+
+/// Handle incoming /edge messages.
+async fn handle_edge_message(
+    bot: Bot,
+    msg: Message,
+    command_tx: Arc<mpsc::UnboundedSender<EdgeCommand>>,
+    expected_chat_id: ChatId,
+) -> ResponseResult<()> {
+    // Only respond in the configured chat
+    if msg.chat.id != expected_chat_id {
+        return Ok(());
+    }
+
+    let text = match msg.text() {
+        Some(t) => t,
+        None => return Ok(()),
+    };
+
+    if !text.starts_with("/edge") {
+        return Ok(());
+    }
+
+    let args = text.strip_prefix("/edge").unwrap_or("").trim();
+    let parts: Vec<&str> = args.split_whitespace().collect();
+    let subcommand = parts.first().copied().unwrap_or("status");
+
+    let response = match subcommand {
+        "status" | "" => handle_edge_status(&command_tx).await,
+        "close" => {
+            let target = parts.get(1).copied().unwrap_or("");
+            if target.eq_ignore_ascii_case("all") {
+                let _ = command_tx.send(EdgeCommand::CloseAll);
+                "Closing all positions...".to_string()
+            } else if target.is_empty() {
+                "Usage: /edge close <symbol> or /edge close all".to_string()
+            } else {
+                let _ = command_tx.send(EdgeCommand::CloseBySymbol(target.to_string()));
+                format!("Closing {}...", target)
+            }
+        }
+        "pause" => {
+            let _ = command_tx.send(EdgeCommand::Pause);
+            "Pausing new entries... (exits still active)".to_string()
+        }
+        "resume" => {
+            let _ = command_tx.send(EdgeCommand::Resume);
+            "Resuming full operation...".to_string()
+        }
+        "config" => handle_edge_config(&command_tx).await,
+        "gas" => handle_edge_gas(&command_tx).await,
+        "reset" => {
+            let _ = command_tx.send(EdgeCommand::Reset);
+            "Resetting positions and PnL...".to_string()
+        }
+        "help" => format_edge_help(),
+        _ => format!("Unknown command '{}'. Use /edge help.", subcommand),
+    };
+
+    let response = if response.len() > 4000 {
+        format!("{}...\n\n(truncated)", &response[..4000])
+    } else {
+        response
+    };
+
+    if let Err(e) = bot.send_message(msg.chat.id, &response).await {
+        error!(error = %e, "failed to send edge Telegram message");
+    }
+
+    Ok(())
+}
+
+/// Query edge strategy status via oneshot channel.
+async fn handle_edge_status(tx: &mpsc::UnboundedSender<EdgeCommand>) -> String {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if tx.send(EdgeCommand::Status(reply_tx)).is_err() {
+        return "Edge strategy not running.".to_string();
+    }
+
+    match tokio::time::timeout(std::time::Duration::from_secs(5), reply_rx).await {
+        Ok(Ok(snap)) => format_edge_status(&snap),
+        Ok(Err(_)) => "Edge strategy dropped the response.".to_string(),
+        Err(_) => "Timed out waiting for edge status.".to_string(),
+    }
+}
+
+/// Query edge config via oneshot channel.
+async fn handle_edge_config(tx: &mpsc::UnboundedSender<EdgeCommand>) -> String {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if tx.send(EdgeCommand::Config(reply_tx)).is_err() {
+        return "Edge strategy not running.".to_string();
+    }
+
+    match tokio::time::timeout(std::time::Duration::from_secs(5), reply_rx).await {
+        Ok(Ok(msg)) => msg,
+        Ok(Err(_)) => "Edge strategy dropped the response.".to_string(),
+        Err(_) => "Timed out waiting for config.".to_string(),
+    }
+}
+
+/// Query gas balance via oneshot channel.
+async fn handle_edge_gas(tx: &mpsc::UnboundedSender<EdgeCommand>) -> String {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if tx.send(EdgeCommand::GasCheck(reply_tx)).is_err() {
+        return "Edge strategy not running.".to_string();
+    }
+
+    match tokio::time::timeout(std::time::Duration::from_secs(5), reply_rx).await {
+        Ok(Ok(msg)) => msg,
+        Ok(Err(_)) => "Edge strategy dropped the response.".to_string(),
+        Err(_) => "Timed out waiting for gas check.".to_string(),
+    }
+}
+
+/// Format the edge status snapshot for Telegram.
+fn format_edge_status(snap: &EdgeStatusSnapshot) -> String {
+    let mut lines = Vec::new();
+    let status = if snap.paused { "PAUSED" } else { "RUNNING" };
+    lines.push(format!("Edge Strategy: {}", status));
+    lines.push(format!(
+        "Budget: ${} | Invested: ${}",
+        snap.effective_budget.round_dp(2),
+        snap.total_invested.round_dp(2),
+    ));
+    lines.push(format!(
+        "Realized PnL: ${} | Win Rate: {:.0}% ({} trades)",
+        snap.realized_pnl.round_dp(2),
+        snap.win_rate * 100.0,
+        snap.closed_count,
+    ));
+
+    if snap.positions.is_empty() {
+        lines.push("No open positions.".to_string());
+    } else {
+        lines.push(format!("\nOpen Positions ({}):", snap.positions.len()));
+        for (symbol, entry_usd, pnl_pct) in &snap.positions {
+            let emoji = if *pnl_pct >= Decimal::ZERO { "+" } else { "" };
+            lines.push(format!(
+                "  {} ${} ({}{}%)",
+                symbol,
+                entry_usd.round_dp(2),
+                emoji,
+                pnl_pct.round_dp(1),
+            ));
+        }
+    }
+
+    lines.join("\n")
+}
+
+/// Help text for /edge commands.
+fn format_edge_help() -> String {
+    "\
+/edge or /edge status — Show positions, PnL, budget
+/edge close <symbol> — Force-close position by symbol
+/edge close all — Force-close all positions
+/edge pause — Stop new entries (exits still run)
+/edge resume — Resume full operation
+/edge config — Show key config values
+/edge gas — Show SOL balance + runway
+/edge reset — Reset positions + PnL
+/edge help — This message"
+        .to_string()
 }

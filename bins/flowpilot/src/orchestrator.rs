@@ -418,6 +418,20 @@ impl Orchestrator {
             }
         };
 
+        // Create command channel for Telegram /edge commands
+        let command_rx = if let Some(ref tg_config) = self.config.telegram {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            crate::telegram_bot::spawn_edge_command_listener(
+                tg_config.bot_token.clone(),
+                tg_config.chat_id,
+                tx,
+            );
+            info!("edge Telegram command listener spawned");
+            Some(rx)
+        } else {
+            None
+        };
+
         let keypair = std::sync::Arc::new(keypair);
         let config = edge_config.clone();
 
@@ -440,6 +454,7 @@ impl Orchestrator {
                 notifier,
                 sol_client,
                 wallet_pubkey: Some(wallet_pubkey),
+                command_rx,
             };
             let strategy = flowpilot_edge::EdgeStrategy::new(config, positions, deps);
             Ok(Box::new(strategy))
@@ -463,6 +478,7 @@ impl Orchestrator {
                 notifier,
                 sol_client,
                 wallet_pubkey: Some(wallet_pubkey),
+                command_rx,
             };
             let strategy = flowpilot_edge::EdgeStrategy::new(config, positions, deps);
             Ok(Box::new(strategy))

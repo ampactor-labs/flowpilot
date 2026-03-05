@@ -616,6 +616,7 @@ mod tests {
             helius_api_key: None,
             data_dir: tmp_dir.path().to_str().unwrap().to_string(),
             tokensafe_enabled: true,
+            tokensafe_partial_tolerance: 20,
             stagnation_exit_after_mins: 120,
             stagnation_exit_threshold_pct: dec!(5.0),
             deploy_reserve_pct: dec!(25.0),
@@ -670,7 +671,12 @@ mod tests {
 
         let orders = vec![
             make_trigger_order("ORD-1", ExitTier::TakeProfit1, 330_000_000_000, dec!(1.50)),
-            make_trigger_order("ORD-2", ExitTier::TrailingStop, 1_000_000_000_000, dec!(0.85)),
+            make_trigger_order(
+                "ORD-2",
+                ExitTier::TrailingStop,
+                1_000_000_000_000,
+                dec!(0.85),
+            ),
         ];
         let pos = mgr.open_position(new_pos(
             "MINT-A",
@@ -887,8 +893,24 @@ mod tests {
         let mut mgr = EdgePositionManager::new(make_config(2, &tmp));
 
         // Fill both slots
-        mgr.open_position(new_pos("MINT-G1", "T1", dec!(1.0), dec!(50.0), dec!(50), vec![], 9));
-        mgr.open_position(new_pos("MINT-G2", "T2", dec!(1.0), dec!(50.0), dec!(50), vec![], 9));
+        mgr.open_position(new_pos(
+            "MINT-G1",
+            "T1",
+            dec!(1.0),
+            dec!(50.0),
+            dec!(50),
+            vec![],
+            9,
+        ));
+        mgr.open_position(new_pos(
+            "MINT-G2",
+            "T2",
+            dec!(1.0),
+            dec!(50.0),
+            dec!(50),
+            vec![],
+            9,
+        ));
 
         assert_eq!(mgr.open_count(), 2);
         let size = mgr.calculate_position_size(dec!(100.00), None, 0.6);
@@ -901,9 +923,25 @@ mod tests {
         let mut mgr = EdgePositionManager::new(make_config(4, &tmp));
 
         // Position 1: 500 tokens @ $2.00 = $1000
-        mgr.open_position(new_pos("MINT-H1", "T1", dec!(2.00), dec!(1000.0), dec!(500), vec![], 9));
+        mgr.open_position(new_pos(
+            "MINT-H1",
+            "T1",
+            dec!(2.00),
+            dec!(1000.0),
+            dec!(500),
+            vec![],
+            9,
+        ));
         // Position 2: 200 tokens @ $5.00 = $1000
-        mgr.open_position(new_pos("MINT-H2", "T2", dec!(5.00), dec!(1000.0), dec!(200), vec![], 9));
+        mgr.open_position(new_pos(
+            "MINT-H2",
+            "T2",
+            dec!(5.00),
+            dec!(1000.0),
+            dec!(200),
+            vec![],
+            9,
+        ));
 
         let value = mgr.estimate_portfolio_value();
         // current_price defaults to entry_price

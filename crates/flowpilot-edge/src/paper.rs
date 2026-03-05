@@ -83,7 +83,11 @@ impl SwapExecutor for PaperExecutor {
         // Falls back to 0.3% if pool_liquidity_usd is not provided.
         let slippage_pct = if let Some(pool_liq) = order.pool_liquidity_usd {
             let in_usd_est = in_amount_dec.to_f64().unwrap_or(0.0)
-                / if order.input_mint.len() > 10 { 1_000_000.0 } else { 1.0 };
+                / if order.input_mint.len() > 10 {
+                    1_000_000.0
+                } else {
+                    1.0
+                };
             let impact_pct = in_usd_est / (2.0 * pool_liq) * 100.0;
             (0.25 + impact_pct).clamp(0.1, 15.0)
         } else {
@@ -466,6 +470,7 @@ mod tests {
             helius_api_key: None,
             data_dir: "data".to_string(),
             tokensafe_enabled: true,
+            tokensafe_partial_tolerance: 20,
             stagnation_exit_after_mins: 120,
             stagnation_exit_threshold_pct: dec!(5.0),
             deploy_reserve_pct: dec!(25.0),

@@ -306,13 +306,13 @@ impl EdgeTriggerManager {
             )
         })?;
 
-        let request_id = resp.request_id.ok_or_else(|| {
-            anyhow::anyhow!("no requestId in createOrder response")
-        })?;
+        let request_id = resp
+            .request_id
+            .ok_or_else(|| anyhow::anyhow!("no requestId in createOrder response"))?;
 
-        let order_key = resp.order.ok_or_else(|| {
-            anyhow::anyhow!("no order key in createOrder response")
-        })?;
+        let order_key = resp
+            .order
+            .ok_or_else(|| anyhow::anyhow!("no order key in createOrder response"))?;
 
         // Sign and execute
         let signed_tx = self.sign_transaction(&tx_base64)?;
@@ -425,9 +425,9 @@ impl TriggerManager for EdgeTriggerManager {
             )
         })?;
 
-        let request_id = resp.request_id.ok_or_else(|| {
-            anyhow::anyhow!("no requestId in cancelOrder response")
-        })?;
+        let request_id = resp
+            .request_id
+            .ok_or_else(|| anyhow::anyhow!("no requestId in cancelOrder response"))?;
 
         let signed_tx = self.sign_transaction(&tx_base64)?;
         self.execute_signed_tx(signed_tx, request_id).await?;
