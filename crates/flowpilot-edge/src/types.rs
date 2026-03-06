@@ -68,7 +68,7 @@ pub enum SignalSource {
     },
     /// Jupiter Token API v2 — highest organic score.
     JupiterOrganicScore,
-    /// Jupiter Token API v2 — top trending.
+    /// Deprecated: no longer fetched by scanner. Kept for JSON backward compat.
     JupiterTrending,
     /// DexScreener — tokens with active boosts.
     DexScreenerBoosted,
@@ -243,6 +243,9 @@ pub struct Position {
     /// Number of failed exit placement retries (for NeedsExitPlacement).
     #[serde(default)]
     pub exit_retry_count: u32,
+    /// Whether this position's PnL has been accumulated into cumulative_realized_pnl.
+    #[serde(default)]
+    pub pnl_accumulated: bool,
 }
 
 /// Record of a partial exit (one tier filled).
@@ -447,7 +450,7 @@ mod tests {
             holder_count: Some(1000),
             audit_mint_disabled: Some(true),
             audit_freeze_disabled: Some(true),
-            source: SignalSource::JupiterTrending,
+            source: SignalSource::JupiterOrganicScore,
             signal_score: 0.8,
             discovered_at: 1_700_000_000,
             decimals: 9,
@@ -496,6 +499,7 @@ mod tests {
             opened_at: 1_700_000_000,
             status: PositionStatus::PartiallyExited,
             exit_retry_count: 0,
+            pnl_accumulated: false,
         }
     }
 

@@ -41,12 +41,29 @@ impl Orchestrator {
         {
             let n = flowpilot_notify::telegram::TelegramNotifier::new(tg_config);
             let n: Arc<dyn Notifier> = Arc::new(n);
-            n.send_alert(Alert::info(
-                "Bot Starting",
-                format!("flowpilot starting in {:?} mode", self.config.mode),
-            ))
-            .await
-            .ok();
+
+            let mut startup_msg = format!("flowpilot starting in {:?} mode", self.config.mode);
+
+            // Include edge commands when edge strategy is active
+            if matches!(
+                self.strategy_choice,
+                StrategyChoice::Edge | StrategyChoice::All
+            ) && self.config.edge.as_ref().is_some_and(|e| e.enabled)
+            {
+                startup_msg.push_str(
+                    "\n\nCommands:\n\
+                     /edge status  -- positions, PnL, budget\n\
+                     /edge close <sym|all>  -- force-close\n\
+                     /edge pause / resume  -- toggle entries\n\
+                     /edge config  -- show config\n\
+                     /edge gas  -- SOL balance\n\
+                     /edge reset  -- reset positions",
+                );
+            }
+
+            n.send_alert(Alert::info("Bot Starting", startup_msg))
+                .await
+                .ok();
             Some(n)
         } else {
             warn!("no telegram config - notifications disabled");

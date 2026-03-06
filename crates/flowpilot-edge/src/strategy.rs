@@ -870,14 +870,19 @@ impl EdgeStrategy {
 
         let available = self.positions.effective_budget() - self.positions.total_invested();
 
+        let cb_str = if cb_active { " | CB ACTIVE" } else { "" };
         info!(
-            tick = self.tick_count,
-            open = open.len(),
-            positions = %if pos_summary.is_empty() { "none".to_string() } else { pos_summary },
-            budget = %format!("${:.2} avail", available),
-            scan = %format!("{}s", secs_until_scan),
-            cb = cb_active,
-            "heartbeat"
+            "[tick {}] {} open | {} | ${:.2} avail | scan {}s{}",
+            self.tick_count,
+            open.len(),
+            if pos_summary.is_empty() {
+                "none"
+            } else {
+                &pos_summary
+            },
+            available,
+            secs_until_scan,
+            cb_str
         );
     }
 
@@ -910,26 +915,15 @@ impl EdgeStrategy {
             Decimal::ZERO
         };
 
-        let mut lines = vec![
-            format!("\u{1f4ca} EDGE PORTFOLIO"),
-            format!(
-                "{} positions | Budget: ${:.2} ({:+.1}% from seed)",
-                open.len(),
-                budget,
-                growth_pct
-            ),
-            String::new(),
-        ];
+        let mut lines = vec![format!(
+            "EDGE PORTFOLIO: {} pos | ${:.2} ({:+.1}%)",
+            open.len(),
+            budget,
+            growth_pct
+        )];
 
         for p in &open {
             let current_value = p.remaining_tokens * p.current_price;
-            let emoji = if p.pnl_pct > dec!(5) {
-                "\u{1f7e2}"
-            } else if p.pnl_pct < dec!(-5) {
-                "\u{1f534}"
-            } else {
-                "\u{1f7e1}"
-            };
             let stop_str = p
                 .trigger_orders
                 .iter()
@@ -940,17 +934,15 @@ impl EdgeStrategy {
                 .map(|o| format!("${:.6}", o.target_price))
                 .unwrap_or_else(|| "no stop".to_string());
             lines.push(format!(
-                "{} {}: {:+.1}% (${:.2}) | stop: {}",
-                emoji, p.symbol, p.pnl_pct, current_value, stop_str
+                "  {}: {:+.1}% (${:.2}) stop: {}",
+                p.symbol, p.pnl_pct, current_value, stop_str
             ));
         }
 
-        lines.push(String::new());
         lines.push(format!(
-            "Invested: ${:.2} | Available: ${:.2}",
-            invested, available
+            "Invested: ${:.2} | Avail: ${:.2} | Realized: ${:.2}",
+            invested, available, realized
         ));
-        lines.push(format!("Realized P&L: ${:.2}", realized));
 
         self.notify(Alert::info("EDGE PORTFOLIO", lines.join("\n")))
             .await;
@@ -1085,15 +1077,15 @@ impl EdgeStrategy {
                     self.notify(Alert::info(
                         "EDGE EXIT",
                         format!(
-                            "\u{1f534} EXIT: {}\n\
-                             \u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\n\
-                             \u{1f4b5} P&L: ${:.2} \u{00b7} \u{23f1}\u{fe0f} Held: {}\n\
-                             \u{1f4cd} Entry: ${:.6} \u{2192} Exit: ${:.6}\n\
-                             \u{1f3af} Reason: {}",
-                            pos_symbol,
-                            pnl, held_str,
-                            pos_entry_price, order.target_price,
-                            tier_str,
+                            "EDGE EXIT: {symbol}\n\
+                             P&L: ${pnl:.2} | held {held}\n\
+                             ${entry:.6} -> ${exit:.6} | {tier}",
+                            symbol = pos_symbol,
+                            pnl = pnl,
+                            held = held_str,
+                            entry = pos_entry_price,
+                            exit = order.target_price,
+                            tier = tier_str,
                         ),
                     ))
                     .await;
@@ -2126,6 +2118,7 @@ impl EdgeStrategy {
                 opened_at: Utc::now().timestamp(),
                 status: crate::types::PositionStatus::Open,
                 exit_retry_count: 0,
+                pnl_accumulated: false,
             };
 
             match exit_mode {
@@ -2345,7 +2338,7 @@ impl EdgeStrategy {
             self.risk_gate.write().await.record_trade(&trade);
 
             let confirmation_tag = if self.smart_money_cache.contains_key(&candidate.mint) {
-                " (\u{1f40b} confirmed)"
+                " (confirmed)"
             } else {
                 ""
             };
@@ -2370,21 +2363,20 @@ impl EdgeStrategy {
             self.notify(Alert::info(
                 "EDGE ENTRY",
                 format!(
-                    "\u{1f7e2} ENTRY: {}\n\
-                     \u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\u{2501}\n\
-                     \u{1f4b0} Size: ${:.2} (of ${:.2})\n\
-                     \u{1f4ca} Score: {:.2}{}\n\
-                     \u{1f4cd} Price: ${:.6}\n\
-                     \u{1f3af} TP1: +{}% \u{00b7} \u{1f6d1} Stop: -{}%\n\
-                     \u{1f4e1} Source: {}\n\
-                     \u{1f517} <a href=\"https://dexscreener.com/solana/{}\">DexScreener</a> \u{00b7} <a href=\"https://solscan.io/token/{}\">Solscan</a>",
-                    candidate.symbol,
-                    position_size, effective,
-                    candidate.signal_score, confirmation_tag,
-                    entry_price,
-                    self.config.take_profit_tier1_pct, self.config.trailing_stop_pct,
-                    source_str,
-                    candidate.mint, candidate.mint,
+                    "EDGE ENTRY: {symbol}\n\
+                     ${size:.2} / ${budget:.2} | score {score:.2} | {source}{confirm}\n\
+                     Price: ${price:.6} | TP1: +{tp}% | Stop: -{stop}%\n\
+                     dexscreener.com/solana/{mint}",
+                    symbol = candidate.symbol,
+                    size = position_size,
+                    budget = effective,
+                    score = candidate.signal_score,
+                    source = source_str,
+                    confirm = confirmation_tag,
+                    price = entry_price,
+                    tp = self.config.take_profit_tier1_pct,
+                    stop = self.config.trailing_stop_pct,
+                    mint = candidate.mint,
                 ),
             ))
             .await;
@@ -2494,7 +2486,7 @@ impl EdgeStrategy {
                     continue;
                 }
 
-                info!(
+                debug!(
                     wallet = &trade.wallet[..8.min(trade.wallet.len())],
                     mint = &trade.mint[..8.min(trade.mint.len())],
                     sol = trade.sol_amount,
@@ -2513,6 +2505,13 @@ impl EdgeStrategy {
                     },
                 );
             }
+        }
+
+        if !self.smart_money_cache.is_empty() {
+            info!(
+                cache_size = self.smart_money_cache.len(),
+                "smart money cache active"
+            );
         }
     }
 
@@ -2609,6 +2608,29 @@ impl EdgeStrategy {
         let min_score = self.config.min_signal_score;
         let mut total_invested_usd = scout_usd;
 
+        // Abort if all intel sources failed — prevents blind entry with default score
+        if intel_result.holder_count == 0
+            && intel_result.liquidity_usd == 0.0
+            && !intel_result.has_website
+            && !intel_result.has_twitter
+            && !intel_result.has_telegram
+        {
+            warn!(mint = %mint, score = score, "scout aborted: all intel sources returned empty data");
+            let sell_order = SwapOrder {
+                input_mint: mint.clone(),
+                output_mint: crate::types::USDC_MINT.to_string(),
+                amount_lamports: token_amount_raw,
+                slippage_bps: Some(self.config.slippage_exit_bps),
+                output_decimals: None,
+                input_decimals: Some(6),
+                pool_liquidity_usd: None,
+            };
+            if let Err(e) = self.executor.execute_swap(&sell_order).await {
+                warn!(mint = %mint, error = %e, "failed to sell scout tokens back");
+            }
+            return Ok(());
+        }
+
         if score >= min_score {
             // SCALE IN
             info!(mint = %mint, score = score, "scout validated, scaling in");
@@ -2684,6 +2706,7 @@ impl EdgeStrategy {
                 opened_at: chrono::Utc::now().timestamp(),
                 status: crate::types::PositionStatus::Open,
                 exit_retry_count: 0,
+                pnl_accumulated: false,
             };
 
             match exit_mode {

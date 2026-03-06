@@ -55,7 +55,7 @@ fn source_quality_score(source: &SignalSource) -> f64 {
         SignalSource::PumpFunGraduated => 0.95,
         SignalSource::JupiterOrganicScore => 0.9,
         SignalSource::DexScreenerNewListing => 0.85,
-        SignalSource::JupiterTrending => 0.8,
+        SignalSource::JupiterTrending => 0.0, // Deprecated: no longer fetched by scanner
         SignalSource::DexScreenerBoosted => 0.7,
         SignalSource::JupiterTopTraded => 0.6,
         SignalSource::JupiterRecent => 0.5,
@@ -407,7 +407,7 @@ mod tests {
             holder_count: Some(1000),
             audit_mint_disabled: Some(true),
             audit_freeze_disabled: Some(true),
-            source: SignalSource::JupiterTrending,
+            source: SignalSource::JupiterOrganicScore,
             signal_score: 0.0,
             discovered_at: 0,
             decimals: 9,

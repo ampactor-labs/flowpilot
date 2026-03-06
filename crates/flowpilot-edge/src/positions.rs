@@ -63,6 +63,7 @@ impl EdgePositionManager {
             opened_at: chrono::Utc::now().timestamp(),
             status: PositionStatus::Open,
             exit_retry_count: 0,
+            pnl_accumulated: false,
         };
         self.positions.push(position.clone());
         position
@@ -218,6 +219,11 @@ impl EdgePositionManager {
                         o.status = TriggerOrderStatus::Cancelled;
                     }
                 }
+                // Accumulate PnL into cumulative total so it survives pruning
+                let exit_proceeds: Decimal = pos.partial_exits.iter().map(|e| e.usd_received).sum();
+                let pnl = exit_proceeds - pos.entry_amount_usd;
+                self.cumulative_realized_pnl += pnl;
+                pos.pnl_accumulated = true;
             } else {
                 pos.status = PositionStatus::PartiallyExited;
             }
@@ -361,7 +367,7 @@ impl EdgePositionManager {
         let exit_proceeds: Decimal = self
             .positions
             .iter()
-            .filter(|p| matches!(p.status, PositionStatus::Closed(_)))
+            .filter(|p| matches!(p.status, PositionStatus::Closed(_)) && !p.pnl_accumulated)
             .flat_map(|p| &p.partial_exits)
             .map(|e| e.usd_received)
             .sum();
@@ -369,11 +375,10 @@ impl EdgePositionManager {
         let entry_costs: Decimal = self
             .positions
             .iter()
-            .filter(|p| matches!(p.status, PositionStatus::Closed(_)))
+            .filter(|p| matches!(p.status, PositionStatus::Closed(_)) && !p.pnl_accumulated)
             .map(|p| p.entry_amount_usd)
             .sum();
 
-        // Include cumulative P&L from pruned positions
         self.cumulative_realized_pnl + exit_proceeds - entry_costs
     }
 
@@ -538,9 +543,12 @@ impl EdgePositionManager {
                 if p.opened_at > cutoff_ts {
                     true
                 } else {
-                    // About to be pruned — accumulate its P&L
-                    let exit_value: Decimal = p.partial_exits.iter().map(|e| e.usd_received).sum();
-                    pnl_from_pruned += exit_value - p.entry_amount_usd;
+                    // About to be pruned — accumulate its P&L only if not already done
+                    if !p.pnl_accumulated {
+                        let exit_value: Decimal =
+                            p.partial_exits.iter().map(|e| e.usd_received).sum();
+                        pnl_from_pruned += exit_value - p.entry_amount_usd;
+                    }
                     false
                 }
             })
@@ -1384,6 +1392,7 @@ mod tests {
             opened_at: 1000,
             status: PositionStatus::Open,
             exit_retry_count: 0,
+            pnl_accumulated: false,
         };
         // Add a NeedsExitPlacement position
         let needs_exit_pos = Position {
@@ -1403,6 +1412,7 @@ mod tests {
             opened_at: 1000,
             status: PositionStatus::NeedsExitPlacement,
             exit_retry_count: 0,
+            pnl_accumulated: false,
         };
         mgr.positions.push(open_pos);
         mgr.positions.push(needs_exit_pos);

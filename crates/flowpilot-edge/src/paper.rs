@@ -657,6 +657,7 @@ mod tests {
             opened_at: 0,
             status: PositionStatus::Open,
             exit_retry_count: 0,
+            pnl_accumulated: false,
         };
 
         let orders = mgr.place_graduated_exits(&position).await.unwrap();

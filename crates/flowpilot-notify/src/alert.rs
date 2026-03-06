@@ -29,10 +29,7 @@ pub fn format_trade(trade: &Trade) -> String {
     };
 
     format!(
-        "Trade Executed\n\
-         {side} {qty} {base}/{quote} @ {price}\n\
-         Fee: {fee} {fee_asset}\n\
-         Strategy: {strategy}",
+        "{side} {qty} {base}/{quote} @ {price} | fee: {fee} {fee_asset} | {strategy}",
         qty = trade.quantity,
         base = trade.pair.base,
         quote = trade.pair.quote,
@@ -56,7 +53,6 @@ pub fn format_daily_report(report: &DailyReport) -> String {
 
     let mut msg = format!(
         "Daily Report - {date}\n\
-         \n\
          Realized P&L: {realized}\n\
          Unrealized P&L: {unrealized}\n\
          Total Trades: {total}\n\

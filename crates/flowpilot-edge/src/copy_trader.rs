@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::config::EdgeConfig;
 use crate::solana_tracker::SolanaTrackerClient;
@@ -112,7 +112,7 @@ impl CopyTrader {
         let five_min_ago = now - 300;
         let mut candidates = Vec::new();
 
-        for wallet in &wallets {
+        for (i, wallet) in wallets.iter().enumerate() {
             let label = format!("{}...{}", &wallet[..4], &wallet[wallet.len() - 4..]);
 
             // Try Solana Tracker first, fall back to Helius
@@ -134,6 +134,13 @@ impl CopyTrader {
                             ));
                         }
                         continue; // ST succeeded, skip Helius for this wallet
+                    }
+                    Err(e) if e.to_string().contains("429") => {
+                        warn!(
+                            remaining = wallets.len() - (i + 1),
+                            "ST rate limited, skipping remaining wallets"
+                        );
+                        break;
                     }
                     Err(e) => {
                         warn!(wallet = &wallet[..8], error = %e, "solana tracker wallet_trades failed, trying helius");
@@ -194,7 +201,7 @@ impl CopyTrader {
             );
         } else {
             for c in &candidates {
-                info!(mint = %c.mint, "copy signal: smart money bought token");
+                debug!(mint = %c.mint, "copy signal: smart money bought token");
             }
             info!(count = candidates.len(), "copy trade signals found");
         }

@@ -1,6 +1,7 @@
 #![allow(missing_docs)]
 
 mod cli;
+mod logging;
 mod lp_commands;
 mod lp_strategy;
 mod orchestrator;
@@ -11,6 +12,8 @@ use std::sync::Arc;
 use clap::Parser;
 use rust_decimal::Decimal;
 use tokio::sync::RwLock;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, fmt};
 
 use cli::{Cli, Command, LpSubcommand, StrategyChoice};
@@ -27,6 +30,7 @@ async fn main() -> anyhow::Result<()> {
             config,
             paper,
             strategy,
+            fresh,
         } => {
             let mut app_config = AppConfig::load(&config)?;
 
@@ -35,14 +39,12 @@ async fn main() -> anyhow::Result<()> {
                 app_config.mode = flowpilot_core::config::TradingMode::Paper;
             }
 
-            // Initialize logging with colored output
+            // Initialize logging with edge-aware colored output
             let filter = EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| EnvFilter::new(&app_config.log_level));
-            fmt()
-                .with_env_filter(filter)
-                .with_target(true)
-                .with_thread_ids(false)
-                .with_ansi(true)
+            tracing_subscriber::registry()
+                .with(filter)
+                .with(logging::edge_log_layer())
                 .init();
 
             // Startup banner
@@ -58,6 +60,11 @@ async fn main() -> anyhow::Result<()> {
                 .parent()
                 .unwrap_or(std::path::Path::new("."));
             std::fs::create_dir_all(db_dir)?;
+
+            // --fresh: backup existing state files so strategy starts clean
+            if fresh {
+                backup_state_files(&app_config)?;
+            }
 
             let orchestrator = Orchestrator::new(app_config, strategy);
             orchestrator.run().await?;
@@ -589,6 +596,24 @@ fn run_metrics(db_path: &str, strategy_filter: Option<&str>) -> anyhow::Result<(
         );
     }
 
+    Ok(())
+}
+
+/// Backup state files for strategies so they start fresh.
+/// Renames `edge_positions.json` → `edge_positions.json.bak.{timestamp}`.
+fn backup_state_files(config: &AppConfig) -> anyhow::Result<()> {
+    if let Some(ref edge_cfg) = config.edge {
+        let path = std::path::Path::new(&edge_cfg.data_dir).join("edge_positions.json");
+        if path.exists() {
+            let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+            let backup = path.with_extension(format!("json.bak.{}", ts));
+            std::fs::rename(&path, &backup)?;
+            tracing::info!(
+                backup = %backup.display(),
+                "--fresh: backed up existing positions"
+            );
+        }
+    }
     Ok(())
 }
 

@@ -1,16 +1,15 @@
 //! Multi-source token scanner (Jupiter Token API v2 + DexScreener).
 //!
-//! Scans five data sources concurrently for trending, high-momentum tokens on
+//! Scans four data sources concurrently for trending, high-momentum tokens on
 //! Solana, deduplicates by mint, applies pre-filters, scores each candidate,
 //! and returns the top 20 sorted by signal score.
 //!
 //! ## Data Sources
 //!
-//! 1. Jupiter top trending (1h)
-//! 2. Jupiter top organic score (1h)
-//! 3. Jupiter top traded (1h)
-//! 4. Jupiter recently listed
-//! 5. DexScreener boosted tokens (Solana only)
+//! 1. Jupiter top organic score (1h)
+//! 2. Jupiter top traded (1h)
+//! 3. Jupiter recently listed
+//! 4. DexScreener boosted tokens (Solana only)
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -250,17 +249,15 @@ impl EdgeScanner {
         }
     }
 
-    /// Scan all 4 Jupiter Token API v2 endpoints concurrently.
+    /// Scan all 3 Jupiter Token API v2 endpoints concurrently.
     async fn scan_jupiter(&self) -> Vec<EdgeCandidate> {
         let base = self.jupiter_base_url();
 
-        let url_trending = format!("{base}/tokens/v2/toptrending/1h?limit=20");
         let url_organic = format!("{base}/tokens/v2/toporganicscore/1h?limit=20");
         let url_traded = format!("{base}/tokens/v2/toptraded/1h?limit=20");
         let url_recent = format!("{base}/tokens/v2/recent?limit=20");
 
-        let (trending, organic, traded, recent) = tokio::join!(
-            self.fetch_jupiter_tokens(&url_trending, "trending"),
+        let (organic, traded, recent) = tokio::join!(
             self.fetch_jupiter_tokens(&url_organic, "organic"),
             self.fetch_jupiter_tokens(&url_traded, "traded"),
             self.fetch_jupiter_tokens(&url_recent, "recent"),
@@ -270,7 +267,6 @@ impl EdgeScanner {
         let mut candidates = Vec::new();
 
         let sources = [
-            (trending, SignalSource::JupiterTrending),
             (organic, SignalSource::JupiterOrganicScore),
             (traded, SignalSource::JupiterTopTraded),
             (recent, SignalSource::JupiterRecent),
