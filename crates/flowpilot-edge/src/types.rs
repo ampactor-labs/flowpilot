@@ -204,6 +204,8 @@ pub struct NewPosition {
     pub trigger_orders: Vec<TriggerOrder>,
     /// Token decimal places (e.g., 9 for most SPL tokens).
     pub token_decimals: u8,
+    /// Signal source that originated this position (for slot reservation logic).
+    pub source_tag: Option<String>,
 }
 
 /// A tracked trading position with graduated exit orders.
@@ -246,6 +248,9 @@ pub struct Position {
     /// Whether this position's PnL has been accumulated into cumulative_realized_pnl.
     #[serde(default)]
     pub pnl_accumulated: bool,
+    /// Signal source that originated this position (for slot reservation logic).
+    #[serde(default)]
+    pub source_tag: Option<String>,
 }
 
 /// Record of a partial exit (one tier filled).
@@ -366,6 +371,13 @@ pub trait SafetyGate: Send + Sync {
         mint: &str,
         candidate: Option<&EdgeCandidate>,
     ) -> anyhow::Result<SafetyResult>;
+
+    /// Shield-only check: runs ONLY the Jupiter Shield honeypot layer.
+    /// Used for fresh graduates where audit/RugCheck data isn't available yet.
+    /// Default falls back to the full `check()`.
+    async fn check_shield_only(&self, mint: &str) -> anyhow::Result<SafetyResult> {
+        self.check(mint, None).await
+    }
 }
 
 /// Executes swaps on-chain via Jupiter Ultra.
@@ -500,6 +512,7 @@ mod tests {
             status: PositionStatus::PartiallyExited,
             exit_retry_count: 0,
             pnl_accumulated: false,
+            source_tag: None,
         }
     }
 

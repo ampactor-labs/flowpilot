@@ -36,9 +36,9 @@ use crate::pumpfun_stream::{DumpAlert, GraduatedToken, WalletTrade};
 use crate::scoring;
 use crate::solana_tracker::SolanaTrackerClient;
 use crate::types::{
-    CloseReason, EdgeCommand, EdgeStatusSnapshot, NewPosition, Position, PositionStatus,
-    SafetyGate, SignalSource, SwapExecutor, SwapOrder, TokenScanner, TriggerManager,
-    TriggerOrderStatus, USDC_MINT, WSOL_MINT,
+    CloseReason, EdgeCandidate, EdgeCommand, EdgeStatusSnapshot, NewPosition, Position,
+    PositionStatus, SafetyGate, SignalSource, SwapExecutor, SwapOrder, TokenScanner,
+    TriggerManager, TriggerOrderStatus, USDC_MINT, WSOL_MINT,
 };
 
 /// Injected dependencies for EdgeStrategy construction.
@@ -115,6 +115,8 @@ pub struct EdgeStrategy {
     paused: bool,
     /// Recently closed mints with close timestamps — prevents re-entry death loops.
     recently_closed: HashMap<String, i64>,
+    /// Buffer of graduated tokens awaiting entry (retried each fast_tick).
+    graduate_buffer: Vec<GraduatedToken>,
 }
 
 /// Cached smart money signal for confirmation mode.
@@ -163,6 +165,7 @@ impl EdgeStrategy {
             smart_money_cache: HashMap::new(),
             paused: false,
             recently_closed: HashMap::new(),
+            graduate_buffer: Vec::new(),
         }
     }
 
@@ -552,8 +555,46 @@ impl EdgeStrategy {
             self.process_curve_signals().await;
         }
 
-        // NEW: drain real-time wallet trade signals into smart money cache
-        self.drain_wallet_trades();
+        // NEW: drain real-time wallet trade signals and trigger immediate entries
+        let new_smart_money = self.drain_wallet_trades();
+        if !self.paused {
+            for signal in new_smart_money {
+                let dynamic_max = self.positions.dynamic_max_positions();
+                if self.positions.open_count() >= dynamic_max {
+                    break;
+                }
+                let is_held = self
+                    .positions
+                    .open_positions()
+                    .iter()
+                    .any(|p| p.mint == signal.mint);
+                if is_held || self.recently_closed.contains_key(&signal.mint) {
+                    continue;
+                }
+                info!(
+                    wallet = &signal.wallet[..8.min(signal.wallet.len())],
+                    mint = &signal.mint[..8.min(signal.mint.len())],
+                    symbol = %signal.symbol,
+                    "SMART MONEY IMMEDIATE ENTRY"
+                );
+                if let Err(e) = self
+                    .scout_and_scale(
+                        signal.mint.clone(),
+                        signal.symbol.clone(),
+                        SignalSource::CopyTrade {
+                            wallet: signal.wallet.clone(),
+                            wallet_label: format!(
+                                "pumpportal:{}",
+                                &signal.wallet[..8.min(signal.wallet.len())]
+                            ),
+                        },
+                    )
+                    .await
+                {
+                    warn!(error = %e, "smart money immediate entry failed");
+                }
+            }
+        }
 
         // 1b. RETRY EXIT PLACEMENT for positions that failed on entry
         let needs_exits: Vec<Position> = self.positions.positions_needing_exits();
@@ -1688,7 +1729,20 @@ impl EdgeStrategy {
         }
 
         let dynamic_max = self.positions.dynamic_max_positions();
-        let available_slots = dynamic_max.saturating_sub(self.positions.open_count());
+        let open_count = self.positions.open_count();
+
+        // Reserve 1 slot for real-time signals if none exist yet
+        let has_realtime = self.positions.open_positions().iter().any(|p| {
+            p.source_tag.as_deref().is_some_and(|s| {
+                s == "PumpFunGraduated" || s == "BondingCurveEntry" || s.starts_with("CopyTrade")
+            })
+        });
+        let scanner_max = if has_realtime {
+            dynamic_max
+        } else {
+            dynamic_max.saturating_sub(1)
+        };
+        let available_slots = scanner_max.saturating_sub(open_count);
         if available_slots == 0 {
             return;
         }
@@ -1713,6 +1767,7 @@ impl EdgeStrategy {
 
         // Add graduated tokens from PumpPortal WebSocket (real-time pump.fun graduates)
         // Enrich via DexScreener so we have real symbol/liquidity/volume data.
+        // If enrichment returns empty (common for fresh grads), create minimal candidates.
         if let Some(ref mut rx) = self.pumpfun_rx {
             let mut graduated_mints = Vec::new();
             while let Ok(token) = rx.try_recv() {
@@ -1720,13 +1775,47 @@ impl EdgeStrategy {
             }
             if !graduated_mints.is_empty() {
                 let count = graduated_mints.len();
+                let all_mints: HashSet<String> = graduated_mints.iter().cloned().collect();
                 let enriched = self
                     .scanner
                     .enrich_mints(graduated_mints, SignalSource::PumpFunGraduated)
                     .await;
+                let enriched_mints: HashSet<String> =
+                    enriched.iter().map(|c| c.mint.clone()).collect();
+                // Create minimal fallback candidates for mints that enrichment missed
+                let now = chrono::Utc::now().timestamp();
+                let mut fallback_count = 0usize;
+                for mint in all_mints.difference(&enriched_mints) {
+                    let symbol = format!("{}...", &mint[..6.min(mint.len())]);
+                    let mut c = EdgeCandidate {
+                        mint: mint.clone(),
+                        symbol,
+                        name: String::new(),
+                        price_usd: 0.0,
+                        price_change_5m: 0.0,
+                        price_change_1h: 0.0,
+                        price_change_24h: 0.0,
+                        volume_24h: 0.0,
+                        liquidity_usd: 0.0,
+                        market_cap: None,
+                        organic_score: None,
+                        holder_count: None,
+                        audit_mint_disabled: None,
+                        audit_freeze_disabled: None,
+                        source: SignalSource::PumpFunGraduated,
+                        signal_score: 0.0,
+                        discovered_at: now,
+                        decimals: 6,
+                        buy_pressure_1h: None,
+                    };
+                    c.signal_score = scoring::score_candidate(&c);
+                    candidates.push(c);
+                    fallback_count += 1;
+                }
                 info!(
                     raw = count,
                     enriched = enriched.len(),
+                    fallback = fallback_count,
                     "pump.fun graduates: enriched via DexScreener"
                 );
                 for mut c in enriched {
@@ -2119,6 +2208,7 @@ impl EdgeStrategy {
                 status: crate::types::PositionStatus::Open,
                 exit_retry_count: 0,
                 pnl_accumulated: false,
+                source_tag: Some(format!("{:?}", candidate.source)),
             };
 
             match exit_mode {
@@ -2258,6 +2348,7 @@ impl EdgeStrategy {
                         token_amount,
                         trigger_orders: Vec::new(),
                         token_decimals: candidate.decimals,
+                        source_tag: Some(format!("{:?}", candidate.source)),
                     });
                     self.positions
                         .mark_needs_exit_placement_by_mint(&candidate.mint);
@@ -2295,6 +2386,7 @@ impl EdgeStrategy {
                             token_amount,
                             trigger_orders: Vec::new(),
                             token_decimals: candidate.decimals,
+                            source_tag: Some(format!("{:?}", candidate.source)),
                         });
                         self.positions
                             .mark_needs_exit_placement_by_mint(&candidate.mint);
@@ -2315,6 +2407,7 @@ impl EdgeStrategy {
                 token_amount,
                 trigger_orders,
                 token_decimals: candidate.decimals,
+                source_tag: Some(format!("{:?}", candidate.source)),
             });
 
             // Eager save after opening position
@@ -2390,37 +2483,99 @@ impl EdgeStrategy {
         }
     }
 
-    /// Process pump.fun graduated tokens immediately.
+    /// Process pump.fun graduated tokens with retry buffer.
+    /// Drains new graduates into the buffer, then attempts entry for buffered tokens.
+    /// Failed entries remain in the buffer for retry on the next fast_tick.
     async fn process_pumpfun_graduates(&mut self) {
+        // Drain new graduates into buffer
         if let Some(ref mut rx) = self.pumpfun_rx {
-            let mut graduated_mints = Vec::new();
             while let Ok(token) = rx.try_recv() {
-                graduated_mints.push(token.mint);
+                self.graduate_buffer.push(token);
             }
-            if graduated_mints.is_empty() {
-                return;
+        }
+        if self.graduate_buffer.is_empty() {
+            return;
+        }
+
+        let dynamic_max = self.positions.dynamic_max_positions();
+        let available_slots = dynamic_max.saturating_sub(self.positions.open_count());
+
+        // Even if no slots, keep buffer but trim stale entries
+        if available_slots == 0 {
+            let now = chrono::Utc::now().timestamp();
+            self.graduate_buffer.retain(|t| now - t.received_at < 120);
+            if self.graduate_buffer.len() > 10 {
+                self.graduate_buffer
+                    .drain(..self.graduate_buffer.len() - 10);
+            }
+            return;
+        }
+
+        let now = chrono::Utc::now().timestamp();
+        let mut to_remove = Vec::new();
+        let mut entries_made = 0;
+
+        // Clone buffer fields to avoid holding immutable borrow on self during scout_and_scale
+        let snapshot: Vec<(usize, String, String, i64)> = self
+            .graduate_buffer
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (i, t.mint.clone(), t.symbol.clone(), t.received_at))
+            .collect();
+
+        for (idx, mint, symbol, received_at) in &snapshot {
+            if entries_made >= available_slots {
+                break;
             }
 
-            let dynamic_max = self.positions.dynamic_max_positions();
-            let available_slots = dynamic_max.saturating_sub(self.positions.open_count());
-            if available_slots == 0 {
-                return;
+            // Expire stale graduates (>2 min old)
+            if now - received_at > 120 {
+                to_remove.push(*idx);
+                continue;
             }
 
-            for mint in graduated_mints.into_iter().take(available_slots) {
-                let is_held = self
-                    .positions
-                    .open_positions()
-                    .iter()
-                    .any(|p| p.mint == mint);
-                if is_held || self.recently_closed.contains_key(&mint) {
-                    continue;
+            // Wait for post-graduation selloff to settle (15s cooldown)
+            let age_secs = now - received_at;
+            if age_secs < 15 {
+                debug!(
+                    mint = &mint[..8.min(mint.len())],
+                    age_secs, "graduate cooling off (post-graduation selloff window)"
+                );
+                continue;
+            }
+
+            let is_held = self
+                .positions
+                .open_positions()
+                .iter()
+                .any(|p| p.mint == *mint);
+            if is_held || self.recently_closed.contains_key(mint.as_str()) {
+                to_remove.push(*idx);
+                continue;
+            }
+
+            match self
+                .scout_and_scale(mint.clone(), symbol.clone(), SignalSource::PumpFunGraduated)
+                .await
+            {
+                Ok(()) => {
+                    to_remove.push(*idx);
+                    entries_made += 1;
                 }
-
-                if let Err(e) = self.scout_and_scale(mint).await {
-                    warn!(error = %e, "scout and scale failed");
+                Err(e) => {
+                    warn!(
+                        mint = &mint[..8.min(mint.len())],
+                        error = %e,
+                        "graduate scout failed, will retry next tick"
+                    );
+                    // Don't remove — retry next tick
                 }
             }
+        }
+
+        // Remove processed entries (reverse to preserve indices)
+        for idx in to_remove.into_iter().rev() {
+            self.graduate_buffer.remove(idx);
         }
     }
 
@@ -2461,7 +2616,14 @@ impl EdgeStrategy {
                 );
 
                 // Use scout_and_scale for the entry — it handles safety, sizing, and exit placement
-                if let Err(e) = self.scout_and_scale(signal.mint).await {
+                if let Err(e) = self
+                    .scout_and_scale(
+                        signal.mint,
+                        signal.symbol.clone(),
+                        SignalSource::BondingCurveEntry,
+                    )
+                    .await
+                {
                     warn!(error = %e, symbol = %signal.symbol, "curve entry scout_and_scale failed");
                 }
             }
@@ -2470,13 +2632,16 @@ impl EdgeStrategy {
 
     /// Drain real-time wallet trade events from PumpPortal into smart_money_cache.
     /// Called every fast_tick (~5s) to keep the cache fresh.
-    fn drain_wallet_trades(&mut self) {
+    /// Returns new buy signals that should trigger immediate entry.
+    fn drain_wallet_trades(&mut self) -> Vec<SmartMoneySignal> {
         let cache_ttl = self.config.smart_money_cache_ttl_secs as i64;
 
         // Prune expired entries
         let now = chrono::Utc::now().timestamp();
         self.smart_money_cache
             .retain(|_, sig| now - sig.received_at < cache_ttl);
+
+        let mut new_signals = Vec::new();
 
         // Drain new events
         if let Some(ref mut rx) = self.wallet_trade_rx {
@@ -2486,24 +2651,31 @@ impl EdgeStrategy {
                     continue;
                 }
 
+                let is_new = !self.smart_money_cache.contains_key(&trade.mint);
+
                 debug!(
                     wallet = &trade.wallet[..8.min(trade.wallet.len())],
                     mint = &trade.mint[..8.min(trade.mint.len())],
                     sol = trade.sol_amount,
                     symbol = %trade.symbol,
+                    is_new,
                     "smart money buy cached for confirmation"
                 );
 
-                self.smart_money_cache.insert(
-                    trade.mint.clone(),
-                    SmartMoneySignal {
-                        wallet: trade.wallet,
-                        mint: trade.mint,
-                        sol_amount: trade.sol_amount,
-                        symbol: trade.symbol,
-                        received_at: trade.received_at,
-                    },
-                );
+                let signal = SmartMoneySignal {
+                    wallet: trade.wallet,
+                    mint: trade.mint,
+                    sol_amount: trade.sol_amount,
+                    symbol: trade.symbol,
+                    received_at: trade.received_at,
+                };
+
+                // New signal (not already cached) — candidate for immediate entry
+                if is_new {
+                    new_signals.push(signal.clone());
+                }
+
+                self.smart_money_cache.insert(signal.mint.clone(), signal);
             }
         }
 
@@ -2513,6 +2685,8 @@ impl EdgeStrategy {
                 "smart money cache active"
             );
         }
+
+        new_signals
     }
 
     /// Drain dump alerts and emergency-exit any open positions for the affected mints.
@@ -2544,8 +2718,43 @@ impl EdgeStrategy {
     }
 
     /// The core Scout-and-Scale entry flow.
-    async fn scout_and_scale(&mut self, mint: String) -> anyhow::Result<()> {
-        info!(mint = %mint, "scout-and-scale flow starting");
+    /// `source` indicates where the signal came from — fresh graduates skip the
+    /// empty-intel abort gate and get a Shield-only safety check before buying.
+    /// `hint_symbol` provides a symbol hint (e.g., from PumpPortal event) to use as fallback.
+    async fn scout_and_scale(
+        &mut self,
+        mint: String,
+        hint_symbol: String,
+        source: SignalSource,
+    ) -> anyhow::Result<()> {
+        info!(mint = %mint, source = ?source, "scout-and-scale flow starting");
+
+        let is_fresh_grad = matches!(
+            source,
+            SignalSource::PumpFunGraduated | SignalSource::BondingCurveEntry
+        );
+
+        // For fresh graduates: run Shield-only check BEFORE spending capital
+        if is_fresh_grad {
+            match self.safety.check_shield_only(&mint).await {
+                Ok(result) if !result.is_safe => {
+                    warn!(
+                        mint = %mint,
+                        warnings = ?result.shield_warnings,
+                        "shield-only check failed for fresh grad, skipping"
+                    );
+                    return Ok(());
+                }
+                Ok(_) => {
+                    info!(mint = %mint, "shield-only check passed for fresh grad");
+                }
+                Err(e) => {
+                    warn!(mint = %mint, error = %e, "shield-only check errored, skipping");
+                    return Ok(());
+                }
+            }
+        }
+
         let scout_usd = {
             let effective = self.positions.effective_budget();
             let dynamic_max = self.positions.dynamic_max_positions();
@@ -2555,12 +2764,24 @@ impl EdgeStrategy {
             let raw_rem = effective - self.positions.total_invested();
             let reserve_rem = effective * self.config.deploy_reserve_pct / dec!(100);
             let remaining_usdc = (raw_rem - reserve_rem).max(Decimal::ZERO);
-            let projected_scale_in = remaining_usdc / Decimal::from(remaining_slots as u64);
-            (projected_scale_in * dec!(0.10)).max(self.config.scout_buy_usd)
+            let per_slot = remaining_usdc / Decimal::from(remaining_slots as u64);
+            if per_slot <= self.config.scout_buy_usd * dec!(1.5) {
+                // Per-slot budget too small for meaningful scout/scale split — buy full slot
+                per_slot.max(self.config.min_position_usd)
+            } else {
+                (per_slot * dec!(0.10)).max(self.config.scout_buy_usd)
+            }
         };
 
         if scout_usd <= Decimal::ZERO {
             warn!("scout buy disabled, skipping pump.fun token");
+            return Ok(());
+        }
+
+        // Fee gate: skip if fees would dominate the position
+        let fee_pct = self.config.est_round_trip_fee_usd / scout_usd;
+        if fee_pct > dec!(0.40) {
+            debug!(scout_usd = %scout_usd, fee_pct = %fee_pct, "scout: fees too high vs position size, skipping");
             return Ok(());
         }
 
@@ -2608,8 +2829,11 @@ impl EdgeStrategy {
         let min_score = self.config.min_signal_score;
         let mut total_invested_usd = scout_usd;
 
-        // Abort if all intel sources failed — prevents blind entry with default score
-        if intel_result.holder_count == 0
+        // Abort if all intel sources failed — prevents blind entry with default score.
+        // Fresh graduates (PumpFunGraduated, BondingCurveEntry) skip this gate because
+        // intel APIs return empty data for 0-second-old tokens. Shield was already checked above.
+        if !is_fresh_grad
+            && intel_result.holder_count == 0
             && intel_result.liquidity_usd == 0.0
             && !intel_result.has_website
             && !intel_result.has_twitter
@@ -2636,11 +2860,15 @@ impl EdgeStrategy {
             info!(mint = %mint, score = score, "scout validated, scaling in");
 
             let effective = self.positions.effective_budget();
+            let dynamic_max = self.positions.dynamic_max_positions();
+            let remaining_slots = dynamic_max
+                .saturating_sub(self.positions.open_count())
+                .max(1);
             let raw_rem = effective - self.positions.total_invested();
             let reserve_rem = effective * self.config.deploy_reserve_pct / dec!(100);
             let remaining_usdc = (raw_rem - reserve_rem).max(Decimal::ZERO);
-
-            let scale_in_usd = self.config.max_position_usd.min(remaining_usdc) - scout_usd;
+            let per_slot = remaining_usdc / Decimal::from(remaining_slots as u64);
+            let scale_in_usd = self.config.max_position_usd.min(per_slot) - scout_usd;
 
             if scale_in_usd > Decimal::ZERO {
                 let scale_lamports = (scale_in_usd * dec!(1_000_000)).to_u64().unwrap_or(0);
@@ -2683,10 +2911,12 @@ impl EdgeStrategy {
             let mut trigger_orders = Vec::new();
             let mut exit_placement_ok = true;
 
-            let symbol = if intel_result.symbol.is_empty() {
-                format!("{}…", &mint[..6.min(mint.len())])
-            } else {
+            let symbol = if !intel_result.symbol.is_empty() {
                 intel_result.symbol.clone()
+            } else if !hint_symbol.is_empty() {
+                hint_symbol.clone()
+            } else {
+                format!("{}…", &mint[..6.min(mint.len())])
             };
 
             let temp_pos = crate::types::Position {
@@ -2707,6 +2937,7 @@ impl EdgeStrategy {
                 status: crate::types::PositionStatus::Open,
                 exit_retry_count: 0,
                 pnl_accumulated: false,
+                source_tag: Some(format!("{:?}", source)),
             };
 
             match exit_mode {
@@ -2783,6 +3014,7 @@ impl EdgeStrategy {
                 token_amount,
                 trigger_orders,
                 token_decimals,
+                source_tag: Some(format!("{:?}", source)),
             });
 
             if !exit_placement_ok {
@@ -2902,7 +3134,6 @@ impl Strategy for EdgeStrategy {
         let fast_secs = self.config.fast_tick_secs;
         let slow_every_n = (self.config.scan_interval_secs / fast_secs).max(1);
         let mut fast_count: u64 = 0;
-        let mut first_iteration = true;
 
         loop {
             if *shutdown.borrow() {
@@ -2918,11 +3149,10 @@ impl Strategy for EdgeStrategy {
                 }
             };
 
-            // Slow tick (every Nth fast tick, or first iteration)
+            // Slow tick (every Nth fast tick)
             fast_count += 1;
-            if first_iteration || fast_count >= slow_every_n {
+            if fast_count >= slow_every_n {
                 fast_count = 0;
-                first_iteration = false;
                 if !cb_active
                     && !self.paused
                     && let Err(e) = self.slow_tick().await

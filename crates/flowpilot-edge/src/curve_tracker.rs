@@ -192,7 +192,7 @@ impl BondingCurveTracker {
             .send(TokenSubscription::Subscribe(vec![token.mint.clone()]))
             .await;
 
-        debug!(
+        info!(
             mint = &token.mint[..8.min(token.mint.len())],
             symbol = %token.symbol,
             tracked = self.tracked.len(),
@@ -233,14 +233,45 @@ impl BondingCurveTracker {
         // Compute velocity metrics inline (avoids borrow conflict with self)
         let metrics = compute_metrics_from_trades(&state.trades, now);
 
-        // Check thresholds
-        if metrics.buy_volume_sol < self.config.curve_min_velocity_sol_5m {
+        debug!(
+            mint = &trade.mint[..8.min(trade.mint.len())],
+            buy_vol = format!("{:.3}", metrics.buy_volume_sol),
+            buyers = metrics.unique_buyers,
+            ratio = format!("{:.2}", metrics.buy_sell_ratio),
+            accel = format!("{:.2}", metrics.acceleration),
+            trades_in_window = state.trades.len(),
+            "curve velocity check"
+        );
+
+        // Check thresholds — acceleration > 2.0 allows volume down to 60% of min
+        let volume_ok = metrics.buy_volume_sol >= self.config.curve_min_velocity_sol_5m
+            || (metrics.acceleration > 2.0
+                && metrics.buy_volume_sol >= self.config.curve_min_velocity_sol_5m * 0.6);
+        if !volume_ok {
+            debug!(
+                mint = &trade.mint[..8.min(trade.mint.len())],
+                vol = format!("{:.3}", metrics.buy_volume_sol),
+                min = self.config.curve_min_velocity_sol_5m,
+                accel = format!("{:.2}", metrics.acceleration),
+                "below volume threshold"
+            );
             return;
         }
         if metrics.unique_buyers < self.config.curve_min_unique_buyers {
+            debug!(
+                mint = &trade.mint[..8.min(trade.mint.len())],
+                buyers = metrics.unique_buyers,
+                min = self.config.curve_min_unique_buyers,
+                "below unique buyers threshold"
+            );
             return;
         }
-        if metrics.buy_sell_ratio < 1.5 {
+        if metrics.buy_sell_ratio < 1.3 {
+            debug!(
+                mint = &trade.mint[..8.min(trade.mint.len())],
+                ratio = format!("{:.2}", metrics.buy_sell_ratio),
+                "below buy/sell ratio threshold (1.3)"
+            );
             return; // Need clear buying pressure
         }
 
@@ -260,12 +291,22 @@ impl BondingCurveTracker {
                     pct
                 }
                 Err(e) => {
+                    // Estimate from cumulative SOL buy volume (~85 SOL = graduation)
+                    let total_buy_sol: f64 = state
+                        .trades
+                        .iter()
+                        .filter(|t| t.is_buy)
+                        .map(|t| t.sol_amount)
+                        .sum();
+                    let estimated_pct = (total_buy_sol / 85.0 * 100.0).min(99.0);
                     warn!(
                         mint = &trade.mint[..8.min(trade.mint.len())],
                         error = %e,
-                        "moralis bonding check failed"
+                        estimated_pct = format!("{:.1}", estimated_pct),
+                        "moralis failed, estimating bonding progress from buy volume"
                     );
-                    return;
+                    state.cached_bonding_pct = Some(estimated_pct);
+                    estimated_pct
                 }
             }
         } else {

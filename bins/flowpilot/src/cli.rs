@@ -26,6 +26,10 @@ pub enum Command {
         /// Which strategy to run
         #[arg(short, long, default_value = "all")]
         strategy: StrategyChoice,
+
+        /// Start fresh: backup existing state and begin with no positions
+        #[arg(long)]
+        fresh: bool,
     },
 
     /// Show trade history and P&L summary from the database

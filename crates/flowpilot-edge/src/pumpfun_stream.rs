@@ -27,6 +27,8 @@ const DEDUP_WINDOW_SECS: i64 = 600; // 10 minutes
 pub struct GraduatedToken {
     /// Token mint address (base58).
     pub mint: String,
+    /// Token symbol (if available from PumpPortal event, may be empty).
+    pub symbol: String,
     /// Unix timestamp when we received the event.
     pub received_at: i64,
 }
@@ -260,6 +262,8 @@ struct MigrationEvent {
     mint: Option<String>,
     #[serde(default, rename = "tokenMint")]
     token_mint: Option<String>,
+    #[serde(default)]
+    symbol: Option<String>,
 }
 
 impl MigrationEvent {
@@ -455,6 +459,7 @@ async fn connect_and_stream(
             info!(mint, "GRADUATED from bonding curve");
             let token = GraduatedToken {
                 mint: mint.to_string(),
+                symbol: event.symbol.clone().unwrap_or_default(),
                 received_at: ts,
             };
             let _ = grad_tx.try_send(token);

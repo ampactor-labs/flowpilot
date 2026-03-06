@@ -114,13 +114,23 @@ impl CopyTrader {
 
         for (i, wallet) in wallets.iter().enumerate() {
             let label = format!("{}...{}", &wallet[..4], &wallet[wallet.len() - 4..]);
-
             // Try Solana Tracker first, fall back to Helius
             if let Some(ref st) = self.solana_tracker {
                 match st.wallet_trades(wallet).await {
                     Ok(trades) => {
+                        let wallet_pre_count = trades.iter().filter(|t| t.side == "buy").count();
+                        let mut wallet_post_count = 0usize;
                         for trade in &trades {
-                            if trade.side != "buy" || trade.timestamp < five_min_ago {
+                            if trade.side != "buy" {
+                                continue;
+                            }
+                            // Normalize timestamp: if > 1e12, assume milliseconds
+                            let ts = if trade.timestamp > 1_000_000_000_000 {
+                                trade.timestamp / 1000
+                            } else {
+                                trade.timestamp
+                            };
+                            if ts < five_min_ago {
                                 continue;
                             }
                             if trade.token_address.is_empty() {
@@ -132,15 +142,23 @@ impl CopyTrader {
                                 &label,
                                 now,
                             ));
+                            wallet_post_count += 1;
                         }
+                        debug!(
+                            wallet = %label,
+                            pre_filter = wallet_pre_count,
+                            post_filter = wallet_post_count,
+                            "copy trade: ST wallet scan"
+                        );
                         continue; // ST succeeded, skip Helius for this wallet
                     }
                     Err(e) if e.to_string().contains("429") => {
                         warn!(
+                            wallet = &wallet[..8],
                             remaining = wallets.len() - (i + 1),
-                            "ST rate limited, skipping remaining wallets"
+                            "ST rate limited, falling back to Helius for remaining wallets"
                         );
-                        break;
+                        // Don't break — fall through to Helius fallback below
                     }
                     Err(e) => {
                         warn!(wallet = &wallet[..8], error = %e, "solana tracker wallet_trades failed, trying helius");
@@ -163,6 +181,12 @@ impl CopyTrader {
                 Ok(txs) => {
                     for tx in txs {
                         let tx_time = tx.timestamp.unwrap_or(0);
+                        // Normalize: Helius returns seconds, but guard against ms
+                        let tx_time = if tx_time > 1_000_000_000_000 {
+                            tx_time / 1000
+                        } else {
+                            tx_time
+                        };
                         if tx_time < five_min_ago {
                             continue;
                         }
@@ -190,9 +214,20 @@ impl CopyTrader {
             }
         }
 
+        let pre_dedup = candidates.len();
+
         // Deduplicate by mint
         let mut seen = std::collections::HashSet::new();
         candidates.retain(|c| seen.insert(c.mint.clone()));
+
+        // Cap at 20 signals per cycle to prevent overwhelming the entry pipeline
+        if candidates.len() > 20 {
+            warn!(
+                pre_cap = candidates.len(),
+                "copy trade: too many signals, capping at 20"
+            );
+            candidates.truncate(20);
+        }
 
         if candidates.is_empty() {
             info!(
@@ -203,7 +238,12 @@ impl CopyTrader {
             for c in &candidates {
                 debug!(mint = %c.mint, "copy signal: smart money bought token");
             }
-            info!(count = candidates.len(), "copy trade signals found");
+            info!(
+                count = candidates.len(),
+                pre_dedup = pre_dedup,
+                wallets = wallets.len(),
+                "copy trade signals found"
+            );
         }
         Ok(candidates)
     }

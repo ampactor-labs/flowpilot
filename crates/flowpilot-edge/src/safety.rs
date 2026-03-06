@@ -300,8 +300,36 @@ impl EdgeSafetyGate {
     }
 }
 
+impl EdgeSafetyGate {
+    /// Shield-only check: runs ONLY the Jupiter Shield honeypot layer.
+    /// Used for fresh graduates where audit/RugCheck data isn't available yet.
+    async fn shield_only_impl(&self, mint: &str) -> anyhow::Result<SafetyResult> {
+        let now = chrono::Utc::now().timestamp();
+        let (shield_ok, shield_warnings) = self.check_jupiter_shield(mint).await;
+
+        let result = SafetyResult {
+            mint: mint.to_string(),
+            risk_score: 0,
+            shield_warnings,
+            can_sell: None,
+            has_liquidity: true,
+            authorities_renounced: false, // unknown for fresh grads
+            is_safe: shield_ok,
+            data_confidence: Some("shield-only".to_string()),
+            token_age_hours: None,
+            checked_at: now,
+        };
+
+        Ok(result)
+    }
+}
+
 #[async_trait::async_trait]
 impl SafetyGate for EdgeSafetyGate {
+    async fn check_shield_only(&self, mint: &str) -> anyhow::Result<SafetyResult> {
+        self.shield_only_impl(mint).await
+    }
+
     async fn check(
         &self,
         mint: &str,

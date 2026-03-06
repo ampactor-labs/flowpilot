@@ -46,6 +46,13 @@ impl SolanaTrackerClient {
 
     /// Rate-limited GET with JSON deserialization.
     async fn get<T: DeserializeOwned>(&self, path: &str) -> anyhow::Result<T> {
+        let raw = self.get_raw(path).await?;
+        Ok(serde_json::from_str(&raw)?)
+    }
+
+    /// Rate-limited GET returning the raw response body as a String.
+    /// Useful when deserialization may fail on unexpected response shapes.
+    async fn get_raw(&self, path: &str) -> anyhow::Result<String> {
         // Enforce 1 req/sec rate limit.
         {
             let mut last = self.last_request.lock().await;
@@ -77,7 +84,7 @@ impl SolanaTrackerClient {
             ));
         }
 
-        Ok(resp.json().await?)
+        Ok(resp.text().await?)
     }
 
     // ── Domain methods ──
@@ -102,9 +109,20 @@ impl SolanaTrackerClient {
     }
 
     /// Fetch token info (price, liquidity, volume, holders, etc.).
+    /// Uses raw response + manual deser to log body on parse failure (common for fresh tokens).
     pub async fn token_info(&self, mint: &str) -> anyhow::Result<TokenInfo> {
-        let resp: TokenDetailResponse = self.get(&format!("/tokens/{}", mint)).await?;
-        Ok(TokenInfo::from(resp))
+        let raw = self.get_raw(&format!("/tokens/{}", mint)).await?;
+        match serde_json::from_str::<TokenDetailResponse>(&raw) {
+            Ok(resp) => Ok(TokenInfo::from(resp)),
+            Err(e) => {
+                tracing::warn!(
+                    mint,
+                    body_preview = &raw[..200.min(raw.len())],
+                    "token_info parse failed"
+                );
+                Err(e.into())
+            }
+        }
     }
 
     /// Fetch bundler detection info for a token.
@@ -281,10 +299,16 @@ struct TokenCreation {
 struct TokenDetailPool {
     #[serde(default)]
     price: PoolPrice,
-    #[serde(default)]
-    liquidity: PoolUsd,
-    #[serde(default)]
-    market_cap: PoolUsd,
+    #[serde(
+        default = "default_zero",
+        deserialize_with = "deserialize_flexible_usd"
+    )]
+    liquidity: f64,
+    #[serde(
+        default = "default_zero",
+        deserialize_with = "deserialize_flexible_usd"
+    )]
+    market_cap: f64,
     #[serde(default)]
     txns: PoolTxns,
 }
@@ -296,15 +320,60 @@ struct PoolPrice {
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct PoolUsd {
-    #[serde(default)]
-    usd: f64,
+struct PoolTxns {
+    #[serde(
+        default = "default_zero",
+        deserialize_with = "deserialize_flexible_usd"
+    )]
+    volume: f64,
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct PoolTxns {
-    #[serde(default)]
-    volume: PoolUsd,
+fn default_zero() -> f64 {
+    0.0
+}
+
+/// Deserialize a USD value that can be either `{"usd": f64}` or a bare `f64`/`i64`.
+fn deserialize_flexible_usd<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de;
+
+    struct FlexVisitor;
+
+    impl<'de> de::Visitor<'de> for FlexVisitor {
+        type Value = f64;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a number or {\"usd\": number}")
+        }
+
+        fn visit_i64<E: de::Error>(self, v: i64) -> Result<f64, E> {
+            Ok(v as f64)
+        }
+
+        fn visit_u64<E: de::Error>(self, v: u64) -> Result<f64, E> {
+            Ok(v as f64)
+        }
+
+        fn visit_f64<E: de::Error>(self, v: f64) -> Result<f64, E> {
+            Ok(v)
+        }
+
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<f64, A::Error> {
+            let mut usd = 0.0;
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "usd" {
+                    usd = map.next_value()?;
+                } else {
+                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+            Ok(usd)
+        }
+    }
+
+    deserializer.deserialize_any(FlexVisitor)
 }
 
 /// Token info (public, flattened from nested API response).
@@ -341,9 +410,9 @@ impl From<TokenDetailResponse> for TokenInfo {
             name: resp.token.name,
             decimals: resp.token.decimals,
             price: pool.map(|p| p.price.usd).unwrap_or(0.0),
-            liquidity: pool.map(|p| p.liquidity.usd).unwrap_or(0.0),
-            volume_24h: pool.map(|p| p.txns.volume.usd).unwrap_or(0.0),
-            market_cap: pool.map(|p| p.market_cap.usd),
+            liquidity: pool.map(|p| p.liquidity).unwrap_or(0.0),
+            volume_24h: pool.map(|p| p.txns.volume).unwrap_or(0.0),
+            market_cap: pool.map(|p| p.market_cap),
             holder_count: resp.holders,
             creation_timestamp: resp.token.creation.and_then(|c| c.created_time),
         }
