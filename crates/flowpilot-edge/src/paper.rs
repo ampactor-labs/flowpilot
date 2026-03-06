@@ -116,6 +116,7 @@ impl SwapExecutor for PaperExecutor {
             debug!(
                 balance_usdc = %*balance,
                 tokens_received = %tokens_received,
+                output_mint = %order.output_mint,
                 "paper buy executed"
             );
 
@@ -142,6 +143,7 @@ impl SwapExecutor for PaperExecutor {
             debug!(
                 balance_usdc = %*balance,
                 usd_received = %usd_received,
+                input_mint = %order.input_mint,
                 "paper sell executed"
             );
 

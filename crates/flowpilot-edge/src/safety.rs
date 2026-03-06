@@ -205,10 +205,10 @@ impl EdgeSafetyGate {
 
         match st.token_bundlers(mint).await {
             Ok(info) => {
-                if info.bundler_holding_pct > self.config.max_bundler_pct {
+                if info.percentage > self.config.max_bundler_pct {
                     warn!(
                         mint,
-                        bundler_pct = info.bundler_holding_pct,
+                        bundler_pct = info.percentage,
                         threshold = self.config.max_bundler_pct,
                         "token rejected: high bundler %"
                     );

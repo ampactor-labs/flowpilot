@@ -117,7 +117,7 @@ impl CopyTrader {
 
             // Try Solana Tracker first, fall back to Helius
             if let Some(ref st) = self.solana_tracker {
-                match st.wallet_trades(wallet, 10).await {
+                match st.wallet_trades(wallet).await {
                     Ok(trades) => {
                         for trade in &trades {
                             if trade.side != "buy" || trade.timestamp < five_min_ago {

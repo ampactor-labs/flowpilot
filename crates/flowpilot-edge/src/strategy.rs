@@ -857,7 +857,14 @@ impl EdgeStrategy {
         let open = self.positions.open_positions();
         let pos_summary: String = open
             .iter()
-            .map(|p| format!("{}: {:+.1}%", p.symbol, p.pnl_pct))
+            .map(|p| {
+                let sym = if p.symbol.is_empty() {
+                    &p.mint[..8.min(p.mint.len())]
+                } else {
+                    &p.symbol
+                };
+                format!("{}: {:+.1}%", sym, p.pnl_pct)
+            })
             .collect::<Vec<_>>()
             .join(" | ");
 
@@ -1073,7 +1080,7 @@ impl EdgeStrategy {
                         usd = %usd_received,
                         pnl = %pnl,
                         held = %held_str,
-                        "\u{1f534} EXIT: {} \u{00b7} ${:.2} \u{00b7} {}", pos_symbol, usd_received, tier_str
+                        "EXIT: {} · ${:.2} · {}", pos_symbol, usd_received, tier_str
                     );
                     self.notify(Alert::info(
                         "EDGE EXIT",
@@ -2357,7 +2364,7 @@ impl EdgeStrategy {
                 max_positions = dynamic_max,
                 open = self.positions.open_count(),
                 exit_mode,
-                "\u{1f7e2} ENTRY: {} \u{00b7} ${:.2} \u{00b7} score {:.2} \u{00b7} {}",
+                "ENTRY: {} · ${:.2} · score {:.2} · {}",
                 candidate.symbol, position_size, candidate.signal_score, source_str
             );
             self.notify(Alert::info(
@@ -2492,7 +2499,7 @@ impl EdgeStrategy {
                     mint = &trade.mint[..8.min(trade.mint.len())],
                     sol = trade.sol_amount,
                     symbol = %trade.symbol,
-                    "🐋 smart money buy cached for confirmation"
+                    "smart money buy cached for confirmation"
                 );
 
                 self.smart_money_cache.insert(
@@ -2539,7 +2546,7 @@ impl EdgeStrategy {
 
     /// The core Scout-and-Scale entry flow.
     async fn scout_and_scale(&mut self, mint: String) -> anyhow::Result<()> {
-        info!(mint = %mint, "\u{1f50d} scout-and-scale flow starting");
+        info!(mint = %mint, "scout-and-scale flow starting");
         let scout_usd = {
             let effective = self.positions.effective_budget();
             let dynamic_max = self.positions.dynamic_max_positions();
@@ -2592,7 +2599,7 @@ impl EdgeStrategy {
             }
         };
 
-        info!(mint = %mint, signature = %swap_res.signature, "\u{1f50d} scout buy successful");
+        info!(mint = %mint, signature = %swap_res.signature, "scout buy successful");
 
         // 3. Score Intel
         let score = crate::scoring::score_pumpfun_candidate(&intel_result);
@@ -2604,7 +2611,7 @@ impl EdgeStrategy {
 
         if score >= min_score {
             // SCALE IN
-            info!(mint = %mint, score = score, "\u{1f50d} scout validated! SCALING IN");
+            info!(mint = %mint, score = score, "scout validated, scaling in");
 
             let effective = self.positions.effective_budget();
             let raw_rem = effective - self.positions.total_invested();
@@ -2654,10 +2661,16 @@ impl EdgeStrategy {
             let mut trigger_orders = Vec::new();
             let mut exit_placement_ok = true;
 
+            let symbol = if intel_result.symbol.is_empty() {
+                format!("{}…", &mint[..6.min(mint.len())])
+            } else {
+                intel_result.symbol.clone()
+            };
+
             let temp_pos = crate::types::Position {
                 id: String::new(),
                 mint: mint.clone(),
-                symbol: intel_result.symbol.clone(),
+                symbol: symbol.clone(),
                 entry_price,
                 entry_amount_usd: total_invested_usd,
                 token_amount,
@@ -2741,7 +2754,7 @@ impl EdgeStrategy {
 
             self.positions.open_position(crate::types::NewPosition {
                 mint: mint.clone(),
-                symbol: intel_result.symbol.clone(),
+                symbol: symbol.clone(),
                 entry_price,
                 invested_usd: total_invested_usd,
                 token_amount,
