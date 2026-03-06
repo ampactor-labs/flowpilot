@@ -51,6 +51,11 @@ pub fn create_shared_scored_wallet_list() -> SharedScoredWalletList {
 // -- Solana Tracker API types --
 
 #[derive(Debug, Deserialize)]
+struct TopTradersResponse {
+    wallets: Vec<TopTrader>,
+}
+
+#[derive(Debug, Deserialize)]
 struct TopTrader {
     wallet: String,
     summary: TraderSummary,
@@ -160,7 +165,8 @@ async fn discover_wallets_solana_tracker(
         ));
     }
 
-    let traders: Vec<TopTrader> = resp.json().await?;
+    let response: TopTradersResponse = resp.json().await?;
+    let traders = response.wallets;
 
     let qualified: Vec<(String, WalletScore)> = traders
         .into_iter()

@@ -473,18 +473,45 @@ impl Orchestrator {
         } else {
             None
         };
+        // Create SolanaTrackerClient if API key is configured
+        let st_client = config
+            .solana_tracker_api_key
+            .as_ref()
+            .map(|key| Arc::new(flowpilot_edge::SolanaTrackerClient::new(key.clone())));
+
+        let subscribe_new_tokens = config.curve_trading_enabled;
         let streams = flowpilot_edge::pumpfun_stream::spawn_unified_stream(
             shared_wallets,
-            false, // pre-graduation buying disabled for now (Phase 4)
+            subscribe_new_tokens,
             held_mints.clone(),
             dump_config,
         );
         let pumpfun_rx = Some(streams.graduation_rx);
         let wallet_trade_rx = Some(streams.wallet_trade_rx);
-        let new_token_rx = Some(streams.new_token_rx);
-        let _token_trade_rx = streams.token_trade_rx;
-        let _token_subscribe_tx = streams.token_subscribe_tx;
-        let _dump_alert_rx = streams.dump_alert_rx;
+        let token_trade_rx = streams.token_trade_rx;
+        let token_subscribe_tx = streams.token_subscribe_tx;
+        let dump_alert_rx = streams.dump_alert_rx;
+
+        // Spawn BondingCurveTracker when curve trading is enabled
+        let curve_signal_rx = if config.curve_trading_enabled {
+            let new_token_rx = streams.new_token_rx;
+            let safety_for_tracker = flowpilot_edge::EdgeSafetyGate::new(config.clone());
+            let (tracker, signal_rx) = flowpilot_edge::curve_tracker::BondingCurveTracker::new(
+                config.clone(),
+                safety_for_tracker,
+                token_subscribe_tx,
+                token_trade_rx,
+                new_token_rx,
+            );
+            tokio::spawn(tracker.run());
+            info!("bonding curve tracker spawned");
+            Some(signal_rx)
+        } else {
+            drop(streams.new_token_rx);
+            drop(token_trade_rx);
+            drop(token_subscribe_tx);
+            None
+        };
 
         // Paper vs live: ONLY the executor and trigger differ.
         // All other deps (scanner, safety, streams, copy_trader) are identical.
@@ -522,8 +549,9 @@ impl Orchestrator {
             command_rx,
             pumpfun_rx,
             wallet_trade_rx,
-            new_token_rx,
-            curve_signal_rx: None,
+            dump_alert_rx: Some(dump_alert_rx),
+            solana_tracker: st_client.clone(),
+            curve_signal_rx,
         };
         let strategy = flowpilot_edge::EdgeStrategy::new(config, positions, deps);
         Ok(Box::new(strategy))

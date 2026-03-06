@@ -32,8 +32,9 @@ use solana_sdk::pubkey::Pubkey;
 use crate::config::EdgeConfig;
 use crate::copy_trader::CopyTrader;
 use crate::positions::EdgePositionManager;
-use crate::pumpfun_stream::{GraduatedToken, WalletTrade};
+use crate::pumpfun_stream::{DumpAlert, GraduatedToken, WalletTrade};
 use crate::scoring;
+use crate::solana_tracker::SolanaTrackerClient;
 use crate::types::{
     CloseReason, EdgeCommand, EdgeStatusSnapshot, NewPosition, Position, PositionStatus,
     SafetyGate, SignalSource, SwapExecutor, SwapOrder, TokenScanner, TriggerManager,
@@ -66,8 +67,10 @@ pub struct EdgeDeps {
     pub pumpfun_rx: Option<tokio::sync::mpsc::Receiver<GraduatedToken>>,
     /// PumpPortal real-time wallet trade receiver (smart money signals).
     pub wallet_trade_rx: Option<tokio::sync::mpsc::Receiver<WalletTrade>>,
-    /// PumpPortal new token creation receiver (for pre-graduation tracking).
-    pub new_token_rx: Option<tokio::sync::mpsc::Receiver<crate::pumpfun_stream::NewToken>>,
+    /// PumpPortal dump alert receiver (emergency exits).
+    pub dump_alert_rx: Option<tokio::sync::mpsc::Receiver<DumpAlert>>,
+    /// Shared Solana Tracker API client (rate-limited, cached).
+    pub solana_tracker: Option<Arc<SolanaTrackerClient>>,
     /// Bonding curve entry signal receiver (from BondingCurveTracker).
     pub curve_signal_rx:
         Option<tokio::sync::mpsc::Receiver<crate::curve_tracker::CurveEntrySignal>>,
@@ -100,9 +103,10 @@ pub struct EdgeStrategy {
     pumpfun_rx: Option<tokio::sync::mpsc::Receiver<GraduatedToken>>,
     /// PumpPortal real-time wallet trade receiver.
     wallet_trade_rx: Option<tokio::sync::mpsc::Receiver<WalletTrade>>,
-    /// PumpPortal new token creation receiver (Phase 4).
-    #[allow(dead_code)]
-    new_token_rx: Option<tokio::sync::mpsc::Receiver<crate::pumpfun_stream::NewToken>>,
+    /// PumpPortal dump alert receiver (emergency exits on large sells).
+    dump_alert_rx: Option<tokio::sync::mpsc::Receiver<DumpAlert>>,
+    /// Shared Solana Tracker API client.
+    solana_tracker: Option<Arc<SolanaTrackerClient>>,
     /// Bonding curve entry signal receiver (from BondingCurveTracker).
     curve_signal_rx: Option<tokio::sync::mpsc::Receiver<crate::curve_tracker::CurveEntrySignal>>,
     /// Smart money signal cache — mint → signal for confirmation mode.
@@ -153,7 +157,8 @@ impl EdgeStrategy {
             command_rx: deps.command_rx,
             pumpfun_rx: deps.pumpfun_rx,
             wallet_trade_rx: deps.wallet_trade_rx,
-            new_token_rx: deps.new_token_rx,
+            dump_alert_rx: deps.dump_alert_rx,
+            solana_tracker: deps.solana_tracker,
             curve_signal_rx: deps.curve_signal_rx,
             smart_money_cache: HashMap::new(),
             paused: false,

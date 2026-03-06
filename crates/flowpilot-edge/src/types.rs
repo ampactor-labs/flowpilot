@@ -82,6 +82,8 @@ pub enum SignalSource {
     JupiterRecent,
     /// PumpPortal bonding curve — pre-graduation entry via velocity detection.
     BondingCurveEntry,
+    /// Solana Tracker graduating endpoint — token approaching graduation.
+    Graduating,
 }
 
 // ── Safety types ──

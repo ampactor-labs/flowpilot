@@ -137,6 +137,7 @@ fn source_quality_score(source: &SignalSource) -> f64 {
         SignalSource::JupiterTopTraded => 0.6,
         SignalSource::JupiterRecent => 0.5,
         SignalSource::BondingCurveEntry => 0.95,
+        SignalSource::Graduating => 0.9,
     }
 }
 

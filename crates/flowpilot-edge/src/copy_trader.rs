@@ -23,11 +23,7 @@ pub struct CopyTrader {
     shared_wallets: Option<SharedWalletList>,
 }
 
-/// JSON-RPC response wrapper for getTransactionsForAddress.
-#[derive(Debug, Deserialize)]
-struct GtfaResponse {
-    result: Vec<HeliusTransaction>,
-}
+// v0 enhanced endpoint returns a bare array, no JSON-RPC wrapper needed.
 
 /// Helius enriched transaction (from gTFA).
 #[derive(Debug, Deserialize)]
@@ -177,39 +173,32 @@ impl CopyTrader {
         Ok(candidates)
     }
 
-    /// Fetch recent transactions for a wallet via Helius getTransactionsForAddress (gTFA).
+    /// Fetch recent swap transactions for a wallet via Helius v0 enhanced transactions API.
     async fn fetch_wallet_swaps(
         &self,
         wallet: &str,
         api_key: &str,
     ) -> anyhow::Result<Vec<HeliusTransaction>> {
-        let url = format!("https://mainnet.helius-rpc.com/?api-key={}", api_key);
-
-        let body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": "flowpilot",
-            "method": "getTransactionsForAddress",
-            "params": {
-                "address": wallet,
-                "options": {
-                    "limit": 10
-                }
-            }
-        });
+        let url = format!(
+            "https://api-mainnet.helius-rpc.com/v0/addresses/{}/transactions?api-key={}&limit=10&type=SWAP",
+            wallet, api_key
+        );
 
         let resp = self
             .http
-            .post(&url)
-            .json(&body)
+            .get(&url)
             .timeout(std::time::Duration::from_secs(10))
             .send()
             .await?;
 
         if !resp.status().is_success() {
-            return Err(anyhow::anyhow!("helius gTFA returned {}", resp.status()));
+            return Err(anyhow::anyhow!(
+                "helius enhanced txns returned {}",
+                resp.status()
+            ));
         }
 
-        let gtfa: GtfaResponse = resp.json().await?;
-        Ok(gtfa.result)
+        let txns: Vec<HeliusTransaction> = resp.json().await?;
+        Ok(txns)
     }
 }

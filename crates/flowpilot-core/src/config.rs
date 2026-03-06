@@ -1392,6 +1392,19 @@ pub struct EdgeConfig {
     #[serde(default = "default_curve_max_bonding_pct")]
     pub curve_max_bonding_pct: f64,
 
+    // ── Bundler detection ──
+    /// Maximum bundler holding percentage before rejecting a token.
+    #[serde(default = "default_max_bundler_pct")]
+    pub max_bundler_pct: f64,
+
+    // ── Copy trade tuning ──
+    /// Seconds between copy trade wallet polls (separate from scan interval).
+    #[serde(default = "default_copy_trade_poll_interval")]
+    pub copy_trade_poll_interval_secs: u64,
+    /// Maximum wallets to poll per copy trade cycle (rate limit protection).
+    #[serde(default = "default_copy_trade_max_wallets")]
+    pub copy_trade_max_wallets_per_cycle: usize,
+
     // ── Dump detection ──
     /// Enable real-time dump detection on held positions.
     #[serde(default = "default_true")]
@@ -1587,6 +1600,15 @@ fn default_dump_sell_threshold() -> f64 {
 }
 fn default_dump_pattern_window() -> u64 {
     60
+}
+fn default_max_bundler_pct() -> f64 {
+    30.0
+}
+fn default_copy_trade_poll_interval() -> u64 {
+    60
+}
+fn default_copy_trade_max_wallets() -> usize {
+    5
 }
 
 impl AppConfig {
