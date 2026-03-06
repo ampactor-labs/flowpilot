@@ -21,9 +21,9 @@ const JITO_BLOCK_ENGINE_URL: &str = "https://mainnet.block-engine.jito.wtf";
 /// These are the official Jito tip accounts that validators check.
 const JITO_TIP_ACCOUNTS: &[&str] = &[
     "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
-    "HFqU5x63VTqvQss8hp11i4bPuSUnTM18arQYSATuDCFC",
+    "HFqU5x63VTqvQss8hp11i4wVV8bD44PvwucfZ2bU7gRe",
     "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY",
-    "ADaUMid9yfUytqMBgopwjb2DTLSLs2zGQ2XH94lCRGMo",
+    "ADaUMid9yfUytqMBgopwjb2DTLSokTSzL1zt6iGPaS49",
     "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh",
     "ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt",
     "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL",
@@ -36,7 +36,7 @@ struct BundleRequest {
     jsonrpc: String,
     id: u64,
     method: String,
-    params: Vec<Vec<String>>, // [[base64_encoded_tx, ...]]
+    params: serde_json::Value, // [["<base64_tx>", ...], {"encoding": "base64"}]
 }
 
 /// Jito bundle submission response.
@@ -83,13 +83,17 @@ impl JitoClient {
         &self,
         from_pubkey: &solana_sdk::pubkey::Pubkey,
         tip_lamports: u64,
-    ) -> solana_sdk::instruction::Instruction {
+    ) -> Result<solana_sdk::instruction::Instruction> {
         let tip_account = self.random_tip_account();
         let tip_pubkey = tip_account
             .parse::<solana_sdk::pubkey::Pubkey>()
-            .expect("invalid tip account pubkey");
+            .context("invalid tip account pubkey")?;
 
-        solana_system_interface::instruction::transfer(from_pubkey, &tip_pubkey, tip_lamports)
+        Ok(solana_system_interface::instruction::transfer(
+            from_pubkey,
+            &tip_pubkey,
+            tip_lamports,
+        ))
     }
 
     /// Submit a bundle of signed transactions to the Jito block engine.
@@ -100,7 +104,7 @@ impl JitoClient {
             jsonrpc: "2.0".to_string(),
             id: 1,
             method: "sendBundle".to_string(),
-            params: vec![signed_txs_base64],
+            params: serde_json::json!([signed_txs_base64, {"encoding": "base64"}]),
         };
 
         let url = format!("{}/api/v1/bundles", JITO_BLOCK_ENGINE_URL);
@@ -167,7 +171,7 @@ impl JitoClient {
         recent_blockhash: solana_sdk::hash::Hash,
     ) -> Result<String> {
         // Create the tip transaction.
-        let tip_ix = self.create_tip_instruction(&payer.pubkey(), self.tip_lamports);
+        let tip_ix = self.create_tip_instruction(&payer.pubkey(), self.tip_lamports)?;
         let tip_msg = solana_sdk::message::Message::new(&[tip_ix], Some(&payer.pubkey()));
         let mut tip_tx = solana_sdk::transaction::Transaction::new_unsigned(tip_msg);
         tip_tx.sign(&[payer], recent_blockhash);

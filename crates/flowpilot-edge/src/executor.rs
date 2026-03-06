@@ -157,14 +157,10 @@ impl EdgeExecutor {
         }
         Err(last_err.unwrap())
     }
-}
 
-#[async_trait::async_trait]
-impl SwapExecutor for EdgeExecutor {
-    async fn execute_swap(&self, order: &SwapOrder) -> anyhow::Result<SwapResult> {
+    /// Fetch a Jupiter Ultra order, sign it, and return all components needed for execution.
+    async fn fetch_and_sign_order(&self, order: &SwapOrder) -> anyhow::Result<SignedOrder> {
         let base = self.jupiter_base_url();
-
-        // Step 1: Get unsigned transaction from Jupiter Ultra.
         let slippage = order.slippage_bps.unwrap_or(self.config.slippage_exit_bps);
         let url = format!(
             "{}/ultra/v1/order?inputMint={}&outputMint={}&amount={}&taker={}&slippageBps={}",
@@ -176,13 +172,15 @@ impl SwapExecutor for EdgeExecutor {
             slippage,
         );
 
-        let order_resp: OrderResponse = self
+        let resp_text = self
             .send_with_retry(|| self.add_api_key(self.http.get(&url)))
             .await?
-            .json()
+            .text()
             .await?;
 
-        // Check for error in response.
+        let order_resp: OrderResponse = serde_json::from_str(&resp_text)
+            .map_err(|e| anyhow::anyhow!("failed to parse order response: {e} body={resp_text}"))?;
+
         if let Some(ref code) = order_resp.error_code {
             let msg = order_resp
                 .error_message
@@ -198,7 +196,6 @@ impl SwapExecutor for EdgeExecutor {
             .transaction
             .ok_or_else(|| anyhow::anyhow!("no transaction returned from Jupiter"))?;
 
-        // Step 2: Decode, sign, re-encode the transaction.
         let tx_bytes = base64::engine::general_purpose::STANDARD
             .decode(&tx_base64)
             .map_err(|e| anyhow::anyhow!("base64 decode: {e}"))?;
@@ -206,75 +203,55 @@ impl SwapExecutor for EdgeExecutor {
         let mut tx: solana_sdk::transaction::VersionedTransaction =
             bincode::deserialize(&tx_bytes).map_err(|e| anyhow::anyhow!("deserialize tx: {e}"))?;
 
-        // Store the recent blockhash for the Jito tip transaction
         let recent_blockhash = *tx.message.recent_blockhash();
 
-        // Sign the transaction: serialize the message, sign with keypair, set signature[0].
         let message_bytes = tx.message.serialize();
         let signature = self.wallet.sign_message(&message_bytes);
         tx.signatures[0] = signature;
 
-        // Serialize signed transaction back to base64.
         let signed_bytes =
             bincode::serialize(&tx).map_err(|e| anyhow::anyhow!("serialize tx: {e}"))?;
         let signed_base64 = base64::engine::general_purpose::STANDARD.encode(&signed_bytes);
 
-        // Step 3: Fast-path execution via Jito if enabled
-        if let Some(jito) = &self.jito_client {
-            debug!(
-                request_id = %order_resp.request_id,
-                "attempting execution via Jito bundle"
-            );
+        Ok(SignedOrder {
+            request_id: order_resp.request_id,
+            signed_base64,
+            signature,
+            in_amount: order_resp.in_amount,
+            out_amount: order_resp.out_amount,
+            price_impact: order_resp.price_impact,
+            recent_blockhash,
+        })
+    }
 
-            match jito
-                .send_bundle_with_tip(signed_base64.clone(), &self.wallet, recent_blockhash)
-                .await
-            {
-                Ok(bundle_id) => {
-                    info!(
-                        request_id = %order_resp.request_id,
-                        bundle_id = %bundle_id,
-                        "swap executed via jito bundle"
-                    );
-
-                    // Note: The bundle ID is not the transaction signature.
-                    // The actual swap transaction signature is what we signed above.
-                    return Ok(SwapResult {
-                        signature: signature.to_string(),
-                        input_mint: order.input_mint.clone(),
-                        output_mint: order.output_mint.clone(),
-                        in_amount: order_resp.in_amount,
-                        out_amount: order_resp.out_amount,
-                        price_impact: order_resp.price_impact,
-                    });
-                }
-                Err(e) => {
-                    warn!(
-                        request_id = %order_resp.request_id,
-                        error = %e,
-                        "jito bundle failed, falling back to Jupiter Ultra"
-                    );
-                }
-            }
-        }
+    /// Submit a signed order to Jupiter Ultra execute endpoint.
+    async fn execute_via_jupiter(
+        &self,
+        signed: &SignedOrder,
+        order: &SwapOrder,
+    ) -> anyhow::Result<SwapResult> {
+        let base = self.jupiter_base_url();
+        let execute_url = format!("{}/ultra/v1/execute", base);
 
         debug!(
-            request_id = %order_resp.request_id,
+            request_id = %signed.request_id,
             "submitting signed transaction to jupiter"
         );
 
-        // Step 4: Fallback (or default) execution via Jupiter Ultra
-        let execute_url = format!("{}/ultra/v1/execute", base);
         let body = ExecuteRequest {
-            signed_transaction: signed_base64,
-            request_id: order_resp.request_id,
+            signed_transaction: signed.signed_base64.clone(),
+            request_id: signed.request_id.clone(),
         };
 
-        let exec_resp: ExecuteResponse = self
+        let resp_text = self
             .send_with_retry(|| self.add_api_key(self.http.post(&execute_url).json(&body)))
             .await?
-            .json()
+            .text()
             .await?;
+
+        let exec_resp: ExecuteResponse = serde_json::from_str(&resp_text).map_err(|e| {
+            anyhow::anyhow!("failed to parse execute response: {e} body={resp_text}")
+        })?;
 
         if exec_resp.status != "Success" {
             return Err(anyhow::anyhow!(
@@ -291,10 +268,75 @@ impl SwapExecutor for EdgeExecutor {
             signature,
             input_mint: order.input_mint.clone(),
             output_mint: order.output_mint.clone(),
-            in_amount: order_resp.in_amount,
-            out_amount: order_resp.out_amount,
-            price_impact: order_resp.price_impact,
+            in_amount: signed.in_amount.clone(),
+            out_amount: signed.out_amount.clone(),
+            price_impact: signed.price_impact,
         })
+    }
+}
+
+/// Internal result from fetching and signing a Jupiter Ultra order.
+struct SignedOrder {
+    request_id: String,
+    signed_base64: String,
+    signature: solana_sdk::signature::Signature,
+    in_amount: String,
+    out_amount: String,
+    price_impact: Option<f64>,
+    recent_blockhash: solana_sdk::hash::Hash,
+}
+
+#[async_trait::async_trait]
+impl SwapExecutor for EdgeExecutor {
+    async fn execute_swap(&self, order: &SwapOrder) -> anyhow::Result<SwapResult> {
+        let signed = self.fetch_and_sign_order(order).await?;
+
+        // Fast-path: Jito bundle execution
+        if let Some(jito) = &self.jito_client {
+            debug!(
+                request_id = %signed.request_id,
+                "attempting execution via Jito bundle"
+            );
+
+            match jito
+                .send_bundle_with_tip(
+                    signed.signed_base64.clone(),
+                    &self.wallet,
+                    signed.recent_blockhash,
+                )
+                .await
+            {
+                Ok(bundle_id) => {
+                    info!(
+                        request_id = %signed.request_id,
+                        bundle_id = %bundle_id,
+                        "swap executed via jito bundle"
+                    );
+                    return Ok(SwapResult {
+                        signature: signed.signature.to_string(),
+                        input_mint: order.input_mint.clone(),
+                        output_mint: order.output_mint.clone(),
+                        in_amount: signed.in_amount,
+                        out_amount: signed.out_amount,
+                        price_impact: signed.price_impact,
+                    });
+                }
+                Err(e) => {
+                    warn!(
+                        request_id = %signed.request_id,
+                        error = %e,
+                        "jito bundle failed, fetching fresh order for Jupiter fallback"
+                    );
+                }
+            }
+
+            // Fetch a fresh order — the original requestId/tx may be stale after Jito retries.
+            let fresh = self.fetch_and_sign_order(order).await?;
+            return self.execute_via_jupiter(&fresh, order).await;
+        }
+
+        // Default path: Jupiter Ultra execute
+        self.execute_via_jupiter(&signed, order).await
     }
 
     async fn price(&self, mint: &str) -> anyhow::Result<f64> {

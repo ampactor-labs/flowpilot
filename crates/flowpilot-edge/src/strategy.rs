@@ -598,7 +598,21 @@ impl EdgeStrategy {
 
         // 1b. RETRY EXIT PLACEMENT for positions that failed on entry
         let needs_exits: Vec<Position> = self.positions.positions_needing_exits();
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
         for position in needs_exits {
+            // Skip positions less than 30s old — Jupiter Trigger needs time for fresh token routing
+            let age_secs = (now_secs as i64).saturating_sub(position.opened_at);
+            if age_secs < 30 {
+                debug!(
+                    symbol = %position.symbol,
+                    age_secs,
+                    "skipping exit placement, position too young for trigger orders"
+                );
+                continue;
+            }
             let retry_count = self.positions.increment_exit_retry(&position.id);
             if retry_count > 10 {
                 // Too many retries — force-sell via market swap
@@ -645,7 +659,11 @@ impl EdgeStrategy {
                             error!(
                                 symbol = %position.symbol,
                                 error = %e,
-                                "force-sell also failed, position stuck"
+                                "force-sell failed, closing position as total loss"
+                            );
+                            self.positions.close_position(
+                                &position.id,
+                                CloseReason::ExitPlacementRollbackFailed,
                             );
                         }
                     }
@@ -2320,13 +2338,18 @@ impl EdgeStrategy {
                     }
                     Err(e) => {
                         warn!(error = %e, "failed to place trailing stop");
-                        exit_placement_ok = false;
+                        // Non-fatal if TP orders exist — hard stop-loss and stagnation exit
+                        // provide downside protection for positions without trigger stops
+                        if trigger_orders.is_empty() {
+                            exit_placement_ok = false;
+                        }
                     }
                 }
             }
 
             if !exit_placement_ok && trigger_orders.is_empty() {
-                // No exit orders at all — attempt sell-back
+                // No exit orders at all — attempt sell-back (skip for fresh tokens
+                // where exits are expected to fail; the 30s retry will handle them)
                 warn!(
                     symbol = %candidate.symbol,
                     "exit placement failed completely, attempting sell-back"
@@ -3002,7 +3025,10 @@ impl EdgeStrategy {
                 Ok(stop_order) => trigger_orders.push(stop_order),
                 Err(e) => {
                     warn!(mint = %mint, error = %e, "failed to place trailing stop");
-                    exit_placement_ok = false;
+                    // Non-fatal if TP orders exist — hard stop-loss protects downside
+                    if trigger_orders.is_empty() {
+                        exit_placement_ok = false;
+                    }
                 }
             }
 
