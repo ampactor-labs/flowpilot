@@ -2752,6 +2752,19 @@ impl EdgeStrategy {
     ) -> anyhow::Result<()> {
         info!(mint = %mint, source = ?source, "scout-and-scale flow starting");
 
+        // Budget guard: when remaining budget barely covers one position,
+        // defer to the scanner path (which scores before buying) to avoid
+        // fee-burning buy-then-dump cycles on constrained budgets.
+        let remaining = self.positions.effective_budget() - self.positions.total_invested();
+        if remaining < self.config.scout_buy_usd * dec!(1.2) {
+            debug!(
+                remaining = %remaining,
+                scout_buy = %self.config.scout_buy_usd,
+                "budget too tight for buy-first scout, deferring to scanner"
+            );
+            return Ok(());
+        }
+
         let is_fresh_grad = matches!(
             source,
             SignalSource::PumpFunGraduated | SignalSource::BondingCurveEntry
