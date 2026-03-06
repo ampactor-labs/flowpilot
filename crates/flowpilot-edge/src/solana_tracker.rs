@@ -96,23 +96,20 @@ impl SolanaTrackerClient {
     }
 
     /// Fetch recent trades for a wallet.
-    pub async fn wallet_trades(
-        &self,
-        wallet: &str,
-        limit: u32,
-    ) -> anyhow::Result<Vec<WalletTrade>> {
-        self.get(&format!("/wallet/trades?wallet={}&limit={}", wallet, limit))
-            .await
+    pub async fn wallet_trades(&self, wallet: &str) -> anyhow::Result<Vec<WalletTrade>> {
+        let resp: WalletTradesResponse = self.get(&format!("/wallet/{}/trades", wallet)).await?;
+        Ok(resp.trades.into_iter().map(WalletTrade::from).collect())
     }
 
     /// Fetch token info (price, liquidity, volume, holders, etc.).
     pub async fn token_info(&self, mint: &str) -> anyhow::Result<TokenInfo> {
-        self.get(&format!("/tokens/{}", mint)).await
+        let resp: TokenDetailResponse = self.get(&format!("/tokens/{}", mint)).await?;
+        Ok(TokenInfo::from(resp))
     }
 
     /// Fetch bundler detection info for a token.
     pub async fn token_bundlers(&self, mint: &str) -> anyhow::Result<BundlerInfo> {
-        self.get(&format!("/tokens/bundlers/{}", mint)).await
+        self.get(&format!("/tokens/{}/bundlers", mint)).await
     }
 }
 
@@ -155,74 +152,216 @@ pub struct TokenTrader {
     pub wallet: String,
 }
 
-/// A wallet trade from `/wallet/trades`.
+// ── Wallet trades: raw API types + public flattened type ──
+
+const WSOL_MINT: &str = "So11111111111111111111111111111111111111112";
+
+/// Raw wrapper for `/wallet/{addr}/trades`.
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+struct WalletTradesResponse {
+    #[serde(default)]
+    trades: Vec<WalletTradeRaw>,
+}
+
+/// Raw per-trade entry with nested from/to.
+#[derive(Debug, Deserialize)]
+struct WalletTradeRaw {
+    #[serde(default)]
+    tx: String,
+    #[serde(default)]
+    from: TradeToken,
+    #[serde(default)]
+    to: TradeToken,
+    #[serde(default)]
+    time: i64,
+}
+
+/// Nested token info inside a wallet trade.
+#[derive(Debug, Default, Deserialize)]
+struct TradeToken {
+    #[serde(default)]
+    address: String,
+    #[serde(default)]
+    amount: f64,
+    #[serde(default)]
+    token: TradeTokenMeta,
+}
+
+/// Token metadata inside a wallet trade leg.
+#[derive(Debug, Default, Deserialize)]
+struct TradeTokenMeta {
+    #[serde(default)]
+    symbol: String,
+}
+
+/// A wallet trade (public, flattened).
+#[derive(Debug)]
 pub struct WalletTrade {
     /// Transaction signature.
-    #[serde(default)]
     pub tx: String,
-    /// Token mint involved.
-    #[serde(default)]
+    /// Token mint involved (non-SOL side).
     pub token_address: String,
+    /// Token symbol.
+    pub symbol: String,
     /// "buy" or "sell".
-    #[serde(default)]
     pub side: String,
     /// SOL amount.
-    #[serde(default)]
     pub sol_amount: f64,
     /// Token amount.
-    #[serde(default)]
     pub token_amount: f64,
     /// Unix timestamp.
-    #[serde(default)]
     pub timestamp: i64,
 }
 
-/// Token info from `/tokens/{address}`.
+impl From<WalletTradeRaw> for WalletTrade {
+    fn from(raw: WalletTradeRaw) -> Self {
+        let is_buy = raw.from.address == WSOL_MINT;
+        if is_buy {
+            WalletTrade {
+                tx: raw.tx,
+                token_address: raw.to.address,
+                symbol: raw.to.token.symbol,
+                side: "buy".to_string(),
+                sol_amount: raw.from.amount,
+                token_amount: raw.to.amount,
+                timestamp: raw.time,
+            }
+        } else {
+            WalletTrade {
+                tx: raw.tx,
+                token_address: raw.from.address,
+                symbol: raw.from.token.symbol,
+                side: "sell".to_string(),
+                sol_amount: raw.to.amount,
+                token_amount: raw.from.amount,
+                timestamp: raw.time,
+            }
+        }
+    }
+}
+
+// ── Token info: raw API types + public flattened type ──
+
+/// Raw response from `/tokens/{mint}`.
 #[derive(Debug, Deserialize)]
+struct TokenDetailResponse {
+    #[serde(default)]
+    token: TokenDetailToken,
+    #[serde(default)]
+    pools: Vec<TokenDetailPool>,
+    #[serde(default)]
+    holders: Option<u64>,
+}
+
+/// Nested token object in token detail response.
+#[derive(Debug, Default, Deserialize)]
+struct TokenDetailToken {
+    #[serde(default)]
+    mint: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    symbol: String,
+    #[serde(default)]
+    decimals: u8,
+    #[serde(default)]
+    creation: Option<TokenCreation>,
+}
+
+/// Token creation metadata.
+#[derive(Debug, Default, Deserialize)]
+struct TokenCreation {
+    #[serde(default)]
+    created_time: Option<i64>,
+}
+
+/// Pool entry in token detail response.
+#[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct TokenDetailPool {
+    #[serde(default)]
+    price: PoolPrice,
+    #[serde(default)]
+    liquidity: PoolUsd,
+    #[serde(default)]
+    market_cap: PoolUsd,
+    #[serde(default)]
+    txns: PoolTxns,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PoolPrice {
+    #[serde(default)]
+    usd: f64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PoolUsd {
+    #[serde(default)]
+    usd: f64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PoolTxns {
+    #[serde(default)]
+    volume: PoolUsd,
+}
+
+/// Token info (public, flattened from nested API response).
+#[derive(Debug)]
 pub struct TokenInfo {
     /// Token mint address.
-    #[serde(default)]
     pub token_address: String,
     /// Token ticker symbol.
-    #[serde(default)]
     pub symbol: String,
     /// Token display name.
-    #[serde(default)]
     pub name: String,
     /// SPL token decimals.
-    #[serde(default)]
     pub decimals: u8,
     /// Current price in USD.
-    #[serde(default)]
     pub price: f64,
     /// Total liquidity in USD across all pools.
-    #[serde(default)]
     pub liquidity: f64,
     /// 24-hour trading volume in USD.
-    #[serde(default)]
     pub volume_24h: f64,
     /// Market cap in USD, if available.
-    #[serde(default)]
     pub market_cap: Option<f64>,
     /// Number of unique token holders.
-    #[serde(default)]
     pub holder_count: Option<u64>,
     /// Unix timestamp of token creation.
-    #[serde(default)]
     pub creation_timestamp: Option<i64>,
 }
 
-/// Bundler detection from `/tokens/bundlers/{address}`.
+impl From<TokenDetailResponse> for TokenInfo {
+    fn from(resp: TokenDetailResponse) -> Self {
+        let pool = resp.pools.first();
+        TokenInfo {
+            token_address: resp.token.mint,
+            symbol: resp.token.symbol,
+            name: resp.token.name,
+            decimals: resp.token.decimals,
+            price: pool.map(|p| p.price.usd).unwrap_or(0.0),
+            liquidity: pool.map(|p| p.liquidity.usd).unwrap_or(0.0),
+            volume_24h: pool.map(|p| p.txns.volume.usd).unwrap_or(0.0),
+            market_cap: pool.map(|p| p.market_cap.usd),
+            holder_count: resp.holders,
+            creation_timestamp: resp.token.creation.and_then(|c| c.created_time),
+        }
+    }
+}
+
+// ── Bundler detection ──
+
+/// Bundler detection from `/tokens/{mint}/bundlers`.
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct BundlerInfo {
-    /// Percentage of supply held by bundlers.
-    #[serde(default)]
-    pub bundler_holding_pct: f64,
     /// Number of bundler wallets detected.
     #[serde(default)]
-    pub bundler_count: u32,
+    pub total: u32,
+    /// Current percentage of supply held by bundlers.
+    #[serde(default)]
+    pub percentage: f64,
+    /// Initial percentage of supply held by bundlers at launch.
+    #[serde(default)]
+    pub initial_percentage: f64,
 }
