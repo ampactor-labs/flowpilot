@@ -37,6 +37,10 @@ async fn main() -> anyhow::Result<()> {
             // Override to paper mode if flag is set
             if paper {
                 app_config.mode = flowpilot_core::config::TradingMode::Paper;
+                // Sync edge strategy paper_mode to match CLI flag
+                if let Some(ref mut edge) = app_config.edge {
+                    edge.paper_mode = true;
+                }
             }
 
             // Initialize logging with edge-aware colored output
