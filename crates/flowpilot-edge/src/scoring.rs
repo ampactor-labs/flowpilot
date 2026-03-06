@@ -250,7 +250,10 @@ fn dev_quality_score(report: &IntelReport) -> f64 {
     }
 
     // Wallet age scoring.
-    let age_score = if report.creator_wallet_age_hours < 1.0 {
+    // f64::MAX means dev_intel couldn't determine wallet age — treat as neutral.
+    let age_score = if report.creator_wallet_age_hours > 1e18 {
+        0.5 // unknown — neutral
+    } else if report.creator_wallet_age_hours < 1.0 {
         0.2 // brand new wallet — very suspicious
     } else if report.creator_wallet_age_hours < 24.0 {
         0.4 // less than a day old — mildly suspicious

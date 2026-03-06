@@ -64,6 +64,7 @@ impl EdgePositionManager {
             status: PositionStatus::Open,
             exit_retry_count: 0,
             pnl_accumulated: false,
+            source_tag: entry.source_tag,
         };
         self.positions.push(position.clone());
         position
@@ -498,10 +499,15 @@ impl EdgePositionManager {
     /// - `"graduated_2tier"` (TP1=50%, trailing stop rides rest) for medium positions
     /// - `"simple"` (1 TP + stop) for tiny positions below Jupiter minimum
     ///
-    /// The threshold ensures each tier's sell amount stays above Jupiter's $5 minimum.
+    /// Thresholds account for TP price appreciation: the smallest sell fraction
+    /// at TP1 (+50%) must still exceed `min_exit_order_usd`.
     pub fn exit_mode(&self, position_size: Decimal) -> &'static str {
-        let min_for_3tier = self.config.min_exit_order_usd / dec!(0.33); // ~$15.15
-        let min_for_2tier = self.config.min_exit_order_usd; // $5.00
+        // TP1 trigger price multiplier (default +50% = 1.5x)
+        let tp1_mult = Decimal::ONE + self.config.take_profit_tier1_pct / dec!(100);
+        // 3-tier: smallest sell is 33% at TP1 price
+        let min_for_3tier = self.config.min_exit_order_usd / (dec!(0.33) * tp1_mult);
+        // 2-tier: smallest sell is 50% at TP1 price
+        let min_for_2tier = self.config.min_exit_order_usd / (dec!(0.50) * tp1_mult);
 
         if position_size >= min_for_3tier {
             "graduated"
@@ -756,6 +762,7 @@ mod tests {
             token_amount,
             trigger_orders,
             token_decimals,
+            source_tag: None,
         }
     }
 
@@ -1304,29 +1311,32 @@ mod tests {
 
     #[test]
     fn exit_mode_graduated_above_threshold() {
-        // min_exit_order_usd = $5, so min_for_3tier = $5 / 0.33 = ~$15.15
+        // min_exit_order_usd=$5, TP1=30% → tp1_mult=1.3
+        // min_for_3tier = $5 / (0.33 * 1.3) = ~$11.66
         let tmp = TempDir::new().unwrap();
         let mgr = EdgePositionManager::new(make_config(4, &tmp));
         assert_eq!(mgr.exit_mode(dec!(20.00)), "graduated");
-        assert_eq!(mgr.exit_mode(dec!(15.16)), "graduated");
+        assert_eq!(mgr.exit_mode(dec!(12.00)), "graduated");
     }
 
     #[test]
     fn exit_mode_2tier_between_thresholds() {
         let tmp = TempDir::new().unwrap();
         let mgr = EdgePositionManager::new(make_config(4, &tmp));
-        // $5 <= position < ~$15.15 → graduated_2tier
-        assert_eq!(mgr.exit_mode(dec!(5.00)), "graduated_2tier");
+        // min_for_2tier = $5 / (0.50 * 1.3) = ~$7.69
+        // $7.69 <= position < $11.66 → graduated_2tier
+        assert_eq!(mgr.exit_mode(dec!(8.00)), "graduated_2tier");
         assert_eq!(mgr.exit_mode(dec!(10.00)), "graduated_2tier");
-        assert_eq!(mgr.exit_mode(dec!(15.00)), "graduated_2tier");
+        assert_eq!(mgr.exit_mode(dec!(11.00)), "graduated_2tier");
     }
 
     #[test]
     fn exit_mode_simple_for_small_positions() {
         let tmp = TempDir::new().unwrap();
         let mgr = EdgePositionManager::new(make_config(4, &tmp));
-        // Below $5 → simple
-        assert_eq!(mgr.exit_mode(dec!(4.99)), "simple");
+        // Below ~$7.69 → simple
+        assert_eq!(mgr.exit_mode(dec!(7.00)), "simple");
+        assert_eq!(mgr.exit_mode(dec!(5.00)), "simple");
         assert_eq!(mgr.exit_mode(dec!(1.00)), "simple");
     }
 
@@ -1393,6 +1403,7 @@ mod tests {
             status: PositionStatus::Open,
             exit_retry_count: 0,
             pnl_accumulated: false,
+            source_tag: None,
         };
         // Add a NeedsExitPlacement position
         let needs_exit_pos = Position {
@@ -1413,6 +1424,7 @@ mod tests {
             status: PositionStatus::NeedsExitPlacement,
             exit_retry_count: 0,
             pnl_accumulated: false,
+            source_tag: None,
         };
         mgr.positions.push(open_pos);
         mgr.positions.push(needs_exit_pos);
