@@ -9,6 +9,12 @@
 //!
 //! Anti-chase multipliers penalize parabolic movers to avoid buying tops.
 
+use std::collections::HashSet;
+use std::time::Duration;
+
+use serde::Deserialize;
+use tracing::{debug, warn};
+
 use crate::types::{EdgeCandidate, SignalSource};
 
 /// Compute multi-factor signal score for a candidate (0.0 - 1.0).
@@ -48,6 +54,77 @@ pub fn score_candidate(candidate: &EdgeCandidate) -> f64 {
     score.clamp(0.0, 1.0)
 }
 
+// -- Solana Tracker top-traders-per-token response --
+
+#[derive(Debug, Deserialize)]
+struct TokenTrader {
+    wallet: String,
+}
+
+/// Check if known profitable wallets (from wallet_discovery) hold a specific token.
+///
+/// Queries `GET https://data.solanatracker.io/top-traders/{mint}` and checks
+/// whether any returned trader wallet is in `known_wallets`.
+///
+/// Returns `multiplier` (from config, default 1.5) if overlap found, 1.0 otherwise.
+/// On error returns 1.0 (fail-open — never penalizes).
+pub async fn smart_money_confirmation(
+    mint: &str,
+    known_wallets: &[String],
+    api_key: &str,
+    multiplier: f64,
+) -> f64 {
+    if known_wallets.is_empty() {
+        return 1.0;
+    }
+
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return 1.0,
+    };
+
+    let url = format!("https://data.solanatracker.io/top-traders/{}", mint);
+    let resp = match client.get(&url).header("x-api-key", api_key).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            warn!(error = %e, mint, "smart money confirmation: request failed");
+            return 1.0;
+        }
+    };
+
+    if !resp.status().is_success() {
+        debug!(
+            status = %resp.status(),
+            mint,
+            "smart money confirmation: non-success status"
+        );
+        return 1.0;
+    }
+
+    let traders: Vec<TokenTrader> = match resp.json().await {
+        Ok(t) => t,
+        Err(e) => {
+            warn!(error = %e, mint, "smart money confirmation: parse failed");
+            return 1.0;
+        }
+    };
+
+    let token_wallets: HashSet<&str> = traders.iter().map(|t| t.wallet.as_str()).collect();
+    let has_overlap = known_wallets
+        .iter()
+        .any(|w| token_wallets.contains(w.as_str()));
+
+    if has_overlap {
+        debug!(mint, "smart money confirmation: known wallet holds token");
+        multiplier
+    } else {
+        1.0
+    }
+}
+
 /// Source quality: higher-conviction sources score higher.
 fn source_quality_score(source: &SignalSource) -> f64 {
     match source {
@@ -59,6 +136,7 @@ fn source_quality_score(source: &SignalSource) -> f64 {
         SignalSource::DexScreenerBoosted => 0.7,
         SignalSource::JupiterTopTraded => 0.6,
         SignalSource::JupiterRecent => 0.5,
+        SignalSource::BondingCurveEntry => 0.95,
     }
 }
 
@@ -196,6 +274,29 @@ use crate::intel::IntelReport;
 /// - 0.5 - 0.7: decent candidate, worth a scout buy
 /// - 0.7 - 1.0: strong candidate, scale in aggressively
 pub fn score_pumpfun_candidate(report: &IntelReport) -> f64 {
+    // ── Hard reject gates ──
+    // These are instant disqualifiers that no weighted sum can overcome.
+    // A token failing any of these is almost certainly a rug or untradeable.
+
+    // Single whale holds >30% — will dump on you.
+    // But skip this check if holder_count==0: that means RPC failed, not an actual whale.
+    if report.top1_holder_pct > 30.0 && report.holder_count > 0 {
+        tracing::debug!(
+            top1_pct = report.top1_holder_pct,
+            "pumpfun hard reject: top1 holder > 30%"
+        );
+        return 0.0;
+    }
+
+    // Serial deployer — 5+ tokens in 24h is a rug factory
+    if report.creator_deploy_count_24h >= 5 {
+        tracing::debug!(
+            deploys = report.creator_deploy_count_24h,
+            "pumpfun hard reject: serial deployer (5+ in 24h)"
+        );
+        return 0.0;
+    }
+
     let dev = dev_quality_score(report);
     let holder = holder_fairness_score(report);
     let liq = pumpfun_liquidity_score(report);
@@ -250,10 +351,17 @@ fn dev_quality_score(report: &IntelReport) -> f64 {
 
 /// Holder fairness (0.0 - 1.0).
 /// Fair distribution = strong community = sustainable pump.
+/// - holder_count==0 = 0.5 (RPC failure → neutral, not worst-case)
 /// - Top holder > 30% = 0.0 (whale will dump)
 /// - Top 5 > 50% = 0.3 (concentrated — risky)
 /// - Even distribution = 1.0
 fn holder_fairness_score(report: &IntelReport) -> f64 {
+    // RPC failure: holder_count==0 with top1==100% is a data gap, not a real whale.
+    // Fresh pump.fun graduates may not have indexed holders yet. Treat as neutral.
+    if report.holder_count == 0 {
+        return 0.5;
+    }
+
     // Hard reject if a single whale holds >30%.
     if report.top1_holder_pct > 30.0 {
         return 0.0;

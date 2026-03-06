@@ -438,70 +438,95 @@ impl Orchestrator {
         let scanner = Box::new(flowpilot_edge::EdgeScanner::new(config.clone()));
         let safety = Box::new(flowpilot_edge::EdgeSafetyGate::new(config.clone()));
         let positions = flowpilot_edge::EdgePositionManager::new(config.clone());
-        let copy_trader = flowpilot_edge::CopyTrader::new(config.clone());
+        let mut copy_trader = flowpilot_edge::CopyTrader::new(config.clone());
 
-        let pumpfun_rx = Some(flowpilot_edge::pumpfun_stream::spawn_stream());
+        // Create shared wallet list for both wallet_discovery and PumpPortal WS
+        let shared_wallets =
+            flowpilot_edge::wallet_discovery::create_shared_wallet_list(&config.copy_wallets);
+
+        // Wire CopyTrader to shared wallet list so discovery updates propagate
+        copy_trader.set_shared_wallets(shared_wallets.clone());
+
+        let shared_scores = flowpilot_edge::wallet_discovery::create_shared_scored_wallet_list();
 
         if config.wallet_discovery_enabled {
-            let shared_wallets =
-                flowpilot_edge::wallet_discovery::create_shared_wallet_list(&config.copy_wallets);
-            // Replace copy_trader's internal wallet list with the shared one
-            // We need a small setter in copy_trader for this, but for now we'll
-            // initialize it and pass it to spawn_discovery.
             flowpilot_edge::wallet_discovery::spawn_discovery(
                 shared_wallets.clone(),
+                shared_scores.clone(),
                 config.copy_wallets.clone(),
                 config.wallet_discovery_top_n,
                 config.wallet_discovery_refresh_hours,
+                config.wallet_discovery_timeframe,
+                config.wallet_min_win_rate,
+                config.solana_tracker_api_key.clone(),
             );
-            // We'll update the copy_trader next to accept the SharedWalletList
         }
 
-        if config.paper_mode {
-            let executor = Box::new(flowpilot_edge::PaperExecutor::new(config.clone()));
-            let trigger = Box::new(flowpilot_edge::PaperTriggerManager::new(config.clone()));
-
-            let deps = flowpilot_edge::EdgeDeps {
-                scanner,
-                safety,
-                executor,
-                trigger,
-                copy_trader,
-                risk_gate,
-                notifier,
-                sol_client,
-                wallet_pubkey: Some(wallet_pubkey),
-                command_rx,
-                pumpfun_rx,
-            };
-            let strategy = flowpilot_edge::EdgeStrategy::new(config, positions, deps);
-            Ok(Box::new(strategy))
+        // Spawn unified PumpPortal WebSocket (migrations + wallet trades on one connection)
+        let held_mints = flowpilot_edge::pumpfun_stream::create_shared_mint_set();
+        let dump_config = if config.dump_detect_enabled {
+            Some(flowpilot_edge::pumpfun_stream::DumpDetectConfig {
+                enabled: true,
+                sell_threshold_pct: config.dump_sell_threshold_pct,
+                pattern_window_secs: config.dump_pattern_window_secs,
+            })
         } else {
-            let executor = Box::new(flowpilot_edge::EdgeExecutor::new(
-                config.clone(),
-                keypair.clone(),
-            ));
-            let trigger = Box::new(flowpilot_edge::EdgeTriggerManager::new(
-                config.clone(),
-                keypair,
-            ));
+            None
+        };
+        let streams = flowpilot_edge::pumpfun_stream::spawn_unified_stream(
+            shared_wallets,
+            false, // pre-graduation buying disabled for now (Phase 4)
+            held_mints.clone(),
+            dump_config,
+        );
+        let pumpfun_rx = Some(streams.graduation_rx);
+        let wallet_trade_rx = Some(streams.wallet_trade_rx);
+        let new_token_rx = Some(streams.new_token_rx);
+        let _token_trade_rx = streams.token_trade_rx;
+        let _token_subscribe_tx = streams.token_subscribe_tx;
+        let _dump_alert_rx = streams.dump_alert_rx;
 
-            let deps = flowpilot_edge::EdgeDeps {
-                scanner,
-                safety,
-                executor,
-                trigger,
-                copy_trader,
-                risk_gate,
-                notifier,
-                sol_client,
-                wallet_pubkey: Some(wallet_pubkey),
-                command_rx,
-                pumpfun_rx: None, // Used in paper mode above, create another stream or reuse if needed, but orchestrator uses config.paper_mode branch for paper
-            };
-            let strategy = flowpilot_edge::EdgeStrategy::new(config, positions, deps);
-            Ok(Box::new(strategy))
-        }
+        // Paper vs live: ONLY the executor and trigger differ.
+        // All other deps (scanner, safety, streams, copy_trader) are identical.
+        let (executor, trigger): (
+            Box<dyn flowpilot_edge::SwapExecutor>,
+            Box<dyn flowpilot_edge::TriggerManager>,
+        ) = if config.paper_mode {
+            (
+                Box::new(flowpilot_edge::PaperExecutor::new(config.clone())),
+                Box::new(flowpilot_edge::PaperTriggerManager::new(config.clone())),
+            )
+        } else {
+            (
+                Box::new(flowpilot_edge::EdgeExecutor::new(
+                    config.clone(),
+                    keypair.clone(),
+                )),
+                Box::new(flowpilot_edge::EdgeTriggerManager::new(
+                    config.clone(),
+                    keypair,
+                )),
+            )
+        };
+
+        let deps = flowpilot_edge::EdgeDeps {
+            scanner,
+            safety,
+            executor,
+            trigger,
+            copy_trader,
+            risk_gate,
+            notifier,
+            sol_client,
+            wallet_pubkey: Some(wallet_pubkey),
+            command_rx,
+            pumpfun_rx,
+            wallet_trade_rx,
+            new_token_rx,
+            curve_signal_rx: None,
+        };
+        let strategy = flowpilot_edge::EdgeStrategy::new(config, positions, deps);
+        Ok(Box::new(strategy))
     }
 
     /// Create the LP monitoring strategy.

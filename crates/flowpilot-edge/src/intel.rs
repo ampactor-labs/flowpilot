@@ -87,7 +87,7 @@ impl Default for IntelReport {
 }
 
 /// Gather intelligence from all sources in parallel.
-/// Runs dev_intel + holder_intel concurrently with a 3-second timeout.
+/// Runs dev_intel + holder_intel + DexScreener enrichment concurrently with a 3-second timeout.
 /// Whatever data arrives within the timeout is merged into the report.
 pub async fn gather_intel(rpc_url: &str, mint: &str, http: &reqwest::Client) -> IntelReport {
     let mut report = IntelReport {
@@ -95,13 +95,14 @@ pub async fn gather_intel(rpc_url: &str, mint: &str, http: &reqwest::Client) -> 
         ..Default::default()
     };
 
-    // Run dev wallet check + holder analysis in parallel (3s timeout).
+    // Run dev wallet check + holder analysis + DexScreener enrichment in parallel (3s timeout).
     let timeout = std::time::Duration::from_secs(3);
 
     let dev_fut = dev_intel::check_creator(rpc_url, mint, http);
     let holder_fut = holder_intel::check_holders(rpc_url, mint, http);
+    let dex_fut = fetch_dexscreener_pair(mint, http);
 
-    let (dev_result, holder_result) = tokio::join!(
+    let (dev_result, holder_result, dex_result) = tokio::join!(
         async {
             match tokio::time::timeout(timeout, dev_fut).await {
                 Ok(r) => Some(r),
@@ -116,6 +117,15 @@ pub async fn gather_intel(rpc_url: &str, mint: &str, http: &reqwest::Client) -> 
                 Ok(r) => Some(r),
                 Err(_) => {
                     warn!(mint, "holder_intel timed out after 3s");
+                    None
+                }
+            }
+        },
+        async {
+            match tokio::time::timeout(timeout, dex_fut).await {
+                Ok(r) => r,
+                Err(_) => {
+                    warn!(mint, "dexscreener enrichment timed out after 3s");
                     None
                 }
             }
@@ -152,5 +162,106 @@ pub async fn gather_intel(rpc_url: &str, mint: &str, http: &reqwest::Client) -> 
         report.holder_count = holder.holder_count;
     }
 
+    // Merge DexScreener data (symbol, name, liquidity, socials).
+    if let Some(dex) = dex_result {
+        report.symbol = dex.symbol;
+        report.name = dex.name;
+        report.liquidity_usd = dex.liquidity_usd;
+        report.volume_24h = dex.volume_24h;
+        report.price_usd = dex.price_usd;
+        report.price_change_1h = dex.price_change_1h;
+        report.market_cap = dex.market_cap;
+        report.has_website = dex.has_website;
+        report.has_twitter = dex.has_twitter;
+        report.has_telegram = dex.has_telegram;
+    }
+
     report
+}
+
+/// Minimal DexScreener data for enriching scout positions.
+struct DexEnrichment {
+    symbol: String,
+    name: String,
+    liquidity_usd: f64,
+    volume_24h: f64,
+    price_usd: f64,
+    price_change_1h: f64,
+    market_cap: Option<f64>,
+    has_website: bool,
+    has_twitter: bool,
+    has_telegram: bool,
+}
+
+/// Fetch symbol/name/liquidity from DexScreener for a single token.
+async fn fetch_dexscreener_pair(mint: &str, http: &reqwest::Client) -> Option<DexEnrichment> {
+    let url = format!("https://api.dexscreener.com/tokens/v1/solana/{mint}");
+    let resp = http.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let pairs: Vec<serde_json::Value> = resp.json().await.ok()?;
+    let pair = pairs.first()?;
+
+    let base = pair.get("baseToken")?;
+    let symbol = base.get("symbol")?.as_str().unwrap_or("").to_string();
+    let name = base.get("name")?.as_str().unwrap_or("").to_string();
+
+    let liquidity_usd = pair
+        .get("liquidity")
+        .and_then(|l| l.get("usd"))
+        .and_then(|u| u.as_f64())
+        .unwrap_or(0.0);
+    let volume_24h = pair
+        .get("volume")
+        .and_then(|v| v.get("h24"))
+        .and_then(|h| h.as_f64())
+        .unwrap_or(0.0);
+    let price_usd = pair
+        .get("priceUsd")
+        .and_then(|p| p.as_str())
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.0);
+    let price_change_1h = pair
+        .get("priceChange")
+        .and_then(|p| p.get("h1"))
+        .and_then(|h| h.as_f64())
+        .unwrap_or(0.0);
+    let market_cap = pair.get("marketCap").and_then(|m| m.as_f64());
+
+    // Check social links
+    let info = pair.get("info");
+    let has_website = info
+        .and_then(|i| i.get("websites"))
+        .and_then(|w| w.as_array())
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    let socials = info
+        .and_then(|i| i.get("socials"))
+        .and_then(|s| s.as_array());
+    let has_twitter = socials
+        .map(|s| {
+            s.iter()
+                .any(|x| x.get("type").and_then(|t| t.as_str()) == Some("twitter"))
+        })
+        .unwrap_or(false);
+    let has_telegram = socials
+        .map(|s| {
+            s.iter()
+                .any(|x| x.get("type").and_then(|t| t.as_str()) == Some("telegram"))
+        })
+        .unwrap_or(false);
+
+    Some(DexEnrichment {
+        symbol,
+        name,
+        liquidity_usd,
+        volume_24h,
+        price_usd,
+        price_change_1h,
+        market_cap,
+        has_website,
+        has_twitter,
+        has_telegram,
+    })
 }

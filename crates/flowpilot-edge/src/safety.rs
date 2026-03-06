@@ -18,6 +18,14 @@ use tracing::{info, warn};
 use crate::config::EdgeConfig;
 use crate::types::{EdgeCandidate, SafetyGate, SafetyResult, SignalSource};
 
+/// Moralis bonding curve status response.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MoralisBondingStatus {
+    bonding_status: Option<String>,
+    progress_percentage: Option<f64>,
+}
+
 /// Safety gate: Jupiter Shield + Token API audit fields.
 pub struct EdgeSafetyGate {
     config: EdgeConfig,
@@ -140,6 +148,40 @@ impl EdgeSafetyGate {
         }
 
         false
+    }
+
+    // ── Bonding status (Moralis) ──
+
+    /// Check bonding curve status via Moralis API.
+    /// Returns `(is_active, progress_pct)`. If no API key is configured,
+    /// assumes the token has graduated (`(false, 100.0)`).
+    pub async fn check_bonding_status(&self, mint: &str) -> anyhow::Result<(bool, f64)> {
+        let api_key = match &self.config.moralis_api_key {
+            Some(key) => key,
+            None => return Ok((false, 100.0)),
+        };
+
+        let url = format!(
+            "https://solana-gateway.moralis.io/token/mainnet/{}/bonding-status",
+            mint
+        );
+
+        let resp = self
+            .http
+            .get(&url)
+            .header("X-API-Key", api_key)
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Err(anyhow::anyhow!("moralis API returned {}", resp.status()));
+        }
+
+        let data: MoralisBondingStatus = resp.json().await?;
+        let is_active = data.bonding_status.as_deref() == Some("active");
+        let progress = data.progress_percentage.unwrap_or(100.0);
+
+        Ok((is_active, progress))
     }
 
     // ── Layer 3: RugCheck API ──
@@ -356,6 +398,25 @@ mod tests {
             deploy_reserve_pct: dec!(25.0),
             max_entries_per_scan: 2,
             loss_cooldown_secs: 120,
+            est_round_trip_fee_usd: dec!(0.90),
+            smart_money_confirmation_multiplier: 1.5,
+            smart_money_cache_ttl_secs: 600,
+            wallet_discovery_timeframe: 7,
+            wallet_min_win_rate: 0.50,
+            solana_tracker_api_key: None,
+            moralis_api_key: None,
+            curve_trading_enabled: false,
+            curve_scout_buy_sol: 0.005,
+            curve_scale_in_sol: 0.03,
+            curve_min_velocity_sol_5m: 0.5,
+            curve_min_unique_buyers: 3,
+            curve_max_tracked_tokens: 50,
+            curve_tracking_window_secs: 300,
+            curve_min_bonding_pct: 30.0,
+            curve_max_bonding_pct: 70.0,
+            dump_detect_enabled: true,
+            dump_sell_threshold_pct: 5.0,
+            dump_pattern_window_secs: 60,
         }
     }
 

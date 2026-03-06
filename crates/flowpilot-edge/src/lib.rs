@@ -13,6 +13,7 @@
 
 pub mod config;
 pub mod copy_trader;
+pub mod curve_tracker;
 pub mod dev_intel;
 pub mod executor;
 pub mod holder_intel;
@@ -21,6 +22,7 @@ pub mod jito;
 pub mod paper;
 pub mod positions;
 pub mod pumpfun_stream;
+pub mod pumpfun_trader;
 pub mod safety;
 pub mod scanner;
 pub mod scoring;
@@ -37,7 +39,7 @@ pub use paper::{PaperExecutor, PaperTriggerManager};
 pub use positions::EdgePositionManager;
 pub use safety::EdgeSafetyGate;
 pub use scanner::EdgeScanner;
-pub use scoring::{score_candidate, score_pumpfun_candidate};
+pub use scoring::{score_candidate, score_pumpfun_candidate, smart_money_confirmation};
 pub use strategy::{EdgeDeps, EdgeStrategy};
 pub use trigger::EdgeTriggerManager;
 pub use types::*;

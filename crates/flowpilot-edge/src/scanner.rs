@@ -387,7 +387,7 @@ impl EdgeScanner {
                     source: SignalSource::DexScreenerBoosted,
                     signal_score: 0.0,
                     discovered_at: now,
-                    decimals: 9,           // DexScreener doesn't provide decimals
+                    decimals: if base.address.ends_with("pump") { 6 } else { 9 },
                     buy_pressure_1h: None, // DexScreener doesn't provide buy/sell split
                 });
             }
@@ -508,7 +508,7 @@ impl EdgeScanner {
                     source: SignalSource::DexScreenerNewListing,
                     signal_score: 0.0,
                     discovered_at: now,
-                    decimals: 9,
+                    decimals: if base.address.ends_with("pump") { 6 } else { 9 },
                     buy_pressure_1h: None,
                 });
             }
@@ -600,7 +600,7 @@ impl EdgeScanner {
                     source: source.clone(),
                     signal_score: 0.0,
                     discovered_at: now,
-                    decimals: 9,
+                    decimals: if base.address.ends_with("pump") { 6 } else { 9 },
                     buy_pressure_1h: None,
                 });
             }

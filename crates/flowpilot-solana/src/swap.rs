@@ -14,6 +14,9 @@ pub struct SwapOrder {
     /// Decimals of the output token (used by paper executor for unit conversion).
     /// Live executor ignores this field.
     pub output_decimals: Option<u8>,
+    /// Decimals of the input token (used by paper executor sell path).
+    /// Live executor ignores this field.
+    pub input_decimals: Option<u8>,
     /// Pool liquidity in USD (paper slippage modeling). Live executor ignores.
     pub pool_liquidity_usd: Option<f64>,
 }

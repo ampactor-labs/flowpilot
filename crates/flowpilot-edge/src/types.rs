@@ -80,6 +80,8 @@ pub enum SignalSource {
     JupiterTopTraded,
     /// Jupiter Token API v2 — recently listed tokens.
     JupiterRecent,
+    /// PumpPortal bonding curve — pre-graduation entry via velocity detection.
+    BondingCurveEntry,
 }
 
 // ── Safety types ──
@@ -115,6 +117,23 @@ fn default_nine() -> u8 {
 }
 
 pub use flowpilot_solana::swap::{SwapOrder, SwapResult};
+
+/// Result of a bonding curve swap via PumpPortal trade-local API.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BondingCurveSwapResult {
+    /// Transaction signature.
+    pub signature: String,
+    /// Token mint address.
+    pub mint: String,
+    /// "buy" or "sell".
+    pub action: String,
+    /// SOL amount involved.
+    pub sol_amount: f64,
+    /// Token amount received/sent (raw units).
+    pub token_amount: u64,
+    /// Whether this was a paper trade.
+    pub is_paper: bool,
+}
 
 // ── Trigger order types ──
 

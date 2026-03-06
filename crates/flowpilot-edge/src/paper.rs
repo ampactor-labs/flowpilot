@@ -131,16 +131,9 @@ impl SwapExecutor for PaperExecutor {
             })
         } else {
             // Selling token to USDC.
-            // in_amount is token lamports — use output_decimals for the INPUT token's decimals.
-            // For sells, the input is the token, so we need the input token's decimals.
-            // The caller provides output_decimals for the OUTPUT (USDC = 6), so for
-            // input token decimals we infer: if output is USDC (6), input is SPL token.
-            // We use 9 as default for SPL token input decimals on sell side.
-            let input_token_decimals: u32 = if order.output_mint == USDC_MINT {
-                9
-            } else {
-                out_decimals as u32
-            };
+            // in_amount is token raw units — use input_decimals from the order
+            // if provided, otherwise fall back to 9 for standard SPL tokens.
+            let input_token_decimals: u32 = order.input_decimals.map(|d| d as u32).unwrap_or(9);
             let token_amount = in_amount_dec / Decimal::from(10u64.pow(input_token_decimals));
             let usd_received = token_amount * Decimal::try_from(input_price)? * slippage_factor;
 
@@ -484,6 +477,25 @@ mod tests {
             deploy_reserve_pct: rust_decimal_macros::dec!(25.0),
             max_entries_per_scan: 2,
             loss_cooldown_secs: 120,
+            est_round_trip_fee_usd: rust_decimal_macros::dec!(0.90),
+            smart_money_confirmation_multiplier: 1.5,
+            smart_money_cache_ttl_secs: 600,
+            wallet_discovery_timeframe: 7,
+            wallet_min_win_rate: 0.50,
+            solana_tracker_api_key: None,
+            moralis_api_key: None,
+            curve_trading_enabled: false,
+            curve_scout_buy_sol: 0.005,
+            curve_scale_in_sol: 0.03,
+            curve_min_velocity_sol_5m: 0.5,
+            curve_min_unique_buyers: 3,
+            curve_max_tracked_tokens: 50,
+            curve_tracking_window_secs: 300,
+            curve_min_bonding_pct: 30.0,
+            curve_max_bonding_pct: 70.0,
+            dump_detect_enabled: true,
+            dump_sell_threshold_pct: 5.0,
+            dump_pattern_window_secs: 60,
         }
     }
 

@@ -1334,6 +1334,74 @@ pub struct EdgeConfig {
     /// Cooldown (seconds) after a loss exit before dropping signal bar back to normal.
     #[serde(default = "default_edge_loss_cooldown")]
     pub loss_cooldown_secs: u64,
+
+    // ── Fee economics ──
+    /// Estimated round-trip fee in USD (entry + exit swaps). Entries where
+    /// fees exceed 40% of position size are skipped. Default: $0.90.
+    #[serde(default = "default_edge_est_round_trip_fee")]
+    pub est_round_trip_fee_usd: Decimal,
+
+    // ── Smart money confirmation ──
+    /// Score multiplier when scanner + smart money agree. Default: 1.5.
+    #[serde(default = "default_smart_money_multiplier")]
+    pub smart_money_confirmation_multiplier: f64,
+    /// TTL seconds for smart money cache. Default: 600 (10 min).
+    #[serde(default = "default_smart_money_cache_ttl")]
+    pub smart_money_cache_ttl_secs: u64,
+
+    // ── Wallet discovery quality ──
+    /// Kolscan timeframe in days (1 or 7). Default: 7 (weekly performers).
+    #[serde(default = "default_wallet_discovery_timeframe")]
+    pub wallet_discovery_timeframe: u32,
+    /// Minimum win rate (0.0-1.0) for discovered wallets. Default: 0.50.
+    #[serde(default = "default_wallet_min_win_rate")]
+    pub wallet_min_win_rate: f64,
+
+    // ── APIs (external data) ──
+    /// Solana Tracker API key for structured wallet discovery.
+    pub solana_tracker_api_key: Option<String>,
+    /// Moralis API key for bonding curve status checks.
+    pub moralis_api_key: Option<String>,
+
+    // ── Bonding curve trading ──
+    /// Enable pre-graduation bonding curve trading via PumpPortal.
+    #[serde(default)]
+    pub curve_trading_enabled: bool,
+    /// Scout buy amount in SOL for bonding curve entries.
+    #[serde(default = "default_curve_scout_buy_sol")]
+    pub curve_scout_buy_sol: f64,
+    /// Scale-in amount in SOL for confirmed bonding curve winners.
+    #[serde(default = "default_curve_scale_in_sol")]
+    pub curve_scale_in_sol: f64,
+    /// Minimum buy volume (SOL) in 5-minute window to trigger entry.
+    #[serde(default = "default_curve_min_velocity")]
+    pub curve_min_velocity_sol_5m: f64,
+    /// Minimum unique buyers in tracking window.
+    #[serde(default = "default_curve_min_buyers")]
+    pub curve_min_unique_buyers: u32,
+    /// Maximum tokens to track simultaneously on the bonding curve.
+    #[serde(default = "default_curve_max_tracked")]
+    pub curve_max_tracked_tokens: usize,
+    /// Tracking window in seconds for velocity computation.
+    #[serde(default = "default_curve_tracking_window")]
+    pub curve_tracking_window_secs: u64,
+    /// Minimum bonding progress (%) to enter. Below = too early.
+    #[serde(default = "default_curve_min_bonding_pct")]
+    pub curve_min_bonding_pct: f64,
+    /// Maximum bonding progress (%) to enter. Above = wait for Jupiter.
+    #[serde(default = "default_curve_max_bonding_pct")]
+    pub curve_max_bonding_pct: f64,
+
+    // ── Dump detection ──
+    /// Enable real-time dump detection on held positions.
+    #[serde(default = "default_true")]
+    pub dump_detect_enabled: bool,
+    /// Single sell > this % of pool liquidity triggers emergency exit.
+    #[serde(default = "default_dump_sell_threshold")]
+    pub dump_sell_threshold_pct: f64,
+    /// Window (seconds) for dump pattern detection (3+ sells from same wallet).
+    #[serde(default = "default_dump_pattern_window")]
+    pub dump_pattern_window_secs: u64,
 }
 
 fn default_edge_scan_interval() -> u64 {
@@ -1474,6 +1542,51 @@ fn default_max_creator_deploys() -> u32 {
 }
 fn default_max_top1_holder_pct() -> f64 {
     30.0
+}
+fn default_edge_est_round_trip_fee() -> Decimal {
+    rust_decimal_macros::dec!(0.90)
+}
+fn default_smart_money_multiplier() -> f64 {
+    1.5
+}
+fn default_smart_money_cache_ttl() -> u64 {
+    600
+}
+fn default_wallet_discovery_timeframe() -> u32 {
+    7
+}
+fn default_wallet_min_win_rate() -> f64 {
+    0.50
+}
+fn default_curve_scout_buy_sol() -> f64 {
+    0.005
+}
+fn default_curve_scale_in_sol() -> f64 {
+    0.03
+}
+fn default_curve_min_velocity() -> f64 {
+    0.5
+}
+fn default_curve_min_buyers() -> u32 {
+    3
+}
+fn default_curve_max_tracked() -> usize {
+    50
+}
+fn default_curve_tracking_window() -> u64 {
+    300
+}
+fn default_curve_min_bonding_pct() -> f64 {
+    30.0
+}
+fn default_curve_max_bonding_pct() -> f64 {
+    70.0
+}
+fn default_dump_sell_threshold() -> f64 {
+    5.0
+}
+fn default_dump_pattern_window() -> u64 {
+    60
 }
 
 impl AppConfig {
@@ -1910,6 +2023,25 @@ mod tests {
                 deploy_reserve_pct: rust_decimal_macros::dec!(25.0),
                 max_entries_per_scan: default_edge_max_entries(),
                 loss_cooldown_secs: default_edge_loss_cooldown(),
+                est_round_trip_fee_usd: dec!(0.90),
+                smart_money_confirmation_multiplier: 1.5,
+                smart_money_cache_ttl_secs: 600,
+                wallet_discovery_timeframe: 7,
+                wallet_min_win_rate: 0.50,
+                solana_tracker_api_key: None,
+                moralis_api_key: None,
+                curve_trading_enabled: false,
+                curve_scout_buy_sol: 0.005,
+                curve_scale_in_sol: 0.03,
+                curve_min_velocity_sol_5m: 0.5,
+                curve_min_unique_buyers: 3,
+                curve_max_tracked_tokens: 50,
+                curve_tracking_window_secs: 300,
+                curve_min_bonding_pct: 30.0,
+                curve_max_bonding_pct: 70.0,
+                dump_detect_enabled: true,
+                dump_sell_threshold_pct: 5.0,
+                dump_pattern_window_secs: 60,
             }),
         }
     }

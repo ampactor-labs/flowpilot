@@ -26,9 +26,9 @@ pub struct HolderReport {
 impl Default for HolderReport {
     fn default() -> Self {
         Self {
-            top1_pct: 100.0, // default to worst case (unknown = risky)
-            top5_pct: 100.0,
-            top10_pct: 100.0,
+            top1_pct: 0.0, // unknown = neutral (holder_count=0 signals data gap)
+            top5_pct: 0.0,
+            top10_pct: 0.0,
             holder_count: 0,
         }
     }

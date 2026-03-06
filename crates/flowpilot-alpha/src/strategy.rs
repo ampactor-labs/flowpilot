@@ -195,6 +195,7 @@ impl AlphaStrategy {
                     amount_lamports,
                     slippage_bps: Some(100),
                     output_decimals: Some(candidate.decimals),
+                    input_decimals: None, // USDC buy side
                     pool_liquidity_usd: None,
                 };
 
@@ -327,6 +328,7 @@ impl AlphaStrategy {
                 amount_lamports: raw_amount,
                 slippage_bps: Some(200),
                 output_decimals: Some(6),
+                input_decimals: Some(position.token_decimals),
                 pool_liquidity_usd: None,
             };
 

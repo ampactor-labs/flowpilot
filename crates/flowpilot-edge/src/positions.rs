@@ -416,6 +416,22 @@ impl EdgePositionManager {
         }
     }
 
+    /// Scaled target position USD (accounts for budget growth via sqrt scaling).
+    fn target_position_usd_scaled(&self) -> Decimal {
+        let budget = self.effective_budget();
+        let mult =
+            rust_decimal::prelude::ToPrimitive::to_f64(&(budget / self.config.seed_budget_usd))
+                .unwrap_or(1.0)
+                .max(1.0);
+        self.config.target_position_usd * Decimal::try_from(mult.sqrt()).unwrap_or(Decimal::ONE)
+    }
+
+    /// Dynamic copy trade amount: max of config floor or 75% of scaled target position.
+    pub fn dynamic_copy_amount(&self) -> Decimal {
+        let proportional = self.target_position_usd_scaled() * dec!(0.75);
+        self.config.copy_fixed_amount_usd.max(proportional)
+    }
+
     /// Calculate position size for a new entry with conviction weighting, bounds, and liquidity cap.
     /// Returns 0 if size would be below minimum (skip this entry).
     pub fn calculate_position_size(
@@ -472,13 +488,20 @@ impl EdgePositionManager {
 
     /// Determine exit mode for a given position size.
     ///
-    /// Returns `"graduated"` (3 tiers) or `"simple"` (1 TP + stop).
-    /// Every position gets at least a TP target — pure stop_only caused
-    /// immediate churn on small copy-trade positions.
+    /// Returns:
+    /// - `"graduated"` (3 tiers: TP1=33%, TP2=50%, TP3=100%) for large positions
+    /// - `"graduated_2tier"` (TP1=50%, trailing stop rides rest) for medium positions
+    /// - `"simple"` (1 TP + stop) for tiny positions below Jupiter minimum
+    ///
+    /// The threshold ensures each tier's sell amount stays above Jupiter's $5 minimum.
     pub fn exit_mode(&self, position_size: Decimal) -> &'static str {
-        let min_graduated = self.config.min_exit_order_usd / dec!(0.33);
-        if position_size >= min_graduated {
+        let min_for_3tier = self.config.min_exit_order_usd / dec!(0.33); // ~$15.15
+        let min_for_2tier = self.config.min_exit_order_usd; // $5.00
+
+        if position_size >= min_for_3tier {
             "graduated"
+        } else if position_size >= min_for_2tier {
+            "graduated_2tier"
         } else {
             "simple"
         }
@@ -683,6 +706,25 @@ mod tests {
             deploy_reserve_pct: dec!(25.0),
             max_entries_per_scan: 2,
             loss_cooldown_secs: 120,
+            est_round_trip_fee_usd: dec!(0.90),
+            smart_money_confirmation_multiplier: 1.5,
+            smart_money_cache_ttl_secs: 600,
+            wallet_discovery_timeframe: 7,
+            wallet_min_win_rate: 0.50,
+            solana_tracker_api_key: None,
+            moralis_api_key: None,
+            curve_trading_enabled: false,
+            curve_scout_buy_sol: 0.005,
+            curve_scale_in_sol: 0.03,
+            curve_min_velocity_sol_5m: 0.5,
+            curve_min_unique_buyers: 3,
+            curve_max_tracked_tokens: 50,
+            curve_tracking_window_secs: 300,
+            curve_min_bonding_pct: 30.0,
+            curve_max_bonding_pct: 70.0,
+            dump_detect_enabled: true,
+            dump_sell_threshold_pct: 5.0,
+            dump_pattern_window_secs: 60,
         }
     }
 
@@ -1251,7 +1293,7 @@ mod tests {
 
     #[test]
     fn exit_mode_graduated_above_threshold() {
-        // min_exit_order_usd = $5, so min_graduated = $5 / 0.33 = ~$15.15
+        // min_exit_order_usd = $5, so min_for_3tier = $5 / 0.33 = ~$15.15
         let tmp = TempDir::new().unwrap();
         let mgr = EdgePositionManager::new(make_config(4, &tmp));
         assert_eq!(mgr.exit_mode(dec!(20.00)), "graduated");
@@ -1259,21 +1301,20 @@ mod tests {
     }
 
     #[test]
-    fn exit_mode_simple_between_thresholds() {
+    fn exit_mode_2tier_between_thresholds() {
         let tmp = TempDir::new().unwrap();
         let mgr = EdgePositionManager::new(make_config(4, &tmp));
-        // $5 <= position < ~$15.15 → simple
-        assert_eq!(mgr.exit_mode(dec!(5.00)), "simple");
-        assert_eq!(mgr.exit_mode(dec!(10.00)), "simple");
-        assert_eq!(mgr.exit_mode(dec!(15.00)), "simple");
+        // $5 <= position < ~$15.15 → graduated_2tier
+        assert_eq!(mgr.exit_mode(dec!(5.00)), "graduated_2tier");
+        assert_eq!(mgr.exit_mode(dec!(10.00)), "graduated_2tier");
+        assert_eq!(mgr.exit_mode(dec!(15.00)), "graduated_2tier");
     }
 
     #[test]
     fn exit_mode_simple_for_small_positions() {
         let tmp = TempDir::new().unwrap();
         let mgr = EdgePositionManager::new(make_config(4, &tmp));
-        // All positions below graduated threshold get simple mode
-        // (stop_only was removed to prevent churn on small copy-trade positions)
+        // Below $5 → simple
         assert_eq!(mgr.exit_mode(dec!(4.99)), "simple");
         assert_eq!(mgr.exit_mode(dec!(1.00)), "simple");
     }

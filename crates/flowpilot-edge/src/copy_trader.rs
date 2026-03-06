@@ -23,7 +23,13 @@ pub struct CopyTrader {
     shared_wallets: Option<SharedWalletList>,
 }
 
-/// Helius enhanced transaction response.
+/// JSON-RPC response wrapper for getTransactionsForAddress.
+#[derive(Debug, Deserialize)]
+struct GtfaResponse {
+    result: Vec<HeliusTransaction>,
+}
+
+/// Helius enriched transaction (from gTFA).
 #[derive(Debug, Deserialize)]
 struct HeliusTransaction {
     #[serde(default)]
@@ -144,12 +150,6 @@ impl CopyTrader {
                                 decimals: 9,
                                 buy_pressure_1h: None,
                             });
-
-                            info!(
-                                wallet = &wallet[..8],
-                                mint = %transfer.mint,
-                                "copy signal: smart money bought token"
-                            );
                         }
                     }
                 }
@@ -165,38 +165,51 @@ impl CopyTrader {
 
         if candidates.is_empty() {
             info!(
-                wallets = self.config.copy_wallets.len(),
+                wallets = wallets.len(),
                 "copy trade: no recent swaps from tracked wallets"
             );
         } else {
+            for c in &candidates {
+                info!(mint = %c.mint, "copy signal: smart money bought token");
+            }
             info!(count = candidates.len(), "copy trade signals found");
         }
         Ok(candidates)
     }
 
-    /// Fetch recent swap transactions for a wallet via Helius API.
+    /// Fetch recent transactions for a wallet via Helius getTransactionsForAddress (gTFA).
     async fn fetch_wallet_swaps(
         &self,
         wallet: &str,
         api_key: &str,
     ) -> anyhow::Result<Vec<HeliusTransaction>> {
-        let url = format!(
-            "https://api.helius.xyz/v0/addresses/{}/transactions?api-key={}&type=SWAP&limit=10",
-            wallet, api_key,
-        );
+        let url = format!("https://mainnet.helius-rpc.com/?api-key={}", api_key);
+
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "flowpilot",
+            "method": "getTransactionsForAddress",
+            "params": {
+                "address": wallet,
+                "options": {
+                    "limit": 10
+                }
+            }
+        });
 
         let resp = self
             .http
-            .get(&url)
+            .post(&url)
+            .json(&body)
             .timeout(std::time::Duration::from_secs(10))
             .send()
             .await?;
 
         if !resp.status().is_success() {
-            return Err(anyhow::anyhow!("helius API returned {}", resp.status()));
+            return Err(anyhow::anyhow!("helius gTFA returned {}", resp.status()));
         }
 
-        let txs: Vec<HeliusTransaction> = resp.json().await?;
-        Ok(txs)
+        let gtfa: GtfaResponse = resp.json().await?;
+        Ok(gtfa.result)
     }
 }
