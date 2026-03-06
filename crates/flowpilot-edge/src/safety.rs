@@ -10,12 +10,13 @@
 //! bypassed since those tokens may be too new for indexing. Shield always runs.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
 use tracing::{info, warn};
 
 use crate::config::EdgeConfig;
+use crate::solana_tracker::SolanaTrackerClient;
 use crate::types::{EdgeCandidate, SafetyGate, SafetyResult, SignalSource};
 
 /// Moralis bonding curve status response.
@@ -26,11 +27,12 @@ struct MoralisBondingStatus {
     progress_percentage: Option<f64>,
 }
 
-/// Safety gate: Jupiter Shield + Token API audit fields.
+/// Safety gate: Jupiter Shield + Token API audit fields + bundler detection.
 pub struct EdgeSafetyGate {
     config: EdgeConfig,
     http: reqwest::Client,
     cache: Mutex<HashMap<String, (SafetyResult, i64)>>,
+    solana_tracker: Option<Arc<SolanaTrackerClient>>,
 }
 
 impl EdgeSafetyGate {
@@ -43,7 +45,13 @@ impl EdgeSafetyGate {
                 .build()
                 .expect("failed to build reqwest client"),
             cache: Mutex::new(HashMap::new()),
+            solana_tracker: None,
         }
+    }
+
+    /// Set the Solana Tracker client for bundler detection.
+    pub fn set_solana_tracker(&mut self, client: Arc<SolanaTrackerClient>) {
+        self.solana_tracker = Some(client);
     }
 
     /// Jupiter base URL: api.jup.ag with key, lite-api.jup.ag without.
@@ -184,6 +192,37 @@ impl EdgeSafetyGate {
         Ok((is_active, progress))
     }
 
+    // ── Layer 4: Bundler detection (Solana Tracker) ──
+
+    /// Check if token has high bundler concentration (rug signal).
+    /// Returns true if safe (below threshold), false if rejected.
+    /// Fail-open: skips if Solana Tracker client is unavailable or call fails.
+    async fn check_bundlers(&self, mint: &str) -> bool {
+        let st = match &self.solana_tracker {
+            Some(st) => st,
+            None => return true, // no client configured, skip
+        };
+
+        match st.token_bundlers(mint).await {
+            Ok(info) => {
+                if info.bundler_holding_pct > self.config.max_bundler_pct {
+                    warn!(
+                        mint,
+                        bundler_pct = info.bundler_holding_pct,
+                        threshold = self.config.max_bundler_pct,
+                        "token rejected: high bundler %"
+                    );
+                    return false;
+                }
+                true
+            }
+            Err(e) => {
+                warn!(mint, error = %e, "bundler check failed, skipping (fail-open)");
+                true
+            }
+        }
+    }
+
     // ── Layer 3: RugCheck API ──
 
     /// Check token safety via RugCheck.xyz API (free, no API key required).
@@ -305,7 +344,10 @@ impl SafetyGate for EdgeSafetyGate {
             self.check_rugcheck(mint).await
         };
 
-        let is_safe = shield_ok && audit_ok && rugcheck_ok;
+        // Layer 4: Bundler detection (Solana Tracker, fail-open).
+        let bundler_ok = self.check_bundlers(mint).await;
+
+        let is_safe = shield_ok && audit_ok && rugcheck_ok && bundler_ok;
 
         let result = SafetyResult {
             mint: mint.to_string(),
@@ -417,6 +459,9 @@ mod tests {
             dump_detect_enabled: true,
             dump_sell_threshold_pct: 5.0,
             dump_pattern_window_secs: 60,
+            max_bundler_pct: 30.0,
+            copy_trade_poll_interval_secs: 60,
+            copy_trade_max_wallets_per_cycle: 5,
         }
     }
 

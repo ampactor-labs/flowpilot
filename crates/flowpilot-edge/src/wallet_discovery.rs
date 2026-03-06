@@ -9,13 +9,12 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde::Deserialize;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
+use crate::solana_tracker::{SolanaTrackerClient, TraderSummary};
+
 const KOLSCAN_LEADERBOARD_URL: &str = "https://kolscan.io/leaderboard";
-const SOLANA_TRACKER_TOP_TRADERS_URL: &str =
-    "https://data.solanatracker.io/top-traders/all?sortBy=winPercentage";
 
 /// Shared wallet list accessible by both wallet_discovery and CopyTrader.
 pub type SharedWalletList = Arc<RwLock<Vec<String>>>;
@@ -48,28 +47,6 @@ pub fn create_shared_scored_wallet_list() -> SharedScoredWalletList {
     Arc::new(RwLock::new(Vec::new()))
 }
 
-// -- Solana Tracker API types --
-
-#[derive(Debug, Deserialize)]
-struct TopTradersResponse {
-    wallets: Vec<TopTrader>,
-}
-
-#[derive(Debug, Deserialize)]
-struct TopTrader {
-    wallet: String,
-    summary: TraderSummary,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct TraderSummary {
-    win_percentage: f64,
-    total: f64,
-    total_wins: u64,
-    total_invested: f64,
-}
-
 fn qualifies(trader: &TraderSummary, min_win_rate: f64) -> bool {
     trader.win_percentage >= min_win_rate * 100.0
         && trader.total > 0.0
@@ -78,8 +55,8 @@ fn qualifies(trader: &TraderSummary, min_win_rate: f64) -> bool {
 }
 
 /// Spawn background wallet discovery that refreshes the shared wallet list
-/// at a configurable interval. Uses Solana Tracker API when an API key is
-/// provided, falling back to kolscan scraping on error.
+/// at a configurable interval. Uses the shared `SolanaTrackerClient` when
+/// available, falling back to kolscan scraping on error.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_discovery(
     shared_wallets: SharedWalletList,
@@ -89,11 +66,11 @@ pub fn spawn_discovery(
     refresh_hours: u64,
     timeframe: u32,
     min_win_rate: f64,
-    solana_tracker_api_key: Option<String>,
+    st_client: Option<Arc<SolanaTrackerClient>>,
 ) {
     tokio::spawn(async move {
         // Initial discovery at startup
-        match discover(&solana_tracker_api_key, top_n, timeframe, min_win_rate).await {
+        match discover(&st_client, top_n, timeframe, min_win_rate).await {
             Ok((addresses, scores)) => {
                 update_wallet_list(&shared_wallets, &manual_wallets, &addresses).await;
                 update_scored_list(&shared_scores, scores).await;
@@ -108,7 +85,7 @@ pub fn spawn_discovery(
         loop {
             tokio::time::sleep(interval).await;
 
-            match discover(&solana_tracker_api_key, top_n, timeframe, min_win_rate).await {
+            match discover(&st_client, top_n, timeframe, min_win_rate).await {
                 Ok((addresses, scores)) => {
                     update_wallet_list(&shared_wallets, &manual_wallets, &addresses).await;
                     update_scored_list(&shared_scores, scores).await;
@@ -124,13 +101,13 @@ pub fn spawn_discovery(
 /// Try Solana Tracker first, fall back to kolscan on error.
 /// Returns (addresses, scored_wallets). Kolscan fallback returns empty scores.
 async fn discover(
-    api_key: &Option<String>,
+    st_client: &Option<Arc<SolanaTrackerClient>>,
     top_n: usize,
     timeframe: u32,
     min_win_rate: f64,
 ) -> anyhow::Result<(Vec<String>, Vec<WalletScore>)> {
-    if let Some(key) = api_key {
-        match discover_wallets_solana_tracker(key, top_n, min_win_rate).await {
+    if let Some(client) = st_client {
+        match discover_wallets_solana_tracker(client, top_n, min_win_rate).await {
             Ok((wallets, scores)) => return Ok((wallets, scores)),
             Err(e) => {
                 warn!(error = %e, "wallet discovery: Solana Tracker failed, falling back to kolscan");
@@ -141,32 +118,14 @@ async fn discover(
     Ok((wallets, Vec::new()))
 }
 
-/// Discover top wallets via the Solana Tracker structured API.
+/// Discover top wallets via the shared Solana Tracker client.
 /// Returns both the address list and scored wallet data.
 async fn discover_wallets_solana_tracker(
-    api_key: &str,
+    client: &SolanaTrackerClient,
     top_n: usize,
     min_win_rate: f64,
 ) -> anyhow::Result<(Vec<String>, Vec<WalletScore>)> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()?;
-
-    let resp = client
-        .get(SOLANA_TRACKER_TOP_TRADERS_URL)
-        .header("x-api-key", api_key)
-        .send()
-        .await?;
-
-    if !resp.status().is_success() {
-        return Err(anyhow::anyhow!(
-            "Solana Tracker returned status {}",
-            resp.status()
-        ));
-    }
-
-    let response: TopTradersResponse = resp.json().await?;
-    let traders = response.wallets;
+    let traders = client.top_traders("winPercentage").await?;
 
     let qualified: Vec<(String, WalletScore)> = traders
         .into_iter()

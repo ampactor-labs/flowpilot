@@ -7,20 +7,27 @@
 //! For v1: polls Helius enhanced transactions API every scan cycle.
 //! For v2: would set up a Helius webhook endpoint for real-time push.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
 use tracing::{info, warn};
 
 use crate::config::EdgeConfig;
+use crate::solana_tracker::SolanaTrackerClient;
 use crate::types::{EdgeCandidate, SignalSource};
 use crate::wallet_discovery::SharedWalletList;
 
 /// Smart-money copy trader using Helius transaction polling.
+///
+/// When a `SolanaTrackerClient` is available, uses it as the primary source
+/// for wallet trade data (`/wallet/trades`), falling back to Helius enhanced
+/// transactions API on failure.
 pub struct CopyTrader {
     config: EdgeConfig,
     http: reqwest::Client,
     shared_wallets: Option<SharedWalletList>,
+    solana_tracker: Option<Arc<SolanaTrackerClient>>,
 }
 
 // v0 enhanced endpoint returns a bare array, no JSON-RPC wrapper needed.
@@ -64,12 +71,18 @@ impl CopyTrader {
                 .build()
                 .expect("failed to build reqwest client"),
             shared_wallets: None,
+            solana_tracker: None,
         }
     }
 
     /// Set the shared wallet list (used when dynamic discovery is enabled).
     pub fn set_shared_wallets(&mut self, list: SharedWalletList) {
         self.shared_wallets = Some(list);
+    }
+
+    /// Set the Solana Tracker client for primary wallet trade fetching.
+    pub fn set_solana_tracker(&mut self, client: Arc<SolanaTrackerClient>) {
+        self.solana_tracker = Some(client);
     }
 
     /// Poll tracked wallets for recent swap activity.
@@ -89,19 +102,56 @@ impl CopyTrader {
             return Ok(Vec::new());
         }
 
-        let api_key = match &self.config.helius_api_key {
-            Some(key) => key,
-            None => {
-                warn!("copy trading enabled but no helius_api_key configured");
-                return Ok(Vec::new());
-            }
-        };
+        // Respect max_wallets_per_cycle to limit API usage per scan
+        let max_wallets = self.config.copy_trade_max_wallets_per_cycle;
+        if wallets.len() > max_wallets {
+            wallets.truncate(max_wallets);
+        }
 
         let now = chrono::Utc::now().timestamp();
         let five_min_ago = now - 300;
         let mut candidates = Vec::new();
 
         for wallet in &wallets {
+            let label = format!("{}...{}", &wallet[..4], &wallet[wallet.len() - 4..]);
+
+            // Try Solana Tracker first, fall back to Helius
+            if let Some(ref st) = self.solana_tracker {
+                match st.wallet_trades(wallet, 10).await {
+                    Ok(trades) => {
+                        for trade in &trades {
+                            if trade.side != "buy" || trade.timestamp < five_min_ago {
+                                continue;
+                            }
+                            if trade.token_address.is_empty() {
+                                continue;
+                            }
+                            candidates.push(self.make_candidate(
+                                &trade.token_address,
+                                wallet,
+                                &label,
+                                now,
+                            ));
+                        }
+                        continue; // ST succeeded, skip Helius for this wallet
+                    }
+                    Err(e) => {
+                        warn!(wallet = &wallet[..8], error = %e, "solana tracker wallet_trades failed, trying helius");
+                    }
+                }
+            }
+
+            // Helius fallback
+            let api_key = match &self.config.helius_api_key {
+                Some(key) => key,
+                None => {
+                    warn!(
+                        "copy trading enabled but no helius_api_key configured and ST unavailable"
+                    );
+                    continue;
+                }
+            };
+
             match self.fetch_wallet_swaps(wallet, api_key).await {
                 Ok(txs) => {
                     for tx in txs {
@@ -118,34 +168,12 @@ impl CopyTrader {
                             if transfer.mint.is_empty() || transfer.token_amount <= 0.0 {
                                 continue;
                             }
-
-                            let label =
-                                format!("{}...{}", &wallet[..4], &wallet[wallet.len() - 4..]);
-
-                            candidates.push(EdgeCandidate {
-                                mint: transfer.mint.clone(),
-                                symbol: String::new(), // Will be enriched by scanner
-                                name: String::new(),
-                                price_usd: 0.0, // Will be fetched later
-                                price_change_5m: 0.0,
-                                price_change_1h: 0.0,
-                                price_change_24h: 0.0,
-                                volume_24h: 0.0,
-                                liquidity_usd: 0.0,
-                                market_cap: None,
-                                organic_score: None,
-                                holder_count: None,
-                                audit_mint_disabled: None,
-                                audit_freeze_disabled: None,
-                                source: SignalSource::CopyTrade {
-                                    wallet: wallet.clone(),
-                                    wallet_label: label,
-                                },
-                                signal_score: 0.0,
-                                discovered_at: now,
-                                decimals: 9,
-                                buy_pressure_1h: None,
-                            });
+                            candidates.push(self.make_candidate(
+                                &transfer.mint,
+                                wallet,
+                                &label,
+                                now,
+                            ));
                         }
                     }
                 }
@@ -171,6 +199,34 @@ impl CopyTrader {
             info!(count = candidates.len(), "copy trade signals found");
         }
         Ok(candidates)
+    }
+
+    /// Build an EdgeCandidate from a detected copy-trade buy.
+    fn make_candidate(&self, mint: &str, wallet: &str, label: &str, now: i64) -> EdgeCandidate {
+        EdgeCandidate {
+            mint: mint.to_string(),
+            symbol: String::new(),
+            name: String::new(),
+            price_usd: 0.0,
+            price_change_5m: 0.0,
+            price_change_1h: 0.0,
+            price_change_24h: 0.0,
+            volume_24h: 0.0,
+            liquidity_usd: 0.0,
+            market_cap: None,
+            organic_score: None,
+            holder_count: None,
+            audit_mint_disabled: None,
+            audit_freeze_disabled: None,
+            source: SignalSource::CopyTrade {
+                wallet: wallet.to_string(),
+                wallet_label: label.to_string(),
+            },
+            signal_score: 0.0,
+            discovered_at: now,
+            decimals: 9,
+            buy_pressure_1h: None,
+        }
     }
 
     /// Fetch recent swap transactions for a wallet via Helius v0 enhanced transactions API.

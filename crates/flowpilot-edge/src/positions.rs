@@ -562,7 +562,7 @@ impl EdgePositionManager {
     }
 
     /// Load positions from JSON file. Supports both new format (PositionFileData)
-    /// and legacy format (bare Vec<Position>).
+    /// and legacy format (bare `Vec<Position>`).
     pub fn load(&mut self) -> anyhow::Result<()> {
         let path = Path::new(&self.config.data_dir).join("edge_positions.json");
         if path.exists() {
@@ -725,6 +725,9 @@ mod tests {
             dump_detect_enabled: true,
             dump_sell_threshold_pct: 5.0,
             dump_pattern_window_secs: 60,
+            max_bundler_pct: 30.0,
+            copy_trade_poll_interval_secs: 60,
+            copy_trade_max_wallets_per_cycle: 5,
         }
     }
 

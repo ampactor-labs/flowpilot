@@ -2064,6 +2064,9 @@ mod tests {
                 dump_detect_enabled: true,
                 dump_sell_threshold_pct: 5.0,
                 dump_pattern_window_secs: 60,
+                max_bundler_pct: 30.0,
+                copy_trade_poll_interval_secs: 60,
+                copy_trade_max_wallets_per_cycle: 5,
             }),
         }
     }

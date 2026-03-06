@@ -4,10 +4,11 @@
 //! and position management all read from it. No component duplicates another's work.
 
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::dev_intel;
 use crate::holder_intel;
+use crate::solana_tracker::SolanaTrackerClient;
 
 /// Unified intelligence report for a candidate token.
 /// Every intel module enriches this shared struct.
@@ -88,12 +89,48 @@ impl Default for IntelReport {
 
 /// Gather intelligence from all sources in parallel.
 /// Runs dev_intel + holder_intel + DexScreener enrichment concurrently with a 3-second timeout.
-/// Whatever data arrives within the timeout is merged into the report.
-pub async fn gather_intel(rpc_url: &str, mint: &str, http: &reqwest::Client) -> IntelReport {
+/// If a `SolanaTrackerClient` is provided, tries ST token_info first for price/liquidity/volume
+/// data, then falls back to DexScreener for remaining fields (symbol, name, socials).
+pub async fn gather_intel(
+    rpc_url: &str,
+    mint: &str,
+    http: &reqwest::Client,
+    st_client: Option<&SolanaTrackerClient>,
+) -> IntelReport {
     let mut report = IntelReport {
         mint: mint.to_string(),
         ..Default::default()
     };
+
+    // Try Solana Tracker token_info first (richer data, rate-limited).
+    if let Some(st) = st_client {
+        match st.token_info(mint).await {
+            Ok(info) => {
+                debug!(
+                    mint,
+                    price = info.price,
+                    liquidity = info.liquidity,
+                    "ST token_info enriched"
+                );
+                report.price_usd = info.price;
+                report.liquidity_usd = info.liquidity;
+                report.volume_24h = info.volume_24h;
+                report.market_cap = info.market_cap;
+                if let Some(holders) = info.holder_count {
+                    report.holder_count = holders as u32;
+                }
+                if !info.symbol.is_empty() {
+                    report.symbol = info.symbol;
+                }
+                if !info.name.is_empty() {
+                    report.name = info.name;
+                }
+            }
+            Err(e) => {
+                warn!(mint, error = %e, "ST token_info failed, falling back to DexScreener");
+            }
+        }
+    }
 
     // Run dev wallet check + holder analysis + DexScreener enrichment in parallel (3s timeout).
     let timeout = std::time::Duration::from_secs(3);
@@ -162,15 +199,31 @@ pub async fn gather_intel(rpc_url: &str, mint: &str, http: &reqwest::Client) -> 
         report.holder_count = holder.holder_count;
     }
 
-    // Merge DexScreener data (symbol, name, liquidity, socials).
+    // Merge DexScreener data — fill gaps left by Solana Tracker.
+    // DexScreener always provides socials and price_change_1h (which ST lacks).
+    // Numerical fields only overwrite if ST didn't populate them.
     if let Some(dex) = dex_result {
-        report.symbol = dex.symbol;
-        report.name = dex.name;
-        report.liquidity_usd = dex.liquidity_usd;
-        report.volume_24h = dex.volume_24h;
-        report.price_usd = dex.price_usd;
+        if report.symbol.is_empty() {
+            report.symbol = dex.symbol;
+        }
+        if report.name.is_empty() {
+            report.name = dex.name;
+        }
+        if report.liquidity_usd == 0.0 {
+            report.liquidity_usd = dex.liquidity_usd;
+        }
+        if report.volume_24h == 0.0 {
+            report.volume_24h = dex.volume_24h;
+        }
+        if report.price_usd == 0.0 {
+            report.price_usd = dex.price_usd;
+        }
+        // price_change_1h always from DexScreener (ST doesn't provide it).
         report.price_change_1h = dex.price_change_1h;
-        report.market_cap = dex.market_cap;
+        if report.market_cap.is_none() {
+            report.market_cap = dex.market_cap;
+        }
+        // Socials always from DexScreener.
         report.has_website = dex.has_website;
         report.has_twitter = dex.has_twitter;
         report.has_telegram = dex.has_telegram;

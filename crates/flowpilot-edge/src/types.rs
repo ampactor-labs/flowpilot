@@ -292,6 +292,8 @@ pub enum CloseReason {
     ExitPlacementRollbackFailed,
     /// Position stagnated: held too long without reaching minimum gain threshold.
     Stagnation,
+    /// Dump detected via real-time stream (large sell or rapid sell-off).
+    DumpDetected,
 }
 
 // ── Remote command types ──

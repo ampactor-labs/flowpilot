@@ -533,7 +533,10 @@ impl EdgeStrategy {
         self.tick_count += 1;
         self.gas_topup_done_this_tick = false;
 
-        // 0. PROCESS REMOTE COMMANDS (Telegram /edge)
+        // 0. EMERGENCY: drain dump alerts and force-close affected positions
+        self.drain_dump_alerts().await;
+
+        // 0b. PROCESS REMOTE COMMANDS (Telegram /edge)
         self.process_commands().await;
 
         // 1. CHECK TRIGGER FILLS
@@ -2506,6 +2509,34 @@ impl EdgeStrategy {
         }
     }
 
+    /// Drain dump alerts and emergency-exit any open positions for the affected mints.
+    async fn drain_dump_alerts(&mut self) {
+        let Some(ref mut rx) = self.dump_alert_rx else {
+            return;
+        };
+        let mut to_close: Vec<(Position, String)> = Vec::new();
+        while let Ok(alert) = rx.try_recv() {
+            warn!(mint = %alert.mint, reason = ?alert.reason, "DUMP DETECTED");
+            if let Some(pos) = self
+                .positions
+                .open_positions()
+                .iter()
+                .find(|p| p.mint == alert.mint)
+            {
+                to_close.push(((*pos).clone(), format!("{:?}", alert.reason)));
+            }
+        }
+        for (pos, reason_str) in &to_close {
+            self.notify(Alert::critical(
+                "EDGE DUMP EXIT",
+                format!("{} emergency exit — {}", pos.symbol, reason_str),
+            ))
+            .await;
+            self.force_close_position(pos, CloseReason::DumpDetected)
+                .await;
+        }
+    }
+
     /// The core Scout-and-Scale entry flow.
     async fn scout_and_scale(&mut self, mint: String) -> anyhow::Result<()> {
         info!(mint = %mint, "\u{1f50d} scout-and-scale flow starting");
@@ -2547,7 +2578,8 @@ impl EdgeStrategy {
         // 2. Concurrently execute Jito Scout Buy && Gather Intel
         let rpc_url = "https://api.mainnet-beta.solana.com";
         let http_client = reqwest::Client::new();
-        let intel_fut = crate::intel::gather_intel(rpc_url, &mint, &http_client);
+        let st_ref = self.solana_tracker.as_deref();
+        let intel_fut = crate::intel::gather_intel(rpc_url, &mint, &http_client, st_ref);
         let swap_fut = self.executor.execute_swap(&swap_order);
 
         let (intel_result, swap_result) = tokio::join!(intel_fut, swap_fut);

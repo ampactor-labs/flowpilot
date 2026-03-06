@@ -436,7 +436,6 @@ impl Orchestrator {
         let config = edge_config.clone();
 
         let scanner = Box::new(flowpilot_edge::EdgeScanner::new(config.clone()));
-        let safety = Box::new(flowpilot_edge::EdgeSafetyGate::new(config.clone()));
         let positions = flowpilot_edge::EdgePositionManager::new(config.clone());
         let mut copy_trader = flowpilot_edge::CopyTrader::new(config.clone());
 
@@ -449,6 +448,24 @@ impl Orchestrator {
 
         let shared_scores = flowpilot_edge::wallet_discovery::create_shared_scored_wallet_list();
 
+        // Create SolanaTrackerClient early so it can be shared with discovery and copy trader
+        let st_client = config
+            .solana_tracker_api_key
+            .as_ref()
+            .map(|key| Arc::new(flowpilot_edge::SolanaTrackerClient::new(key.clone())));
+
+        // Wire ST client into copy trader for primary wallet trade fetching
+        if let Some(ref client) = st_client {
+            copy_trader.set_solana_tracker(client.clone());
+        }
+
+        // Build safety gate with bundler detection wired to ST client
+        let mut safety_gate = flowpilot_edge::EdgeSafetyGate::new(config.clone());
+        if let Some(ref client) = st_client {
+            safety_gate.set_solana_tracker(client.clone());
+        }
+        let safety = Box::new(safety_gate);
+
         if config.wallet_discovery_enabled {
             flowpilot_edge::wallet_discovery::spawn_discovery(
                 shared_wallets.clone(),
@@ -458,7 +475,7 @@ impl Orchestrator {
                 config.wallet_discovery_refresh_hours,
                 config.wallet_discovery_timeframe,
                 config.wallet_min_win_rate,
-                config.solana_tracker_api_key.clone(),
+                st_client.clone(),
             );
         }
 
@@ -473,11 +490,6 @@ impl Orchestrator {
         } else {
             None
         };
-        // Create SolanaTrackerClient if API key is configured
-        let st_client = config
-            .solana_tracker_api_key
-            .as_ref()
-            .map(|key| Arc::new(flowpilot_edge::SolanaTrackerClient::new(key.clone())));
 
         let subscribe_new_tokens = config.curve_trading_enabled;
         let streams = flowpilot_edge::pumpfun_stream::spawn_unified_stream(

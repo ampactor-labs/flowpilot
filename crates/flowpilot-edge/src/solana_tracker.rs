@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::Mutex;
-use tracing::{debug, warn};
+use tracing::debug;
 
 const BASE_URL: &str = "https://data.solanatracker.io";
 
@@ -121,13 +121,16 @@ impl SolanaTrackerClient {
 /// Top traders response wrapper.
 #[derive(Debug, Deserialize)]
 pub struct TopTradersResponse {
+    /// List of top trader entries.
     pub wallets: Vec<TopTrader>,
 }
 
 /// A top trader entry from `/top-traders/all`.
 #[derive(Debug, Deserialize)]
 pub struct TopTrader {
+    /// Wallet address.
     pub wallet: String,
+    /// Aggregated trading stats.
     pub summary: TraderSummary,
 }
 
@@ -135,15 +138,20 @@ pub struct TopTrader {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TraderSummary {
+    /// Win rate as a percentage (0–100).
     pub win_percentage: f64,
+    /// Total P&L in SOL.
     pub total: f64,
+    /// Number of winning trades.
     pub total_wins: u64,
+    /// Total SOL invested across all trades.
     pub total_invested: f64,
 }
 
 /// A trader entry from `/top-traders/{token}`.
 #[derive(Debug, Deserialize)]
 pub struct TokenTrader {
+    /// Wallet address.
     pub wallet: String,
 }
 
@@ -175,24 +183,34 @@ pub struct WalletTrade {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TokenInfo {
+    /// Token mint address.
     #[serde(default)]
     pub token_address: String,
+    /// Token ticker symbol.
     #[serde(default)]
     pub symbol: String,
+    /// Token display name.
     #[serde(default)]
     pub name: String,
+    /// SPL token decimals.
     #[serde(default)]
     pub decimals: u8,
+    /// Current price in USD.
     #[serde(default)]
     pub price: f64,
+    /// Total liquidity in USD across all pools.
     #[serde(default)]
     pub liquidity: f64,
+    /// 24-hour trading volume in USD.
     #[serde(default)]
     pub volume_24h: f64,
+    /// Market cap in USD, if available.
     #[serde(default)]
     pub market_cap: Option<f64>,
+    /// Number of unique token holders.
     #[serde(default)]
     pub holder_count: Option<u64>,
+    /// Unix timestamp of token creation.
     #[serde(default)]
     pub creation_timestamp: Option<i64>,
 }
