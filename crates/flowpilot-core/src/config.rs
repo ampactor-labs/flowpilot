@@ -1329,13 +1329,10 @@ pub struct EdgeConfig {
     #[serde(default = "default_edge_deploy_reserve")]
     pub deploy_reserve_pct: Decimal,
     /// Maximum new entries per scan cycle.
-    #[serde(default = "default_edge_max_entries_per_scan")]
+    #[serde(default = "default_edge_max_entries")]
     pub max_entries_per_scan: usize,
-    /// Fraction (0–100) of losses absorbed into effective budget. 100 = symmetric, 50 = half.
-    #[serde(default = "default_edge_compound_loss_pct")]
-    pub compound_loss_pct: Decimal,
-    /// Seconds to raise entry bar after a losing exit (loss cooldown).
-    #[serde(default = "default_edge_loss_cooldown_secs")]
+    /// Cooldown (seconds) after a loss exit before dropping signal bar back to normal.
+    #[serde(default = "default_edge_loss_cooldown")]
     pub loss_cooldown_secs: u64,
 }
 
@@ -1457,13 +1454,10 @@ fn default_edge_stagnation_threshold() -> Decimal {
 fn default_edge_deploy_reserve() -> Decimal {
     rust_decimal_macros::dec!(25.0)
 }
-fn default_edge_max_entries_per_scan() -> usize {
+fn default_edge_max_entries() -> usize {
     2
 }
-fn default_edge_compound_loss_pct() -> Decimal {
-    rust_decimal_macros::dec!(50.0)
-}
-fn default_edge_loss_cooldown_secs() -> u64 {
+fn default_edge_loss_cooldown() -> u64 {
     120
 }
 fn default_jito_tip_lamports() -> u64 {
@@ -1914,9 +1908,8 @@ mod tests {
                 stagnation_exit_after_mins: 120,
                 stagnation_exit_threshold_pct: rust_decimal_macros::dec!(5.0),
                 deploy_reserve_pct: rust_decimal_macros::dec!(25.0),
-                max_entries_per_scan: 2,
-                compound_loss_pct: rust_decimal_macros::dec!(50.0),
-                loss_cooldown_secs: 120,
+                max_entries_per_scan: default_edge_max_entries(),
+                loss_cooldown_secs: default_edge_loss_cooldown(),
             }),
         }
     }

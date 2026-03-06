@@ -260,6 +260,23 @@ impl EdgePositionManager {
         }
     }
 
+    /// Check if a position is closed (by ID).
+    pub fn is_position_closed(&self, id: &str) -> bool {
+        self.positions
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| matches!(p.status, PositionStatus::Closed(_)))
+            .unwrap_or(false)
+    }
+
+    /// Get the mint address for a position by ID.
+    pub fn get_mint(&self, id: &str) -> Option<String> {
+        self.positions
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.mint.clone())
+    }
+
     /// Mark the most recent Open position for a mint as NeedsExitPlacement.
     pub fn mark_needs_exit_placement_by_mint(&mut self, mint: &str) {
         if let Some(pos) = self
@@ -361,17 +378,16 @@ impl EdgePositionManager {
     }
 
     /// Effective budget: base budget + realized profits (if compounding enabled).
-    /// Asymmetric: gains compound 100%, losses are absorbed at compound_loss_pct%.
-    /// Floored at min_position_usd to keep the bot tradeable after a drawdown.
+    /// Floored at min_position_usd, capped to prevent runaway compounding.
     pub fn effective_budget(&self) -> Decimal {
         if self.config.compound_profits {
             let pnl = self.realized_pnl();
-            if pnl >= Decimal::ZERO {
-                (self.config.seed_budget_usd + pnl).max(Decimal::ZERO)
-            } else {
-                let loss_factor = self.config.compound_loss_pct / dec!(100);
-                (self.config.seed_budget_usd + pnl * loss_factor).max(self.config.min_position_usd)
-            }
+            let raw = (self.config.seed_budget_usd + pnl).max(self.config.min_position_usd);
+            // Cap at max_position_usd × max_positions_cap to prevent budget explosion
+            // from unrealistic paper PnL or single-trade outliers.
+            let ceiling =
+                self.config.max_position_usd * Decimal::from(self.config.max_positions_cap as u64);
+            raw.min(ceiling)
         } else {
             self.config.seed_budget_usd
         }
@@ -381,7 +397,16 @@ impl EdgePositionManager {
     pub fn dynamic_max_positions(&self) -> usize {
         if self.config.target_position_usd > Decimal::ZERO {
             let budget = self.effective_budget();
-            let raw = (budget / self.config.target_position_usd)
+            let budget_multiplier = budget / self.config.seed_budget_usd;
+            let budget_multiplier_f64 =
+                rust_decimal::prelude::ToPrimitive::to_f64(&budget_multiplier)
+                    .unwrap_or(1.0)
+                    .max(1.0);
+            let target_multiplier =
+                Decimal::try_from(budget_multiplier_f64.sqrt()).unwrap_or(Decimal::ONE);
+            let adjusted_target_usd = self.config.target_position_usd * target_multiplier;
+
+            let raw = (budget / adjusted_target_usd)
                 .to_string()
                 .parse::<f64>()
                 .unwrap_or(0.0) as usize;
@@ -447,16 +472,15 @@ impl EdgePositionManager {
 
     /// Determine exit mode for a given position size.
     ///
-    /// Returns `"graduated"` (3 tiers), `"simple"` (1 TP + stop), or `"stop_only"`
-    /// based on whether the position value can satisfy Jupiter's minimum order size.
+    /// Returns `"graduated"` (3 tiers) or `"simple"` (1 TP + stop).
+    /// Every position gets at least a TP target — pure stop_only caused
+    /// immediate churn on small copy-trade positions.
     pub fn exit_mode(&self, position_size: Decimal) -> &'static str {
         let min_graduated = self.config.min_exit_order_usd / dec!(0.33);
         if position_size >= min_graduated {
             "graduated"
-        } else if position_size >= self.config.min_exit_order_usd {
-            "simple"
         } else {
-            "stop_only"
+            "simple"
         }
     }
 
@@ -658,7 +682,6 @@ mod tests {
             stagnation_exit_threshold_pct: dec!(5.0),
             deploy_reserve_pct: dec!(25.0),
             max_entries_per_scan: 2,
-            compound_loss_pct: dec!(50.0),
             loss_cooldown_secs: 120,
         }
     }
@@ -1115,8 +1138,6 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let mut config = make_config(4, &tmp);
         config.seed_budget_usd = dec!(20.00);
-        config.compound_profits = true;
-        config.compound_loss_pct = dec!(50.0); // 50% of losses absorbed
         let mut mgr = EdgePositionManager::new(config);
 
         // Open and close a losing position
@@ -1139,8 +1160,8 @@ mod tests {
         mgr.record_trigger_fill(&pos.id, "ORD-L", dec!(2.0), "SIG".to_string());
 
         assert_eq!(mgr.realized_pnl(), dec!(-18.0)); // $2 - $20 = -$18
-        // Asymmetric: $20 + (-$18 × 0.50) = $20 - $9 = $11
-        assert_eq!(mgr.effective_budget(), dec!(11.0));
+        // Budget floors at min_position_usd ($5): $20 + (-$18) = $2 → floor $5
+        assert_eq!(mgr.effective_budget(), dec!(5.0));
     }
 
     #[test]
@@ -1248,12 +1269,13 @@ mod tests {
     }
 
     #[test]
-    fn exit_mode_stop_only_below_minimum() {
+    fn exit_mode_simple_for_small_positions() {
         let tmp = TempDir::new().unwrap();
         let mgr = EdgePositionManager::new(make_config(4, &tmp));
-        // < $5 → stop_only
-        assert_eq!(mgr.exit_mode(dec!(4.99)), "stop_only");
-        assert_eq!(mgr.exit_mode(dec!(1.00)), "stop_only");
+        // All positions below graduated threshold get simple mode
+        // (stop_only was removed to prevent churn on small copy-trade positions)
+        assert_eq!(mgr.exit_mode(dec!(4.99)), "simple");
+        assert_eq!(mgr.exit_mode(dec!(1.00)), "simple");
     }
 
     #[test]

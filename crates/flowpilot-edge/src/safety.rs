@@ -355,7 +355,6 @@ mod tests {
             stagnation_exit_threshold_pct: dec!(5.0),
             deploy_reserve_pct: dec!(25.0),
             max_entries_per_scan: 2,
-            compound_loss_pct: dec!(50.0),
             loss_cooldown_secs: 120,
         }
     }

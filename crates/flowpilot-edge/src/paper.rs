@@ -483,7 +483,6 @@ mod tests {
             stagnation_exit_threshold_pct: rust_decimal_macros::dec!(5.0),
             deploy_reserve_pct: rust_decimal_macros::dec!(25.0),
             max_entries_per_scan: 2,
-            compound_loss_pct: rust_decimal_macros::dec!(50.0),
             loss_cooldown_secs: 120,
         }
     }

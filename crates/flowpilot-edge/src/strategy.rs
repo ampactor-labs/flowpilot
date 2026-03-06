@@ -667,7 +667,7 @@ impl EdgeStrategy {
             let filled = self.trigger.check_simulated_fills(&price_map).await;
             for order in filled {
                 // Find the position that owns this order
-                let pos_info: Option<(String, u8)> = self
+                let pos_info: Option<(String, u8, Decimal)> = self
                     .positions
                     .open_positions()
                     .iter()
@@ -676,12 +676,14 @@ impl EdgeStrategy {
                             .iter()
                             .any(|o| o.order_id == order.order_id)
                     })
-                    .map(|p| (p.id.clone(), p.token_decimals));
+                    .map(|p| (p.id.clone(), p.token_decimals, p.current_price));
 
-                if let Some((pos_id, token_decimals)) = pos_info {
+                if let Some((pos_id, token_decimals, current_price)) = pos_info {
                     let human_tokens = Decimal::from(order.amount)
                         / Decimal::from(10u64.pow(token_decimals as u32));
-                    let usd_received = human_tokens * order.target_price;
+                    // Use position's current market price for realistic PnL, not the
+                    // trigger target_price (which is pure stop floor or TP level).
+                    let usd_received = human_tokens * current_price;
 
                     info!(
                         position = %pos_id,
@@ -698,6 +700,14 @@ impl EdgeStrategy {
                         format!("paper-fill-{}", order.order_id),
                     );
                     self.executor.credit_balance(usd_received);
+
+                    // B1: Track mint for re-entry cooldown after trigger-fill close
+                    if self.positions.is_position_closed(&pos_id) {
+                        if let Some(mint) = self.positions.get_mint(&pos_id) {
+                            self.recently_closed
+                                .insert(mint, chrono::Utc::now().timestamp());
+                        }
+                    }
                 }
             }
         }
@@ -925,6 +935,14 @@ impl EdgeStrategy {
                     );
                     self.executor.credit_balance(usd_received);
 
+                    // Track mint for re-entry cooldown after trigger-fill close
+                    if self.positions.is_position_closed(&pos_id) {
+                        if let Some(mint) = self.positions.get_mint(&pos_id) {
+                            self.recently_closed
+                                .insert(mint, chrono::Utc::now().timestamp());
+                        }
+                    }
+
                     // Eager save after trigger fill
                     if let Err(e) = self.positions.save() {
                         error!(error = %e, "failed to save after trigger fill");
@@ -1134,6 +1152,9 @@ impl EdgeStrategy {
                         self.positions
                             .close_position(&id, CloseReason::HardStopLoss);
                         self.executor.credit_balance(usd_received);
+                        // Track mint for re-entry cooldown
+                        self.recently_closed
+                            .insert(mint.clone(), Utc::now().timestamp());
                         // Hard stop is always a loss — update cooldown timestamp
                         self.last_loss_exit_at = Some(Utc::now().timestamp());
 
@@ -1292,6 +1313,9 @@ impl EdgeStrategy {
                         .await;
                         self.positions.close_position(&id, CloseReason::Stagnation);
                         self.executor.credit_balance(usd_received);
+                        // Track mint for re-entry cooldown
+                        self.recently_closed
+                            .insert(mint.clone(), Utc::now().timestamp());
                         // Track loss timestamp for cooldown (only if actually at a loss)
                         if pnl_pct < Decimal::ZERO {
                             self.last_loss_exit_at = Some(Utc::now().timestamp());
@@ -1398,6 +1422,9 @@ impl EdgeStrategy {
 
                         // Only close after successful force-sell
                         self.positions.close_position(&id, CloseReason::AgeExpired);
+                        // Track mint for re-entry cooldown
+                        self.recently_closed
+                            .insert(mint.clone(), Utc::now().timestamp());
 
                         // Eager save after closing
                         if let Err(e) = self.positions.save() {
@@ -1531,12 +1558,25 @@ impl EdgeStrategy {
             }
         }
 
-        // Add copy trade signals (if enabled)
+        // Add copy trade signals (if enabled) — enrich via DexScreener for symbol/price
         match self.copy_trader.check_wallet_activity().await {
             Ok(copy_signals) => {
-                for mut signal in copy_signals {
-                    signal.signal_score = scoring::score_candidate(&signal);
-                    candidates.push(signal);
+                if !copy_signals.is_empty() {
+                    let mints: Vec<String> = copy_signals.iter().map(|s| s.mint.clone()).collect();
+                    let sources: Vec<_> = copy_signals.iter().map(|s| s.source.clone()).collect();
+                    // Enrich via DexScreener to populate symbol, price, liquidity
+                    let enriched = self
+                        .scanner
+                        .enrich_mints(mints, SignalSource::JupiterRecent)
+                        .await;
+                    // Re-attach the original CopyTrade source to each enriched candidate
+                    for (idx, mut candidate) in enriched.into_iter().enumerate() {
+                        if idx < sources.len() {
+                            candidate.source = sources[idx].clone();
+                        }
+                        candidate.signal_score = scoring::score_candidate(&candidate);
+                        candidates.push(candidate);
+                    }
                 }
             }
             Err(e) => {
@@ -2078,28 +2118,33 @@ impl EdgeStrategy {
     /// The core Scout-and-Scale entry flow.
     async fn scout_and_scale(&mut self, mint: String) -> anyhow::Result<()> {
         info!(mint = %mint, "starting scout-and-scale flow");
-        let scout_usd = self.config.scout_buy_usd;
+        let scout_usd = {
+            let effective = self.positions.effective_budget();
+            let dynamic_max = self.positions.dynamic_max_positions();
+            let remaining_slots = dynamic_max
+                .saturating_sub(self.positions.open_count())
+                .max(1);
+            let raw_rem = effective - self.positions.total_invested();
+            let reserve_rem = effective * self.config.deploy_reserve_pct / dec!(100);
+            let remaining_usdc = (raw_rem - reserve_rem).max(Decimal::ZERO);
+            let projected_scale_in = remaining_usdc / Decimal::from(remaining_slots as u64);
+            (projected_scale_in * dec!(0.10)).max(self.config.scout_buy_usd)
+        };
+
         if scout_usd <= Decimal::ZERO {
             warn!("scout buy disabled, skipping pump.fun token");
             return Ok(());
         }
 
-        // 1. Calculate scout lamports
-        let sol_price_f64 = self
-            .executor
-            .price("So11111111111111111111111111111111111111112")
-            .await
-            .unwrap_or(150.0);
-        let sol_price = Decimal::try_from(sol_price_f64).unwrap_or(dec!(150.0));
-        let scout_sol = scout_usd / sol_price;
-        let scout_lamports = (scout_sol * dec!(1_000_000_000)).to_u64().unwrap_or(0);
+        // 1. Calculate scout lamports (USDC routing)
+        let scout_lamports = (scout_usd * dec!(1_000_000)).to_u64().unwrap_or(0);
 
         if scout_lamports == 0 {
             return Ok(());
         }
 
         let swap_order = SwapOrder {
-            input_mint: "So11111111111111111111111111111111111111112".to_string(), // WSOL
+            input_mint: crate::types::USDC_MINT.to_string(),
             output_mint: mint.clone(),
             amount_lamports: scout_lamports,
             slippage_bps: Some(self.config.slippage_entry_bps),
@@ -2145,12 +2190,11 @@ impl EdgeStrategy {
             let scale_in_usd = self.config.max_position_usd.min(remaining_usdc) - scout_usd;
 
             if scale_in_usd > Decimal::ZERO {
-                let scale_in_sol = scale_in_usd / sol_price;
-                let scale_lamports = (scale_in_sol * dec!(1_000_000_000)).to_u64().unwrap_or(0);
+                let scale_lamports = (scale_in_usd * dec!(1_000_000)).to_u64().unwrap_or(0);
 
                 if scale_lamports > 0 {
                     let scale_order = SwapOrder {
-                        input_mint: "So11111111111111111111111111111111111111112".to_string(),
+                        input_mint: crate::types::USDC_MINT.to_string(),
                         output_mint: mint.clone(),
                         amount_lamports: scale_lamports,
                         slippage_bps: Some(self.config.slippage_entry_bps),
