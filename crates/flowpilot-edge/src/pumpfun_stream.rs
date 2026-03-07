@@ -239,21 +239,6 @@ pub fn spawn_unified_stream(
     }
 }
 
-/// Backward-compatible: spawn stream with only migration subscription.
-/// Used when wallet monitoring is not configured.
-pub fn spawn_stream() -> mpsc::Receiver<GraduatedToken> {
-    let wallets = Arc::new(RwLock::new(Vec::new()));
-    let held_mints = create_shared_mint_set();
-    let streams = spawn_unified_stream(wallets, false, held_mints, None);
-    // Drop the unused channels
-    drop(streams.wallet_trade_rx);
-    drop(streams.new_token_rx);
-    drop(streams.token_trade_rx);
-    drop(streams.token_subscribe_tx);
-    drop(streams.dump_alert_rx);
-    streams.graduation_rx
-}
-
 // ── PumpPortal Event JSON Structures ──
 
 #[derive(Debug, serde::Deserialize)]

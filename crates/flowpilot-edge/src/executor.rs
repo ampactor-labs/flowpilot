@@ -472,10 +472,25 @@ impl SwapExecutor for EdgeExecutor {
                         });
                     }
 
-                    warn!(
-                        bundle_id = %bundle_id,
-                        "bundle not confirmed, falling back to Jupiter Ultra"
-                    );
+                    // Bundle status is unreliable — check the tx signature directly
+                    // before falling back to Jupiter (prevents double-swap).
+                    let txid = signed.signature.to_string();
+                    match self.verify_tx_onchain(&txid).await {
+                        Ok(()) => {
+                            info!(txid, "JITO_TX_CONFIRMED: bundle status missed but tx landed");
+                            return Ok(SwapResult {
+                                signature: txid,
+                                input_mint: order.input_mint.clone(),
+                                output_mint: order.output_mint.clone(),
+                                in_amount: signed.in_amount.unwrap_or_default(),
+                                out_amount: signed.out_amount.unwrap_or_default(),
+                                price_impact: signed.price_impact,
+                            });
+                        }
+                        Err(_) => {
+                            warn!(txid, "JITO_TX_NOT_LANDED: proceeding to Jupiter fallback");
+                        }
+                    }
                 }
                 Err(e) => {
                     warn!(
@@ -510,5 +525,29 @@ impl SwapExecutor for EdgeExecutor {
         entry
             .usd_price
             .ok_or_else(|| anyhow::anyhow!("usd_price is null for mint {}", mint))
+    }
+
+    async fn init(&self) {
+        if let Some(ref jito) = self.jito_client {
+            jito.refresh_tip_accounts().await;
+        }
+    }
+
+    async fn batch_prices(&self, mints: &[String]) -> anyhow::Result<HashMap<String, f64>> {
+        if mints.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let base = self.jupiter_base_url();
+        let ids = mints.join(",");
+        let url = format!("{}/price/v3?ids={}", base, ids);
+        let req = self.add_api_key(self.http.get(&url));
+        let resp: HashMap<String, PriceEntry> = req.send().await?.json().await?;
+        let mut prices = HashMap::new();
+        for (mint, entry) in &resp {
+            if let Some(p) = entry.usd_price {
+                prices.insert(mint.clone(), p);
+            }
+        }
+        Ok(prices)
     }
 }

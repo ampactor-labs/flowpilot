@@ -277,6 +277,7 @@ impl CopyTrader {
             discovered_at: now,
             decimals: 9,
             buy_pressure_1h: None,
+            creation_timestamp: None,
         }
     }
 
@@ -351,6 +352,9 @@ mod tests {
             slippage_entry_bps: 100,
             slippage_exit_bps: 200,
             slippage_emergency_bps: 500,
+            trigger_slippage_bps: 200,
+            trigger_order_expiry_hours: 24,
+            shield_block_severity: "warn".to_string(),
             copy_trade_enabled: true,
             copy_wallets: vec![
                 "WalletAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),

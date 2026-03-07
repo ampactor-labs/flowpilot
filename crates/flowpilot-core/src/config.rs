@@ -1235,6 +1235,15 @@ pub struct EdgeConfig {
     /// Slippage for emergency exits: hard stop, age expired, force-sell, gas topup (bps).
     #[serde(default = "default_edge_slippage_emergency")]
     pub slippage_emergency_bps: u16,
+    /// Slippage for on-chain trigger orders (Jupiter Trigger API) in bps.
+    #[serde(default = "default_edge_trigger_slippage")]
+    pub trigger_slippage_bps: u16,
+    /// Hours until trigger orders auto-expire. 0 = never expire.
+    #[serde(default = "default_edge_trigger_expiry")]
+    pub trigger_order_expiry_hours: u64,
+    /// Minimum Shield severity that blocks entry: "warn", "error", or "danger".
+    #[serde(default = "default_edge_shield_block_severity")]
+    pub shield_block_severity: String,
 
     // ── Copy trading ──
     /// Enable copy trading from smart-money wallets.
@@ -1476,6 +1485,15 @@ fn default_edge_slippage_exit() -> u16 {
 }
 fn default_edge_slippage_emergency() -> u16 {
     500
+}
+fn default_edge_trigger_slippage() -> u16 {
+    200
+}
+fn default_edge_trigger_expiry() -> u64 {
+    24
+}
+fn default_edge_shield_block_severity() -> String {
+    "warn".to_string()
 }
 fn default_edge_copy_amount() -> Decimal {
     rust_decimal_macros::dec!(5.00)
@@ -1853,6 +1871,20 @@ impl AppConfig {
                     "edge slippage tiers cannot exceed 1000 (10%)".into(),
                 ));
             }
+            if edge.trigger_slippage_bps > 1000 {
+                return Err(FlowpilotError::Config(
+                    "edge trigger_slippage_bps cannot exceed 1000 (10%)".into(),
+                ));
+            }
+            if !matches!(
+                edge.shield_block_severity.as_str(),
+                "warn" | "error" | "danger"
+            ) {
+                return Err(FlowpilotError::Config(format!(
+                    "edge shield_block_severity must be \"warn\", \"error\", or \"danger\", got \"{}\"",
+                    edge.shield_block_severity
+                )));
+            }
             if edge.slippage_entry_bps > edge.slippage_exit_bps
                 || edge.slippage_exit_bps > edge.slippage_emergency_bps
             {
@@ -2017,6 +2049,9 @@ mod tests {
                 slippage_entry_bps: 100,
                 slippage_exit_bps: 200,
                 slippage_emergency_bps: 500,
+                trigger_slippage_bps: 200,
+                trigger_order_expiry_hours: 24,
+                shield_block_severity: "warn".to_string(),
                 copy_trade_enabled: false,
                 copy_wallets: vec![],
                 copy_fixed_amount_usd: dec!(5.00),

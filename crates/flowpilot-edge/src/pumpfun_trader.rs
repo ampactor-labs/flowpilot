@@ -116,7 +116,7 @@ impl PumpfunTrader {
             denominated_in_sol: denominated_in_sol.to_string(),
             slippage,
             priority_fee: DEFAULT_PRIORITY_FEE,
-            pool: "pump".to_string(),
+            pool: "auto".to_string(),
         };
 
         // Step 1: Get unsigned transaction bytes from PumpPortal.

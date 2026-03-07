@@ -118,10 +118,15 @@ impl EdgeSafetyGate {
         };
 
         let raw_warnings = body.warnings.get(mint).cloned().unwrap_or_default();
-        // Only block on warning/error severity — "info" (e.g., NOT_VERIFIED) is logged but allowed.
+        // Block based on configured severity threshold (default: "warn" blocks warn+error+danger).
+        let threshold = self.config.shield_block_severity.as_str();
         let blocking: Vec<String> = raw_warnings
             .iter()
-            .filter(|w| w.severity != "info")
+            .filter(|w| match threshold {
+                "danger" => w.severity == "danger",
+                "error" => w.severity == "error" || w.severity == "danger",
+                _ => w.severity != "info", // "warn" = block warn+error+danger
+            })
             .map(|w| format!("{}: {}", w.warning_type, w.message))
             .collect();
         let all_warnings: Vec<String> = raw_warnings
@@ -452,6 +457,9 @@ mod tests {
             slippage_entry_bps: 100,
             slippage_exit_bps: 200,
             slippage_emergency_bps: 500,
+            trigger_slippage_bps: 200,
+            trigger_order_expiry_hours: 24,
+            shield_block_severity: "warn".to_string(),
             wallet_discovery_enabled: false,
             wallet_discovery_top_n: 10,
             wallet_discovery_refresh_hours: 4,
@@ -534,6 +542,7 @@ mod tests {
             discovered_at: 0,
             decimals: 9,
             buy_pressure_1h: None,
+            creation_timestamp: None,
         }
     }
 

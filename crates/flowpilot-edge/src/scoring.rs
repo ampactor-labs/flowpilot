@@ -35,7 +35,13 @@ pub fn score_candidate(candidate: &EdgeCandidate) -> f64 {
         + audit * 0.10;
 
     // Anti-chase multipliers — age-aware to avoid penalizing fresh post-graduation momentum
-    let token_age_secs = chrono::Utc::now().timestamp() - candidate.discovered_at;
+    // Prefer creation_timestamp (absolute on-chain age) over discovered_at (relative)
+    let now_ts = chrono::Utc::now().timestamp();
+    let token_age_secs = if let Some(ct) = candidate.creation_timestamp {
+        (now_ts - ct).max(0)
+    } else {
+        (now_ts - candidate.discovered_at).max(0)
+    };
     let is_fresh_source = matches!(
         candidate.source,
         SignalSource::PumpFunGraduated | SignalSource::BondingCurveEntry | SignalSource::Graduating
@@ -439,6 +445,7 @@ mod tests {
             discovered_at: 0,
             decimals: 9,
             buy_pressure_1h: Some(0.65),
+            creation_timestamp: None,
         }
     }
 

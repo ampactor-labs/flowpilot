@@ -75,6 +75,8 @@ pub struct JitoClient {
     http: reqwest::Client,
     tip_lamports: u64,
     max_retries: u32,
+    /// Tip accounts — fetched dynamically, falls back to hardcoded.
+    tip_accounts: std::sync::RwLock<Vec<String>>,
 }
 
 impl JitoClient {
@@ -87,17 +89,59 @@ impl JitoClient {
                 .unwrap_or_else(|_| reqwest::Client::new()),
             tip_lamports,
             max_retries,
+            tip_accounts: std::sync::RwLock::new(
+                JITO_TIP_ACCOUNTS.iter().map(|s| s.to_string()).collect(),
+            ),
         }
     }
 
-    /// Select a random tip account from the official Jito tip accounts.
-    fn random_tip_account(&self) -> &'static str {
+    /// Fetch live tip accounts from Jito block engine and update cache.
+    /// Falls back to hardcoded list on failure.
+    pub async fn refresh_tip_accounts(&self) {
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "getTipAccounts",
+            "params": [],
+        });
+
+        match self
+            .http
+            .post(format!("{}/api/v1/bundles", JITO_BLOCK_ENGINE_URL))
+            .json(&req)
+            .send()
+            .await
+        {
+            Ok(resp) => match resp.json::<serde_json::Value>().await {
+                Ok(val) => {
+                    if let Some(accounts) = val["result"].as_array() {
+                        let parsed: Vec<String> = accounts
+                            .iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect();
+                        if !parsed.is_empty() {
+                            info!(count = parsed.len(), "fetched live Jito tip accounts");
+                            *self.tip_accounts.write().unwrap_or_else(|e| e.into_inner()) = parsed;
+                            return;
+                        }
+                    }
+                    warn!("getTipAccounts returned no accounts, keeping hardcoded");
+                }
+                Err(e) => warn!(error = %e, "failed to parse getTipAccounts response"),
+            },
+            Err(e) => warn!(error = %e, "failed to fetch Jito tip accounts"),
+        }
+    }
+
+    /// Select a random tip account.
+    fn random_tip_account(&self) -> String {
         use std::time::SystemTime;
+        let accounts = self.tip_accounts.read().unwrap_or_else(|e| e.into_inner());
         let seed = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
             .subsec_nanos() as usize;
-        JITO_TIP_ACCOUNTS[seed % JITO_TIP_ACCOUNTS.len()]
+        accounts[seed % accounts.len()].clone()
     }
 
     /// Create a tip transfer instruction to a Jito validator.
@@ -109,8 +153,8 @@ impl JitoClient {
         tip_lamports: u64,
     ) -> Result<solana_sdk::instruction::Instruction> {
         let tip_account = self.random_tip_account();
-        let tip_pubkey = tip_account
-            .parse::<solana_sdk::pubkey::Pubkey>()
+        let tip_pubkey: solana_sdk::pubkey::Pubkey = tip_account
+            .parse()
             .context("invalid tip account pubkey")?;
 
         Ok(solana_system_interface::instruction::transfer(

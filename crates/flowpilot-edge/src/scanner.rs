@@ -246,6 +246,7 @@ impl EdgeScanner {
             discovered_at: now,
             decimals: t.decimals.unwrap_or(9),
             buy_pressure_1h,
+            creation_timestamp: None,
         }
     }
 
@@ -385,6 +386,7 @@ impl EdgeScanner {
                     discovered_at: now,
                     decimals: if base.address.ends_with("pump") { 6 } else { 9 },
                     buy_pressure_1h: None, // DexScreener doesn't provide buy/sell split
+                    creation_timestamp: None,
                 });
             }
         }
@@ -506,6 +508,7 @@ impl EdgeScanner {
                     discovered_at: now,
                     decimals: if base.address.ends_with("pump") { 6 } else { 9 },
                     buy_pressure_1h: None,
+                    creation_timestamp: None,
                 });
             }
         }
@@ -598,6 +601,7 @@ impl EdgeScanner {
                     discovered_at: now,
                     decimals: if base.address.ends_with("pump") { 6 } else { 9 },
                     buy_pressure_1h: None,
+                    creation_timestamp: None,
                 });
             }
         }
@@ -722,6 +726,9 @@ mod tests {
             slippage_entry_bps: 100,
             slippage_exit_bps: 200,
             slippage_emergency_bps: 500,
+            trigger_slippage_bps: 200,
+            trigger_order_expiry_hours: 24,
+            shield_block_severity: "warn".to_string(),
             copy_trade_enabled: false,
             copy_wallets: vec![],
             copy_fixed_amount_usd: rust_decimal_macros::dec!(10),

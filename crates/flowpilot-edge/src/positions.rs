@@ -38,6 +38,9 @@ pub struct EdgePositionManager {
     cumulative_realized_pnl: Decimal,
     /// Recently closed mints — externally managed, persisted through save/load.
     recently_closed: HashMap<String, i64>,
+    /// Live wallet budget: wallet_usdc + total_invested. Updated every slow tick.
+    /// None = not yet queried (paper mode or first tick).
+    wallet_budget: Option<Decimal>,
 }
 
 impl EdgePositionManager {
@@ -48,20 +51,24 @@ impl EdgePositionManager {
             config,
             cumulative_realized_pnl: Decimal::ZERO,
             recently_closed: HashMap::new(),
+            wallet_budget: None,
         }
     }
 
-    /// Cap seed_budget_usd to match actual wallet balance.
-    /// Call after loading positions to prevent budget tracker divergence.
+    /// Reconcile budget from actual wallet balance. Sets wallet_budget as ground truth.
+    /// Also caps seed_budget_usd for backward compatibility.
     pub fn reconcile_seed_budget(&mut self, actual_usdc: Decimal) {
         let invested = self.total_invested();
-        let max_budget = actual_usdc + invested;
-        if self.config.seed_budget_usd > max_budget {
+        let wallet_budget = actual_usdc + invested;
+        self.wallet_budget = Some(wallet_budget);
+
+        // Also cap config seed if it's above reality (backward compat)
+        if self.config.seed_budget_usd > wallet_budget {
             let old = self.config.seed_budget_usd;
-            self.config.seed_budget_usd = max_budget;
+            self.config.seed_budget_usd = wallet_budget;
             warn!(
                 old_budget = %old,
-                new_budget = %max_budget,
+                new_budget = %wallet_budget,
                 wallet_usdc = %actual_usdc,
                 invested = %invested,
                 "budget reconciled: wallet has less USDC than configured seed"
@@ -440,6 +447,26 @@ impl EdgePositionManager {
         }
     }
 
+    /// Return positions that are closed but still have stranded tokens on-chain.
+    pub fn stranded_positions(&self) -> Vec<&Position> {
+        self.positions
+            .iter()
+            .filter(|p| {
+                matches!(p.status, PositionStatus::Closed(_))
+                    && p.stranded_tokens
+                    && p.remaining_tokens > Decimal::ZERO
+            })
+            .collect()
+    }
+
+    /// Mark stranded tokens as recovered (sold or confirmed gone on-chain).
+    pub fn mark_stranded_recovered(&mut self, id: &str) {
+        if let Some(pos) = self.positions.iter_mut().find(|p| p.id == id) {
+            pos.stranded_tokens = false;
+            pos.remaining_tokens = Decimal::ZERO;
+        }
+    }
+
     /// Check if a position is closed (by ID).
     pub fn is_position_closed(&self, id: &str) -> bool {
         self.positions
@@ -532,6 +559,28 @@ impl EdgePositionManager {
             .any(|p| p.mint == mint && self.is_open(&p.status))
     }
 
+    /// Check if a specific position (by ID) is still open.
+    pub fn is_position_open(&self, id: &str) -> bool {
+        self.positions
+            .iter()
+            .any(|p| p.id == id && self.is_open(&p.status))
+    }
+
+    /// Get all open trigger order IDs for a position.
+    pub fn open_trigger_order_ids(&self, position_id: &str) -> Vec<String> {
+        self.positions
+            .iter()
+            .find(|p| p.id == position_id)
+            .map(|p| {
+                p.trigger_orders
+                    .iter()
+                    .filter(|o| o.status == TriggerOrderStatus::Open)
+                    .map(|o| o.order_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Total USD currently invested in open positions.
     ///
     /// Subtracts partial exit proceeds so that money recovered from TP fills is
@@ -566,57 +615,84 @@ impl EdgePositionManager {
         self.cumulative_realized_pnl + exit_proceeds - entry_costs
     }
 
-    /// Effective budget: base budget + realized profits (if compounding enabled).
-    /// Floored at min_position_usd, capped to prevent runaway compounding.
+    /// Effective budget: wallet-derived in live mode, config-derived in paper.
+    /// With compounding, adds realized PnL to base.
     pub fn effective_budget(&self) -> Decimal {
+        // Base: wallet-derived budget if available, else config seed (paper mode / first tick)
+        let base = self.wallet_budget.unwrap_or(self.config.seed_budget_usd);
+
         if self.config.compound_profits {
             let pnl = self.realized_pnl();
-            let raw = (self.config.seed_budget_usd + pnl).max(self.config.min_position_usd);
-            // Cap at max_position_usd × max_positions_cap to prevent budget explosion
-            // from unrealistic paper PnL or single-trade outliers.
+            let raw = (base + pnl).max(Decimal::ZERO);
             let ceiling =
                 self.config.max_position_usd * Decimal::from(self.config.max_positions_cap as u64);
             raw.min(ceiling)
         } else {
-            self.config.seed_budget_usd
+            base
         }
     }
 
-    /// Dynamic max positions based on target_position_usd or legacy max_positions.
+    /// Dynamic max positions: deployable budget / target per position.
+    /// Auto-scales with wallet balance — more capital = more slots.
     pub fn dynamic_max_positions(&self) -> usize {
         if self.config.target_position_usd > Decimal::ZERO {
             let budget = self.effective_budget();
-            let budget_multiplier = budget / self.config.seed_budget_usd;
-            let budget_multiplier_f64 =
-                rust_decimal::prelude::ToPrimitive::to_f64(&budget_multiplier)
-                    .unwrap_or(1.0)
-                    .max(1.0);
-            let target_multiplier =
-                Decimal::try_from(budget_multiplier_f64.sqrt()).unwrap_or(Decimal::ONE);
-            let adjusted_target_usd = self.config.target_position_usd * target_multiplier;
+            let reserve = budget * self.config.deploy_reserve_pct / dec!(100);
+            let deployable = (budget - reserve).max(Decimal::ZERO);
 
-            let raw = rust_decimal::prelude::ToPrimitive::to_f64(&(budget / adjusted_target_usd))
-                .unwrap_or(0.0) as usize;
+            let raw = rust_decimal::prelude::ToPrimitive::to_f64(
+                &(deployable / self.config.target_position_usd),
+            )
+            .unwrap_or(0.0) as usize;
             raw.clamp(self.config.min_positions, self.config.max_positions_cap)
         } else {
             self.config.max_positions
         }
     }
 
-    /// Scaled target position USD (accounts for budget growth via sqrt scaling).
+    /// Target position USD — now directly from config (wallet-anchored budget handles scaling).
     fn target_position_usd_scaled(&self) -> Decimal {
-        let budget = self.effective_budget();
-        let mult =
-            rust_decimal::prelude::ToPrimitive::to_f64(&(budget / self.config.seed_budget_usd))
-                .unwrap_or(1.0)
-                .max(1.0);
-        self.config.target_position_usd * Decimal::try_from(mult.sqrt()).unwrap_or(Decimal::ONE)
+        self.config.target_position_usd
     }
 
     /// Dynamic copy trade amount: max of config floor or 75% of scaled target position.
     pub fn dynamic_copy_amount(&self) -> Decimal {
         let proportional = self.target_position_usd_scaled() * dec!(0.75);
         self.config.copy_fixed_amount_usd.max(proportional)
+    }
+
+    /// Validate that budget configuration is viable. Returns warnings (empty = OK).
+    pub fn validate_budget_config(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        let effective = self.effective_budget();
+        let reserve = effective * self.config.deploy_reserve_pct / dec!(100);
+        let deployable = effective - reserve;
+        let max_pos = self.dynamic_max_positions();
+
+        if deployable < self.config.min_position_usd {
+            warnings.push(format!(
+                "CRITICAL: deployable ${:.2} < min_position ${:.2} — no entries possible",
+                deployable, self.config.min_position_usd
+            ));
+        }
+
+        if max_pos > 0 {
+            let per_slot = deployable / Decimal::from(max_pos as u64);
+            let fee_pct = if per_slot > Decimal::ZERO {
+                self.config.est_round_trip_fee_usd / per_slot
+            } else {
+                Decimal::ONE
+            };
+            if fee_pct > dec!(0.30) {
+                warnings.push(format!(
+                    "WARNING: fees are {:.0}% of position size (${:.2}/slot)",
+                    fee_pct * dec!(100),
+                    per_slot
+                ));
+            }
+        }
+
+        warnings
     }
 
     /// Calculate position size for a new entry with conviction weighting, bounds, and liquidity cap.
@@ -892,6 +968,9 @@ mod tests {
             slippage_entry_bps: 100,
             slippage_exit_bps: 200,
             slippage_emergency_bps: 500,
+            trigger_slippage_bps: 200,
+            trigger_order_expiry_hours: 24,
+            shield_block_severity: "warn".to_string(),
             copy_trade_enabled: false,
             copy_wallets: vec![],
             copy_fixed_amount_usd: dec!(10.0),
@@ -1418,8 +1497,8 @@ mod tests {
         mgr.record_trigger_fill(&pos.id, "ORD-L", dec!(2.0), "SIG".to_string());
 
         assert_eq!(mgr.realized_pnl(), dec!(-18.0)); // $2 - $20 = -$18
-        // Budget floors at min_position_usd ($5): $20 + (-$18) = $2 → floor $5
-        assert_eq!(mgr.effective_budget(), dec!(5.0));
+        // Budget floors at zero: $20 + (-$18) = $2
+        assert_eq!(mgr.effective_budget(), dec!(2.00));
     }
 
     #[test]
@@ -1462,8 +1541,8 @@ mod tests {
         config.seed_budget_usd = dec!(100.00);
         let mgr = EdgePositionManager::new(config);
 
-        // $100 / $5 = 20 → clamped at cap (20)
-        assert_eq!(mgr.dynamic_max_positions(), 20);
+        // $100 - 25% reserve = $75 deployable, $75 / $5 = 15 → clamped at cap (20) → 15
+        assert_eq!(mgr.dynamic_max_positions(), 15);
     }
 
     #[test]

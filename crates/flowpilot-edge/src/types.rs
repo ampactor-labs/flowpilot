@@ -54,6 +54,9 @@ pub struct EdgeCandidate {
     /// Buy volume / total volume ratio for 1h period (0.0–1.0). >0.5 = net buying.
     #[serde(default)]
     pub buy_pressure_1h: Option<f64>,
+    /// Unix timestamp when token was created on-chain (from Solana Tracker).
+    #[serde(default)]
+    pub creation_timestamp: Option<i64>,
 }
 
 /// Data source that surfaced a token candidate.
@@ -393,6 +396,18 @@ pub trait SwapExecutor: Send + Sync {
     async fn price(&self, mint: &str) -> anyhow::Result<f64>;
     /// Credit balance after a trigger fill (paper mode only; live is a no-op).
     fn credit_balance(&self, _amount: Decimal) {}
+    /// Initialize async resources (e.g., fetch Jito tip accounts). Default no-op.
+    async fn init(&self) {}
+    /// Fetch prices for multiple mints in a single API call.
+    async fn batch_prices(&self, mints: &[String]) -> anyhow::Result<HashMap<String, f64>> {
+        let mut prices = HashMap::new();
+        for mint in mints {
+            if let Ok(p) = self.price(mint).await {
+                prices.insert(mint.clone(), p);
+            }
+        }
+        Ok(prices)
+    }
 }
 
 /// Manages on-chain Jupiter Trigger limit orders.
@@ -463,6 +478,14 @@ pub trait TriggerManager: Send + Sync {
         token_decimals: u8,
     ) -> anyhow::Result<TriggerOrder>;
 
+    /// Cancel multiple trigger orders in batch. Default falls back to individual cancels.
+    async fn cancel_orders_batch(&self, order_ids: &[String]) -> anyhow::Result<()> {
+        for id in order_ids {
+            self.cancel_order(id).await?;
+        }
+        Ok(())
+    }
+
     /// Check for simulated trigger fills (paper mode only).
     /// Returns filled orders. Default no-op for live trigger managers.
     async fn check_simulated_fills(&self, _price_map: &HashMap<String, f64>) -> Vec<TriggerOrder> {
@@ -496,6 +519,7 @@ mod tests {
             discovered_at: 1_700_000_000,
             decimals: 9,
             buy_pressure_1h: None,
+            creation_timestamp: None,
         }
     }
 

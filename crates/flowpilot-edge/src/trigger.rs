@@ -21,7 +21,7 @@ use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use solana_sdk::signer::Signer;
 use solana_sdk::signer::keypair::Keypair;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::config::EdgeConfig;
 use crate::types::{
@@ -41,6 +41,8 @@ struct OrderParams {
     taking_amount: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     expired_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slippage_bps: Option<u16>,
 }
 
 #[derive(Serialize)]
@@ -96,6 +98,24 @@ struct CancelOrderRequest {
     maker: String,
     compute_unit_price: String,
     order: String,
+}
+
+/// Request body for batch cancelOrders (plural).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CancelOrdersBatchRequest {
+    maker: String,
+    compute_unit_price: String,
+    orders: Vec<String>,
+}
+
+/// Response from batch cancelOrders — returns multiple transactions.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CancelOrdersBatchResponse {
+    #[serde(default)]
+    transactions: Vec<String>,
+    request_id: Option<String>,
 }
 
 /// Response from cancelOrder.
@@ -269,7 +289,22 @@ impl EdgeTriggerManager {
             params: OrderParams {
                 making_amount: making_amount.to_string(),
                 taking_amount: taking_amount.to_string(),
-                expired_at: None,
+                expired_at: if self.config.trigger_order_expiry_hours > 0 {
+                    Some(
+                        (chrono::Utc::now()
+                            + chrono::Duration::hours(
+                                self.config.trigger_order_expiry_hours as i64,
+                            ))
+                        .timestamp() as u64,
+                    )
+                } else {
+                    None
+                },
+                slippage_bps: if self.config.trigger_slippage_bps > 0 {
+                    Some(self.config.trigger_slippage_bps)
+                } else {
+                    None
+                },
             },
             compute_unit_price: "auto".to_string(),
         };
@@ -324,7 +359,7 @@ impl EdgeTriggerManager {
     /// Get all open trigger orders as (order_key, input_mint) pairs. Public for cleanup CLI.
     pub async fn open_orders_raw(&self) -> anyhow::Result<Vec<(String, String)>> {
         let url = format!(
-            "{}/trigger/v1/openOrders?wallet={}",
+            "{}/trigger/v1/getTriggerOrders?user={}&orderStatus=active",
             self.jupiter_base_url(),
             self.wallet_pubkey,
         );
@@ -335,9 +370,8 @@ impl EdgeTriggerManager {
             .text()
             .await?;
 
-        // Response format: { "orders": [{ "orderKey": "...", "inputMint": "...", ... }] }
         let resp: serde_json::Value = serde_json::from_str(&resp_text)
-            .map_err(|e| anyhow::anyhow!("failed to parse openOrders: {e} body={resp_text}"))?;
+            .map_err(|e| anyhow::anyhow!("failed to parse getTriggerOrders: {e} body={resp_text}"))?;
 
         let orders = resp
             .get("orders")
@@ -348,8 +382,10 @@ impl EdgeTriggerManager {
         Ok(orders
             .iter()
             .filter_map(|o| {
-                let key = o.get("orderKey")?.as_str()?.to_string();
-                let mint = o.get("inputMint")?.as_str()?.to_string();
+                let key = o.get("orderKey").or_else(|| o.get("publicKey"))?.as_str()?.to_string();
+                let mint = o.get("inputMint")
+                    .or_else(|| o.get("account").and_then(|a| a.get("inputMint")))
+                    ?.as_str()?.to_string();
                 Some((key, mint))
             })
             .collect())
@@ -417,6 +453,49 @@ impl EdgeTriggerManager {
         // Note: execute may report "Failed" even when tx succeeds on-chain
         let _ = self.execute_signed_tx(signed_tx, request_id).await;
 
+        Ok(())
+    }
+
+    /// Cancel multiple trigger orders in a single batch request.
+    /// Jupiter groups them into transactions of up to 5 orders each.
+    async fn cancel_orders_batch_impl(&self, order_ids: &[String]) -> anyhow::Result<()> {
+        if order_ids.is_empty() {
+            return Ok(());
+        }
+
+        let url = format!("{}/trigger/v1/cancelOrders", self.jupiter_base_url());
+        let body = CancelOrdersBatchRequest {
+            maker: self.wallet_pubkey.clone(),
+            compute_unit_price: "auto".to_string(),
+            orders: order_ids.to_vec(),
+        };
+
+        let resp_text = self
+            .send_with_retry(|| self.add_api_key(self.http.post(&url).json(&body)))
+            .await?
+            .text()
+            .await?;
+
+        let resp: CancelOrdersBatchResponse = serde_json::from_str(&resp_text).map_err(|e| {
+            anyhow::anyhow!("failed to parse cancelOrders response: {e} body={resp_text}")
+        })?;
+
+        let request_id = resp
+            .request_id
+            .unwrap_or_else(|| "batch-cancel".to_string());
+
+        for (i, tx_b64) in resp.transactions.iter().enumerate() {
+            let signed_tx = self.sign_transaction(tx_b64)?;
+            if let Err(e) = self.execute_signed_tx(signed_tx, request_id.clone()).await {
+                warn!(tx_index = i, error = %e, "batch cancel tx execution failed");
+            }
+        }
+
+        info!(
+            count = order_ids.len(),
+            txs = resp.transactions.len(),
+            "batch cancelled trigger orders"
+        );
         Ok(())
     }
 }
@@ -564,6 +643,10 @@ impl TriggerManager for EdgeTriggerManager {
         self.execute_signed_tx(signed_tx, request_id).await?;
 
         Ok(())
+    }
+
+    async fn cancel_orders_batch(&self, order_ids: &[String]) -> anyhow::Result<()> {
+        self.cancel_orders_batch_impl(order_ids).await
     }
 
     async fn open_orders(&self) -> anyhow::Result<Vec<TriggerOrder>> {
@@ -862,6 +945,56 @@ mod tests {
         assert_eq!(
             taking_amount, 0,
             "tiny positions should produce zero taking_amount"
+        );
+    }
+
+    #[test]
+    fn order_params_serializes_slippage_bps() {
+        let params = OrderParams {
+            making_amount: "1000".to_string(),
+            taking_amount: "500".to_string(),
+            expired_at: None,
+            slippage_bps: Some(200),
+        };
+        let json = serde_json::to_string(&params).unwrap();
+        assert!(
+            json.contains("\"slippageBps\":200"),
+            "expected slippageBps in JSON, got: {json}"
+        );
+        assert!(
+            !json.contains("expiredAt"),
+            "expiredAt should be omitted when None"
+        );
+    }
+
+    #[test]
+    fn order_params_omits_slippage_bps_when_none() {
+        let params = OrderParams {
+            making_amount: "1000".to_string(),
+            taking_amount: "500".to_string(),
+            expired_at: None,
+            slippage_bps: None,
+        };
+        let json = serde_json::to_string(&params).unwrap();
+        assert!(
+            !json.contains("slippageBps"),
+            "slippageBps should be omitted when None, got: {json}"
+        );
+    }
+
+    #[test]
+    fn order_params_serializes_expired_at() {
+        let future_ts = 1741000000u64;
+        let params = OrderParams {
+            making_amount: "1000".to_string(),
+            taking_amount: "500".to_string(),
+            expired_at: Some(future_ts),
+            slippage_bps: None,
+        };
+        let json = serde_json::to_string(&params).unwrap();
+        assert!(
+            json.contains(&format!("\"expiredAt\":{future_ts}")),
+            "expected expiredAt in JSON, got: {json}"
         );
     }
 }
