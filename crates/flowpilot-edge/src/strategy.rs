@@ -117,6 +117,9 @@ pub struct EdgeStrategy {
     recently_closed: HashMap<String, i64>,
     /// Buffer of graduated tokens awaiting entry (retried each fast_tick).
     graduate_buffer: Vec<GraduatedToken>,
+    /// Set when a buy fails with "Insufficient funds". Suppresses all entry
+    /// attempts until a position exit credits USDC back to the wallet.
+    wallet_depleted: bool,
 }
 
 /// Cached smart money signal for confirmation mode.
@@ -166,6 +169,7 @@ impl EdgeStrategy {
             paused: false,
             recently_closed: HashMap::new(),
             graduate_buffer: Vec::new(),
+            wallet_depleted: false,
         }
     }
 
@@ -918,6 +922,7 @@ impl EdgeStrategy {
                         format!("paper-fill-{}", order.order_id),
                     );
                     self.executor.credit_balance(usd_received);
+                    self.wallet_depleted = false;
 
                     // B1: Track mint for re-entry cooldown after trigger-fill close
                     if self.positions.is_position_closed(&pos_id)
@@ -992,8 +997,13 @@ impl EdgeStrategy {
             String::new()
         };
         let cb_str = if cb_active { " | CB ACTIVE" } else { "" };
+        let depleted_str = if self.wallet_depleted {
+            " | WALLET EMPTY"
+        } else {
+            ""
+        };
         info!(
-            "[tick {}] {} open ${:.2} in ${:.2} free{} | {} | scan {}s{}",
+            "[tick {}] {} open ${:.2} in ${:.2} free{} | {} | scan {}s{}{}",
             self.tick_count,
             open.len(),
             invested,
@@ -1005,7 +1015,8 @@ impl EdgeStrategy {
                 &pos_summary
             },
             secs_until_scan,
-            cb_str
+            cb_str,
+            depleted_str
         );
     }
 
@@ -1259,6 +1270,7 @@ impl EdgeStrategy {
                         format!("trigger-fill-{}", order.order_id),
                     );
                     self.executor.credit_balance(usd_received);
+                    self.wallet_depleted = false;
 
                     // Track mint for re-entry cooldown after trigger-fill close
                     if self.positions.is_position_closed(&pos_id)
@@ -1491,6 +1503,7 @@ impl EdgeStrategy {
                         self.positions
                             .close_position(&id, CloseReason::HardStopLoss);
                         self.executor.credit_balance(usd_received);
+                        self.wallet_depleted = false;
                         // Track mint for re-entry cooldown
                         self.recently_closed
                             .insert(mint.clone(), Utc::now().timestamp());
@@ -1686,6 +1699,7 @@ impl EdgeStrategy {
                         .await;
                         self.positions.close_position(&id, CloseReason::Stagnation);
                         self.executor.credit_balance(usd_received);
+                        self.wallet_depleted = false;
                         // Track mint for re-entry cooldown
                         self.recently_closed
                             .insert(mint.clone(), Utc::now().timestamp());
@@ -1913,6 +1927,11 @@ impl EdgeStrategy {
 
     /// Step 5: Scan for new entries, score, safety-check, buy, place triggers.
     async fn scan_and_enter(&mut self) {
+        // Pre-flight: wallet depleted guard
+        if self.wallet_depleted {
+            debug!("wallet depleted — skipping scan_and_enter");
+            return;
+        }
         // Pre-flight: check SOL gas balance
         if !self.check_gas_balance().await {
             return;
@@ -2337,6 +2356,12 @@ impl EdgeStrategy {
             let swap_result = match self.executor.execute_swap(&order).await {
                 Ok(r) => r,
                 Err(e) => {
+                    let err_str = e.to_string();
+                    if err_str.contains("Insufficient funds") {
+                        warn!(symbol = %candidate.symbol, "entry swap: Insufficient funds — marking wallet depleted");
+                        self.wallet_depleted = true;
+                        return; // stop trying more entries
+                    }
                     error!(
                         symbol = %candidate.symbol,
                         error = %e,
@@ -2941,6 +2966,13 @@ impl EdgeStrategy {
     ) -> anyhow::Result<()> {
         info!(mint = %mint, source = ?source, "scout-and-scale flow starting");
 
+        // Wallet depleted guard: a previous buy failed with "Insufficient funds".
+        // Don't spam the API until a position exit credits USDC back.
+        if self.wallet_depleted {
+            debug!(mint = %mint, "wallet depleted — skipping scout (waiting for exit credit)");
+            return Ok(());
+        }
+
         // Budget guard: when remaining budget barely covers one position,
         // defer to the scanner path (which scores before buying) to avoid
         // fee-burning buy-then-dump cycles on constrained budgets.
@@ -3062,7 +3094,13 @@ impl EdgeStrategy {
         let swap_res = match swap_result {
             Ok(r) => r,
             Err(e) => {
-                warn!(mint = %mint, error = %e, "scout buy failed, aborting flow");
+                let err_str = e.to_string();
+                if err_str.contains("Insufficient funds") {
+                    warn!(mint = %mint, "scout buy: Insufficient funds — marking wallet depleted");
+                    self.wallet_depleted = true;
+                } else {
+                    warn!(mint = %mint, error = %e, "scout buy failed, aborting flow");
+                }
                 return Ok(());
             }
         };
