@@ -670,20 +670,7 @@ impl EdgeStrategy {
             }
             let retry_count = self.positions.increment_exit_retry(&position.id);
             if retry_count > 10 {
-                // Too many retries — force-sell via market swap
-                error!(
-                    symbol = %position.symbol,
-                    retries = retry_count,
-                    "exit placement retry limit exceeded, force-selling position"
-                );
-                self.notify(Alert::critical(
-                    "EDGE FORCE-SELL",
-                    format!(
-                        "{} exit placement failed {}x, force-selling",
-                        position.symbol, retry_count
-                    ),
-                ))
-                .await;
+                // Exit placement failed 10+ times — try market sell instead
                 let raw_amount = (position.remaining_tokens
                     * Decimal::from(10u64.pow(position.token_decimals as u32)))
                 .to_u64()
@@ -700,26 +687,44 @@ impl EdgeStrategy {
                     };
                     match self.executor.execute_swap(&order).await {
                         Ok(r) => {
+                            let usd_received: Decimal =
+                                r.out_amount.parse::<Decimal>().unwrap_or(Decimal::ZERO)
+                                    / dec!(1_000_000);
                             info!(
                                 symbol = %position.symbol,
                                 sig = %r.signature,
+                                usd = %usd_received,
+                                retries = retry_count,
                                 "force-sold position after exit retry limit"
                             );
                             self.positions.close_position(
                                 &position.id,
                                 CloseReason::ExitPlacementRollbackFailed,
                             );
+                            self.executor.credit_balance(usd_received);
+                            self.wallet_depleted = false;
                         }
                         Err(e) => {
-                            error!(
-                                symbol = %position.symbol,
-                                error = %e,
-                                "force-sell failed, closing position as total loss"
-                            );
-                            self.positions.close_position(
-                                &position.id,
-                                CloseReason::ExitPlacementRollbackFailed,
-                            );
+                            // Don't close as total loss — tokens are likely still in wallet.
+                            // Keep retrying until 30 attempts (2.5 min), then give up.
+                            if retry_count > 30 {
+                                error!(
+                                    symbol = %position.symbol,
+                                    retries = retry_count,
+                                    "force-sell failed 30x, closing as unrecoverable — run cleanup to recover tokens"
+                                );
+                                self.positions.close_position(
+                                    &position.id,
+                                    CloseReason::ExitPlacementRollbackFailed,
+                                );
+                            } else {
+                                warn!(
+                                    symbol = %position.symbol,
+                                    error = %e,
+                                    retries = retry_count,
+                                    "force-sell failed, will retry next tick (tokens still in wallet)"
+                                );
+                            }
                         }
                     }
                 } else {
