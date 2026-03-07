@@ -3527,18 +3527,19 @@ impl EdgeStrategy {
             }
 
             // Verify on-chain if API reported failure but orders may have been placed
-            if !exit_placement_ok && trigger_orders.is_empty() {
-                if let Ok(open) = self.trigger.open_orders().await {
-                    let mint_orders: Vec<_> = open.into_iter().filter(|o| o.mint == mint).collect();
-                    if !mint_orders.is_empty() {
-                        info!(
-                            mint = %mint,
-                            order_count = mint_orders.len(),
-                            "exit API reported failure but orders exist on-chain — accepting"
-                        );
-                        trigger_orders = mint_orders;
-                        exit_placement_ok = true;
-                    }
+            if !exit_placement_ok
+                && trigger_orders.is_empty()
+                && let Ok(open) = self.trigger.open_orders().await
+            {
+                let mint_orders: Vec<_> = open.into_iter().filter(|o| o.mint == mint).collect();
+                if !mint_orders.is_empty() {
+                    info!(
+                        mint = %mint,
+                        order_count = mint_orders.len(),
+                        "exit API reported failure but orders exist on-chain — accepting"
+                    );
+                    trigger_orders = mint_orders;
+                    exit_placement_ok = true;
                 }
             }
 
@@ -3676,24 +3677,24 @@ impl Strategy for EdgeStrategy {
         }
 
         // Reconcile budget with actual wallet USDC balance (live mode only)
-        if !self.config.paper_mode {
-            if let (Some(client), Some(pubkey)) = (&self.sol_client, &self.wallet_pubkey) {
-                let usdc_mint = USDC_MINT
-                    .parse::<Pubkey>()
-                    .map_err(|e| FlowpilotError::Config(format!("invalid USDC mint: {e}")))?;
-                match client.token_balance(pubkey, &usdc_mint).await {
-                    Ok(raw) => {
-                        let actual_usdc = Decimal::from(raw) / dec!(1_000_000);
-                        self.positions.reconcile_seed_budget(actual_usdc);
-                        // Also update strategy's own config copy
-                        self.config.seed_budget_usd = self
-                            .config
-                            .seed_budget_usd
-                            .min(actual_usdc + self.positions.total_invested());
-                    }
-                    Err(e) => {
-                        warn!(error = %e, "failed to query USDC balance for budget reconciliation");
-                    }
+        if !self.config.paper_mode
+            && let (Some(client), Some(pubkey)) = (&self.sol_client, &self.wallet_pubkey)
+        {
+            let usdc_mint = USDC_MINT
+                .parse::<Pubkey>()
+                .map_err(|e| FlowpilotError::Config(format!("invalid USDC mint: {e}")))?;
+            match client.token_balance(pubkey, &usdc_mint).await {
+                Ok(raw) => {
+                    let actual_usdc = Decimal::from(raw) / dec!(1_000_000);
+                    self.positions.reconcile_seed_budget(actual_usdc);
+                    // Also update strategy's own config copy
+                    self.config.seed_budget_usd = self
+                        .config
+                        .seed_budget_usd
+                        .min(actual_usdc + self.positions.total_invested());
+                }
+                Err(e) => {
+                    warn!(error = %e, "failed to query USDC balance for budget reconciliation");
                 }
             }
         }

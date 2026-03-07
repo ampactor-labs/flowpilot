@@ -341,13 +341,12 @@ impl SafetyGate for EdgeSafetyGate {
         let now = chrono::Utc::now().timestamp();
 
         // Check cache first (30-minute TTL)
-        if let Ok(cache) = self.cache.lock() {
-            if let Some((cached_result, cached_at)) = cache.get(mint) {
-                if now - cached_at < 1800 {
-                    info!(mint, age_secs = now - cached_at, "safety cache hit");
-                    return Ok(cached_result.clone());
-                }
-            }
+        if let Ok(cache) = self.cache.lock()
+            && let Some((cached_result, cached_at)) = cache.get(mint)
+            && now - cached_at < 1800
+        {
+            info!(mint, age_secs = now - cached_at, "safety cache hit");
+            return Ok(cached_result.clone());
         }
 
         // Layer 1: Jupiter Shield.
