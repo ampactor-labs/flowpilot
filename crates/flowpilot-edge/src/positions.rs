@@ -174,14 +174,50 @@ impl EdgePositionManager {
         }
     }
 
+    /// Compute the dynamic trailing stop percentage for a position.
+    ///
+    /// Velocity override: if price dropped >5% from highest, tighten to 3%
+    /// regardless of PnL tier (rapid decline = protect capital).
+    fn compute_dynamic_trail(
+        &self,
+        pnl_pct: Decimal,
+        current_price: Decimal,
+        highest_price: Decimal,
+        is_pumpfun: bool,
+    ) -> Decimal {
+        // Velocity override: sharp reversal from peak
+        if highest_price > Decimal::ZERO {
+            let drop_pct = (highest_price - current_price) / highest_price * dec!(100);
+            if drop_pct > dec!(5) {
+                return dec!(3);
+            }
+        }
+
+        if pnl_pct > dec!(100) {
+            dec!(3)
+        } else if pnl_pct > dec!(50) {
+            dec!(4)
+        } else if pnl_pct > dec!(20) {
+            dec!(5)
+        } else if pnl_pct > Decimal::ZERO {
+            dec!(12)
+        } else if is_pumpfun {
+            self.config.pumpfun_trailing_stop_pct
+        } else {
+            dec!(15)
+        }
+    }
+
     /// Check if a position should update its trailing stop (new high made).
     /// Returns Some(new_floor_price) if the trailing stop should be raised.
     ///
     /// Uses a dynamic trailing percentage that tightens as profit grows:
-    /// - <20% PnL: config trailing_stop_pct (e.g., 7%)
+    /// - <0% PnL: 15% (underwater — near hard stop territory)
+    /// - 0-20% PnL: 12% (give early positions room to breathe)
     /// - 20-50% PnL: 5% (lock in early gains)
     /// - 50-100% PnL: 4% (protect strong moves)
     /// - >100% PnL: 3% (tight lock on moonshots)
+    /// - Velocity override: if price dropped >5% from highest, tighten to 3%
     pub fn should_update_trailing_stop(&self, id: &str) -> Option<(Decimal, String)> {
         let pos = self.positions.iter().find(|p| p.id == id)?;
         if !self.is_open(&pos.status) {
@@ -195,17 +231,8 @@ impl EdgePositionManager {
 
         let current_floor = stop_order.target_price;
 
-        // Dynamic trailing: tighten as profit grows
-        let pnl_pct = pos.pnl_pct;
-        let dynamic_trail = if pnl_pct > dec!(100) {
-            dec!(3)
-        } else if pnl_pct > dec!(50) {
-            dec!(4)
-        } else if pnl_pct > dec!(20) {
-            dec!(5)
-        } else {
-            self.config.trailing_stop_pct
-        };
+        let dynamic_trail =
+            self.compute_dynamic_trail(pos.pnl_pct, pos.current_price, pos.highest_price, false);
 
         let new_floor = pos.highest_price * (Decimal::ONE - dynamic_trail / dec!(100));
 
@@ -223,11 +250,7 @@ impl EdgePositionManager {
     /// there is no working on-chain TrailingStop trigger order (the on-chain order
     /// is the preferred mechanism; this is the fallback).
     ///
-    /// Uses the same dynamic tier logic as `should_update_trailing_stop`:
-    /// - >100% PnL: 3% trail
-    /// - >50% PnL: 4%
-    /// - >20% PnL: 5%
-    /// - <20% PnL: config `trailing_stop_pct` (or `pumpfun_trailing_stop_pct` for pumpfun sources)
+    /// Uses the same dynamic tier logic as `should_update_trailing_stop`.
     pub fn software_trailing_stop_check(&self, id: &str) -> bool {
         let Some(pos) = self.positions.iter().find(|p| p.id == id) else {
             return false;
@@ -249,23 +272,17 @@ impl EdgePositionManager {
             return false;
         }
 
-        let pnl_pct = pos.pnl_pct;
         let is_pumpfun = pos
             .source_tag
             .as_deref()
             .is_some_and(|s| s == "PumpFunGraduated" || s == "BondingCurveEntry");
 
-        let dynamic_trail = if pnl_pct > dec!(100) {
-            dec!(3)
-        } else if pnl_pct > dec!(50) {
-            dec!(4)
-        } else if pnl_pct > dec!(20) {
-            dec!(5)
-        } else if is_pumpfun {
-            self.config.pumpfun_trailing_stop_pct
-        } else {
-            self.config.trailing_stop_pct
-        };
+        let dynamic_trail = self.compute_dynamic_trail(
+            pos.pnl_pct,
+            pos.current_price,
+            pos.highest_price,
+            is_pumpfun,
+        );
 
         let floor = pos.highest_price * (Decimal::ONE - dynamic_trail / dec!(100));
         pos.current_price < floor
@@ -438,6 +455,16 @@ impl EdgePositionManager {
             .iter()
             .find(|p| p.id == id)
             .map(|p| p.mint.clone())
+    }
+
+    /// Get a reference to a position by ID.
+    pub fn get_position(&self, id: &str) -> Option<&Position> {
+        self.positions.iter().find(|p| p.id == id)
+    }
+
+    /// Get a mutable reference to a position by ID.
+    pub fn get_position_mut(&mut self, id: &str) -> Option<&mut Position> {
+        self.positions.iter_mut().find(|p| p.id == id)
     }
 
     /// Mark the most recent Open position for a mint as NeedsExitPlacement.
@@ -1157,12 +1184,13 @@ mod tests {
         ));
         let id = pos.id.clone();
 
-        // Price went DOWN — no new high, floor stays same
-        mgr.update_price("MINT-F", dec!(0.90));
+        // Price went DOWN slightly (4% drop) — no new high, floor stays same.
+        // Drop must be <=5% to avoid velocity override (which tightens trail to 3%).
+        mgr.update_price("MINT-F", dec!(0.96));
 
         let result = mgr.should_update_trailing_stop(&id);
-        // highest_price is still 1.00 (entry), new_floor = 1.00 * 0.85 = 0.85
-        // current floor is also 0.85 -> no update needed
+        // highest_price is still 1.00 (entry), pnl_pct ~ -4% → trail = 15%
+        // new_floor = 1.00 * 0.85 = 0.85 = current floor → no update needed
         assert!(
             result.is_none(),
             "should NOT update when no new high was made"

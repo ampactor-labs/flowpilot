@@ -1460,7 +1460,7 @@ fn default_edge_max_age() -> u64 {
     48
 }
 fn default_edge_hard_stop_loss() -> Decimal {
-    rust_decimal_macros::dec!(20.0)
+    rust_decimal_macros::dec!(25.0)
 }
 fn default_edge_daily_summary_hour() -> u8 {
     0
@@ -1491,10 +1491,10 @@ fn default_edge_data_dir() -> String {
     "data/edge".into()
 }
 fn default_edge_fast_tick_secs() -> u64 {
-    15
+    2
 }
 fn default_edge_telegram_summary_ticks() -> u64 {
-    20 // 20 × 15s = 5 min
+    150 // 150 × 2s = 5 min
 }
 fn default_edge_min_position_usd() -> Decimal {
     rust_decimal_macros::dec!(10.00)
@@ -1527,7 +1527,7 @@ fn default_edge_gas_topup_runway() -> u32 {
     5
 }
 fn default_edge_stagnation_after_mins() -> u64 {
-    120
+    60
 }
 fn default_edge_stagnation_threshold() -> Decimal {
     rust_decimal_macros::dec!(5.0)

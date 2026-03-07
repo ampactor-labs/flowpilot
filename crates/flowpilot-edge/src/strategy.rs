@@ -1082,6 +1082,7 @@ impl EdgeStrategy {
 
     /// Slow tick: scan for new entries (DexScreener + Jupiter + safety checks).
     async fn slow_tick(&mut self) -> anyhow::Result<()> {
+        self.reconcile_trigger_orders().await;
         self.scan_and_enter().await;
 
         if let Err(e) = self.positions.save() {
@@ -1438,6 +1439,127 @@ impl EdgeStrategy {
                         exit_price,
                         Decimal::from(order.amount),
                         Decimal::ZERO,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Reconcile trigger orders: re-place missing on-chain orders for open positions.
+    ///
+    /// Runs on slow_tick. For each open position with tracked trigger orders marked Open,
+    /// checks if any appear in the Jupiter Trigger API response. If a position's orders
+    /// are entirely missing (and position is >5 min old to avoid race conditions),
+    /// re-places graduated exits.
+    async fn reconcile_trigger_orders(&mut self) {
+        let api_orders = match self.trigger.open_orders().await {
+            Ok(orders) => orders,
+            Err(e) => {
+                warn!(error = %e, "trigger reconciliation: failed to query open orders");
+                return;
+            }
+        };
+        let on_chain_ids: std::collections::HashSet<String> =
+            api_orders.iter().map(|o| o.order_id.clone()).collect();
+
+        let now_ts = Utc::now().timestamp();
+        let min_age_secs: i64 = 5 * 60; // Skip positions < 5 min old
+
+        // Collect positions that need order re-placement
+        let needs_replacement: Vec<(String, String)> = self
+            .positions
+            .open_positions()
+            .iter()
+            .filter(|p| {
+                // Must be old enough to avoid race with initial placement
+                if now_ts - p.opened_at < min_age_secs {
+                    return false;
+                }
+                // Must have tracked Open orders
+                let tracked_open: Vec<_> = p
+                    .trigger_orders
+                    .iter()
+                    .filter(|o| o.status == TriggerOrderStatus::Open)
+                    .collect();
+                if tracked_open.is_empty() {
+                    return false;
+                }
+                // Check if ANY tracked order exists on-chain
+                let any_on_chain = tracked_open
+                    .iter()
+                    .any(|o| on_chain_ids.contains(&o.order_id));
+                // If none are on-chain, orders are missing
+                !any_on_chain
+            })
+            .map(|p| (p.id.clone(), p.symbol.clone()))
+            .collect();
+
+        for (pos_id, pos_symbol) in needs_replacement {
+            let position = match self.positions.get_position(&pos_id) {
+                Some(p) => p.clone(),
+                None => continue,
+            };
+
+            warn!(
+                symbol = %pos_symbol,
+                mint = %pos_id,
+                tracked = position.trigger_orders.iter().filter(|o| o.status == TriggerOrderStatus::Open).count(),
+                "trigger reconciliation: no on-chain orders found, re-placing exits"
+            );
+
+            let exit_mode = self.positions.exit_mode(position.entry_amount_usd);
+            let result = match exit_mode {
+                "graduated" => self.trigger.place_graduated_exits(&position).await,
+                _ => {
+                    // For 2-tier and simple, just place a single TP + stop
+                    let tp_price = position.entry_price
+                        * (Decimal::ONE + self.config.take_profit_tier1_pct / dec!(100));
+                    let raw_tokens = (position.remaining_tokens
+                        * Decimal::from(10u64.pow(position.token_decimals as u32)))
+                    .to_u64()
+                    .unwrap_or(0);
+                    match self
+                        .trigger
+                        .place_take_profit(
+                            &position.mint,
+                            raw_tokens,
+                            tp_price,
+                            position.token_decimals,
+                        )
+                        .await
+                    {
+                        Ok(order) => Ok(vec![order]),
+                        Err(e) => Err(e),
+                    }
+                }
+            };
+
+            match result {
+                Ok(new_orders) => {
+                    info!(
+                        symbol = %pos_symbol,
+                        mint = %pos_id,
+                        count = new_orders.len(),
+                        "trigger reconciliation: re-placed {} exit orders",
+                        new_orders.len()
+                    );
+                    // Update tracked orders on the position
+                    if let Some(pos) = self.positions.get_position_mut(&pos_id) {
+                        // Mark old orders as cancelled since they're gone
+                        for order in &mut pos.trigger_orders {
+                            if order.status == TriggerOrderStatus::Open {
+                                order.status = TriggerOrderStatus::Cancelled;
+                            }
+                        }
+                        pos.trigger_orders.extend(new_orders);
+                    }
+                }
+                Err(e) => {
+                    warn!(
+                        symbol = %pos_symbol,
+                        mint = %pos_id,
+                        error = %e,
+                        "trigger reconciliation: failed to re-place exits"
                     );
                 }
             }
@@ -1882,40 +2004,63 @@ impl EdgeStrategy {
 
     /// Step 2d: Stagnation exit — close positions that haven't moved after the hold window.
     /// Only fires for positions with no partial exits (hasn't started working).
+    ///
+    /// Adaptive windows:
+    /// - Positions < 15 minutes old: skip entirely
+    /// - Profitable (pnl > 0): 90min window, 2% threshold (let winners consolidate)
+    /// - Default: configured window/threshold (60min/5%)
     async fn check_stagnation_exit(&mut self) {
         if self.config.stagnation_exit_after_mins == 0 {
             return;
         }
         let now = Utc::now().timestamp();
-        let min_age_secs = self.config.stagnation_exit_after_mins as i64 * 60;
-        let threshold_pct = self.config.stagnation_exit_threshold_pct;
+        let default_age_secs = self.config.stagnation_exit_after_mins as i64 * 60;
+        let default_threshold = self.config.stagnation_exit_threshold_pct;
+        let profitable_age_secs: i64 = 90 * 60; // 90 minutes
+        let profitable_threshold = dec!(2);
+        let min_position_age_secs: i64 = 15 * 60; // 15 minutes
 
-        let stagnant_ids: Vec<(String, String, String, u8, Decimal)> = self
+        let stagnant_ids: Vec<(String, String, String, u8, Decimal, Decimal)> = self
             .positions
             .open_positions()
             .iter()
-            .filter(|p| {
+            .filter_map(|p| {
                 let age_secs = now - p.opened_at;
-                age_secs >= min_age_secs && p.pnl_pct < threshold_pct && p.partial_exits.is_empty()
-            })
-            .map(|p| {
-                (
-                    p.id.clone(),
-                    p.mint.clone(),
-                    p.symbol.clone(),
-                    p.token_decimals,
-                    p.pnl_pct,
-                )
+                // Skip young positions entirely
+                if age_secs < min_position_age_secs {
+                    return None;
+                }
+                // Skip positions with partial exits (already working)
+                if !p.partial_exits.is_empty() {
+                    return None;
+                }
+                // Adaptive: profitable positions get longer window, tighter threshold
+                let (min_age, threshold) = if p.pnl_pct > Decimal::ZERO {
+                    (profitable_age_secs, profitable_threshold)
+                } else {
+                    (default_age_secs, default_threshold)
+                };
+                if age_secs >= min_age && p.pnl_pct < threshold {
+                    Some((
+                        p.id.clone(),
+                        p.mint.clone(),
+                        p.symbol.clone(),
+                        p.token_decimals,
+                        p.pnl_pct,
+                        threshold,
+                    ))
+                } else {
+                    None
+                }
             })
             .collect();
 
-        for (id, mint, symbol, pos_decimals, pnl_pct) in stagnant_ids {
+        for (id, mint, symbol, pos_decimals, pnl_pct, threshold_pct) in stagnant_ids {
             warn!(
                 %symbol,
                 position = %id,
                 %pnl_pct,
                 threshold = %threshold_pct,
-                mins = self.config.stagnation_exit_after_mins,
                 "stagnation exit triggered"
             );
 
