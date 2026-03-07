@@ -60,6 +60,33 @@ impl SolanaClient {
         Ok(Decimal::from(lamports) / Decimal::from(1_000_000_000u64))
     }
 
+    /// Get SPL token balance for a specific mint (returns raw token units).
+    pub async fn token_balance(
+        &self,
+        owner: &Pubkey,
+        mint: &Pubkey,
+    ) -> Result<u64, FlowpilotError> {
+        let ata = spl_associated_token_account::get_associated_token_address(owner, mint);
+        let rpc = self.rpc.clone();
+
+        retry_rpc(|| {
+            let rpc = rpc.clone();
+            async move {
+                let balance =
+                    tokio::task::spawn_blocking(move || rpc.get_token_account_balance(&ata))
+                        .await
+                        .map_err(|e| FlowpilotError::SolanaRpc(format!("task join error: {e}")))?
+                        .map_err(|e| FlowpilotError::SolanaRpc(e.to_string()))?;
+
+                balance
+                    .amount
+                    .parse::<u64>()
+                    .map_err(|e| FlowpilotError::SolanaRpc(format!("invalid balance: {e}")))
+            }
+        })
+        .await
+    }
+
     /// Get all SPL token accounts for a wallet.
     pub async fn token_accounts(
         &self,
