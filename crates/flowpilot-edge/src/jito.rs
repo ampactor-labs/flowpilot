@@ -46,6 +46,30 @@ struct BundleResponse {
     error: Option<serde_json::Value>,
 }
 
+/// Jito bundle status response from `getBundleStatuses`.
+#[derive(Debug, Deserialize)]
+struct BundleStatusResponse {
+    result: Option<BundleStatusResult>,
+    error: Option<serde_json::Value>,
+}
+
+/// Wrapper for the `value` array in `getBundleStatuses`.
+#[derive(Debug, Deserialize)]
+struct BundleStatusResult {
+    value: Vec<BundleStatusEntry>,
+}
+
+/// Status of a single submitted Jito bundle.
+#[derive(Debug, Clone, Deserialize)]
+pub struct BundleStatusEntry {
+    /// Unique bundle identifier.
+    pub bundle_id: String,
+    /// Current status: "Invalid", "Failed", "Landed", etc.
+    pub status: String,
+    /// Slot number where the bundle landed, if successful.
+    pub landed_slot: Option<u64>,
+}
+
 /// Jito bundle engine client.
 pub struct JitoClient {
     http: reqwest::Client,
@@ -186,6 +210,49 @@ impl JitoClient {
         );
 
         self.send_bundle(vec![swap_tx_base64, tip_base64]).await
+    }
+
+    /// Check the status of submitted bundles by their IDs.
+    ///
+    /// Returns a list of statuses. Bundles not found are omitted.
+    pub async fn get_bundle_statuses(
+        &self,
+        bundle_ids: &[String],
+    ) -> Result<Vec<BundleStatusEntry>> {
+        let request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "getBundleStatuses",
+            "params": [bundle_ids]
+        });
+
+        let url = format!("{}/api/v1/bundles", JITO_BLOCK_ENGINE_URL);
+
+        let response = self
+            .http
+            .post(&url)
+            .json(&request)
+            .send()
+            .await
+            .context("jito get_bundle_statuses request failed")?;
+
+        if !response.status().is_success() {
+            let body = response.text().await.unwrap_or_default();
+            warn!(body = %body, "bundle status check returned error");
+            return Ok(Vec::new());
+        }
+
+        let resp: BundleStatusResponse = response
+            .json()
+            .await
+            .context("failed to parse bundle status response")?;
+
+        if let Some(err) = resp.error {
+            warn!(error = %err, "bundle status error");
+            return Ok(Vec::new());
+        }
+
+        Ok(resp.result.map(|r| r.value).unwrap_or_default())
     }
 
     /// Get the current tip amount.

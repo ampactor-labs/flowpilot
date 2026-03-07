@@ -355,6 +355,32 @@ impl EdgeTriggerManager {
             .collect())
     }
 
+    /// Verify that a trigger order was actually placed on-chain.
+    /// Polls `open_orders()` up to 3 times with 3s delay between attempts.
+    pub async fn verify_order_placement(&self, order_id: &str, mint: &str) -> anyhow::Result<bool> {
+        for attempt in 0..3 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+            }
+            match self.open_orders_raw().await {
+                Ok(orders) => {
+                    if orders.iter().any(|(key, _)| key == order_id) {
+                        debug!(order_id, mint, attempt, "trigger order verified on-chain");
+                        return Ok(true);
+                    }
+                }
+                Err(e) => {
+                    warn!(order_id, mint, attempt, error = %e, "failed to query open orders for verification");
+                }
+            }
+        }
+        warn!(
+            order_id,
+            mint, "trigger order NOT found after 3 verification attempts"
+        );
+        Ok(false)
+    }
+
     /// Cancel a single order by key. Public for cleanup CLI.
     pub async fn cancel_order_raw(&self, order_id: &str) -> anyhow::Result<()> {
         let body = CancelOrderRequest {
@@ -417,9 +443,25 @@ impl TriggerManager for EdgeTriggerManager {
 
         debug!(mint, amount, %target_price, taking_amount, "placing take-profit trigger order");
 
-        let order_key = self
+        let mut order_key = self
             .create_and_execute_order(mint, USDC_MINT, amount, taking_amount)
             .await?;
+
+        // Verify order landed on-chain; retry once if not
+        if !self.verify_order_placement(&order_key, mint).await? {
+            warn!(
+                mint,
+                order_key, "take-profit not verified, retrying placement"
+            );
+            order_key = self
+                .create_and_execute_order(mint, USDC_MINT, amount, taking_amount)
+                .await?;
+            if !self.verify_order_placement(&order_key, mint).await? {
+                return Err(anyhow::anyhow!(
+                    "take-profit order not verified after retry on mint {mint}"
+                ));
+            }
+        }
 
         Ok(TriggerOrder {
             order_id: order_key,
@@ -453,9 +495,25 @@ impl TriggerManager for EdgeTriggerManager {
 
         debug!(mint, amount, %floor_price, taking_amount, "placing stop-loss trigger order");
 
-        let order_key = self
+        let mut order_key = self
             .create_and_execute_order(mint, USDC_MINT, amount, taking_amount)
             .await?;
+
+        // Verify order landed on-chain; retry once if not
+        if !self.verify_order_placement(&order_key, mint).await? {
+            warn!(
+                mint,
+                order_key, "stop-loss not verified, retrying placement"
+            );
+            order_key = self
+                .create_and_execute_order(mint, USDC_MINT, amount, taking_amount)
+                .await?;
+            if !self.verify_order_placement(&order_key, mint).await? {
+                return Err(anyhow::anyhow!(
+                    "stop-loss order not verified after retry on mint {mint}"
+                ));
+            }
+        }
 
         Ok(TriggerOrder {
             order_id: order_key,

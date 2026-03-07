@@ -69,6 +69,52 @@ impl EdgePositionManager {
         }
     }
 
+    /// Reconcile tracked positions against actual on-chain token balances.
+    /// `balances` maps mint -> on-chain raw token balance.
+    /// Closes phantom positions (tracked but zero on-chain) and credits budget.
+    pub fn reconcile_token_balances(&mut self, balances: &HashMap<String, u64>) {
+        let mut reconciled = Vec::new();
+        for pos in &self.positions {
+            if matches!(pos.status, PositionStatus::Closed(_)) {
+                continue;
+            }
+            if pos.remaining_tokens <= Decimal::ZERO {
+                continue;
+            }
+            if let Some(&onchain_balance) = balances.get(&pos.mint) {
+                if onchain_balance == 0 {
+                    warn!(
+                        symbol = %pos.symbol,
+                        mint = %pos.mint,
+                        tracked_tokens = %pos.remaining_tokens,
+                        "RECONCILED_PHANTOM: tracked tokens but 0 on-chain"
+                    );
+                    reconciled.push((pos.id.clone(), pos.entry_amount_usd));
+                } else {
+                    let onchain_decimal = Decimal::from(onchain_balance)
+                        / Decimal::from(10u64.pow(pos.token_decimals as u32));
+                    let ratio = if pos.remaining_tokens > Decimal::ZERO {
+                        onchain_decimal / pos.remaining_tokens
+                    } else {
+                        Decimal::ONE
+                    };
+                    if ratio < dec!(0.5) {
+                        warn!(
+                            symbol = %pos.symbol,
+                            mint = %pos.mint,
+                            tracked = %pos.remaining_tokens,
+                            onchain = %onchain_decimal,
+                            "BALANCE_MISMATCH: on-chain much less than tracked"
+                        );
+                    }
+                }
+            }
+        }
+        for (id, _entry_usd) in reconciled {
+            self.close_position(&id, CloseReason::ManualClose);
+        }
+    }
+
     /// Get a reference to recently_closed for external use.
     pub fn recently_closed(&self) -> &HashMap<String, i64> {
         &self.recently_closed
@@ -100,6 +146,7 @@ impl EdgePositionManager {
             exit_retry_count: 0,
             pnl_accumulated: false,
             source_tag: entry.source_tag,
+            stranded_tokens: false,
         };
         self.positions.push(position.clone());
         position
@@ -366,6 +413,13 @@ impl EdgePositionManager {
     pub fn close_position(&mut self, id: &str, reason: CloseReason) {
         if let Some(pos) = self.positions.iter_mut().find(|p| p.id == id) {
             pos.status = PositionStatus::Closed(reason);
+        }
+    }
+
+    /// Mark a position as having stranded tokens (sell failed after all retries).
+    pub fn mark_stranded(&mut self, id: &str) {
+        if let Some(pos) = self.positions.iter_mut().find(|p| p.id == id) {
+            pos.stranded_tokens = true;
         }
     }
 
@@ -1520,6 +1574,7 @@ mod tests {
             exit_retry_count: 0,
             pnl_accumulated: false,
             source_tag: None,
+            stranded_tokens: false,
         };
         // Add a NeedsExitPlacement position
         let needs_exit_pos = Position {
@@ -1541,6 +1596,7 @@ mod tests {
             exit_retry_count: 0,
             pnl_accumulated: false,
             source_tag: None,
+            stranded_tokens: false,
         };
         mgr.positions.push(open_pos);
         mgr.positions.push(needs_exit_pos);

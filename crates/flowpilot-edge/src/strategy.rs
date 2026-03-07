@@ -9,7 +9,7 @@
 //! 6. Persist state
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -120,6 +120,8 @@ pub struct EdgeStrategy {
     /// Set when a buy fails with "Insufficient funds". Suppresses all entry
     /// attempts until a position exit credits USDC back to the wallet.
     wallet_depleted: bool,
+    /// SQLite connection for trade logging (None if db init failed).
+    db: Option<Mutex<rusqlite::Connection>>,
 }
 
 /// Cached smart money signal for confirmation mode.
@@ -140,6 +142,9 @@ pub struct SmartMoneySignal {
 impl EdgeStrategy {
     /// Create a new edge strategy with all dependencies injected.
     pub fn new(config: EdgeConfig, positions: EdgePositionManager, deps: EdgeDeps) -> Self {
+        // Initialize SQLite trade log
+        let db = Self::init_trade_db(&config.data_dir);
+
         Self {
             config,
             scanner: deps.scanner,
@@ -170,6 +175,64 @@ impl EdgeStrategy {
             recently_closed: HashMap::new(),
             graduate_buffer: Vec::new(),
             wallet_depleted: false,
+            db,
+        }
+    }
+
+    /// Initialize SQLite database for trade logging. Returns None on failure.
+    fn init_trade_db(data_dir: &str) -> Option<Mutex<rusqlite::Connection>> {
+        let db_path = format!("{data_dir}/trades.db");
+        // Ensure directory exists
+        if let Err(e) = std::fs::create_dir_all(data_dir) {
+            warn!(error = %e, data_dir, "failed to create data dir for trade db");
+            return None;
+        }
+        match rusqlite::Connection::open(&db_path) {
+            Ok(conn) => {
+                if let Err(e) = conn.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS trades (
+                        id INTEGER PRIMARY KEY,
+                        base TEXT NOT NULL,
+                        quote TEXT NOT NULL,
+                        side TEXT NOT NULL,
+                        price TEXT NOT NULL,
+                        quantity TEXT NOT NULL,
+                        fee TEXT NOT NULL,
+                        timestamp TEXT NOT NULL,
+                        strategy TEXT NOT NULL
+                    )",
+                ) {
+                    warn!(error = %e, "failed to create trades table");
+                    return None;
+                }
+                info!(path = %db_path, "trade logging database initialized");
+                Some(Mutex::new(conn))
+            }
+            Err(e) => {
+                warn!(error = %e, path = %db_path, "failed to open trade db, logging disabled");
+                None
+            }
+        }
+    }
+
+    /// Record a trade to the SQLite database (no-op if db not available).
+    fn record_trade(
+        &self,
+        base: &str,
+        quote: &str,
+        side: &str,
+        price: Decimal,
+        quantity: Decimal,
+        fee: Decimal,
+    ) {
+        let Some(db) = &self.db else { return };
+        let Ok(conn) = db.lock() else { return };
+        let now = chrono::Utc::now().to_rfc3339();
+        if let Err(e) = conn.execute(
+            "INSERT INTO trades (base, quote, side, price, quantity, fee, timestamp, strategy) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::params![base, quote, side, price.to_string(), quantity.to_string(), fee.to_string(), now, "edge"],
+        ) {
+            warn!(error = %e, "failed to log trade to SQLite");
         }
     }
 
@@ -371,14 +434,15 @@ impl EdgeStrategy {
         }
     }
 
-    /// Force-close a position via market sell.
+    /// Force-close a position via market sell with up to 3 retries.
+    /// After 3 failures, marks position as stranded and closes the slot.
     async fn force_close_position(&mut self, pos: &Position, reason: CloseReason) {
         // Cancel open trigger orders first
         for order in &pos.trigger_orders {
             if order.status == TriggerOrderStatus::Open
                 && let Err(e) = self.trigger.cancel_order(&order.order_id).await
             {
-                warn!(order = %order.order_id, error = %e, "failed to cancel trigger on manual close");
+                warn!(order = %order.order_id, error = %e, "failed to cancel trigger on force-close");
             }
         }
 
@@ -389,7 +453,7 @@ impl EdgeStrategy {
 
         if raw_amount == 0 {
             // No tokens left — safe to close tracking
-            self.positions.close_position(&pos.id, reason);
+            self.positions.close_position(&pos.id, reason.clone());
             self.recently_closed
                 .insert(pos.mint.clone(), chrono::Utc::now().timestamp());
             if let Err(e) = self.positions.save() {
@@ -407,19 +471,54 @@ impl EdgeStrategy {
             input_decimals: Some(pos.token_decimals),
             pool_liquidity_usd: None,
         };
-        match self.executor.execute_swap(&order).await {
-            Ok(r) => {
-                info!(symbol = %pos.symbol, sig = %r.signature, "force-closed position");
-                self.positions.close_position(&pos.id, reason);
-                self.recently_closed
-                    .insert(pos.mint.clone(), chrono::Utc::now().timestamp());
-                if let Err(e) = self.positions.save() {
-                    error!(error = %e, "failed to save after force-close");
+
+        // Retry up to 3 times with increasing slippage
+        let slippage_levels = [
+            self.config.slippage_exit_bps,
+            self.config.slippage_emergency_bps,
+            self.config.slippage_emergency_bps * 2,
+        ];
+        for (attempt, &slippage) in slippage_levels.iter().enumerate() {
+            let mut retry_order = order.clone();
+            retry_order.slippage_bps = Some(slippage);
+            match self.executor.execute_swap(&retry_order).await {
+                Ok(r) => {
+                    info!(symbol = %pos.symbol, sig = %r.signature, attempt, "force-closed position");
+                    self.positions.close_position(&pos.id, reason.clone());
+                    self.recently_closed
+                        .insert(pos.mint.clone(), chrono::Utc::now().timestamp());
+                    if let Err(e) = self.positions.save() {
+                        error!(error = %e, "failed to save after force-close");
+                    }
+                    return;
                 }
-            }
-            Err(e) => {
-                error!(symbol = %pos.symbol, error = %e,
-                    "force-sell failed — position kept open, will retry");
+                Err(e) => {
+                    let estimated_usd = pos.remaining_tokens * pos.current_price;
+                    warn!(
+                        symbol = %pos.symbol,
+                        error = %e,
+                        attempt,
+                        slippage,
+                        "force-sell attempt failed"
+                    );
+                    if attempt == 2 {
+                        // All 3 retries exhausted — mark stranded and free the slot
+                        warn!(
+                            "CAPITAL_LEAK: {} mint={} est_value=${:.2}",
+                            pos.symbol, pos.mint, estimated_usd
+                        );
+                        self.positions.mark_stranded(&pos.id);
+                        self.positions.close_position(&pos.id, reason.clone());
+                        self.recently_closed
+                            .insert(pos.mint.clone(), chrono::Utc::now().timestamp());
+                        if let Err(e) = self.positions.save() {
+                            error!(error = %e, "failed to save after stranded close");
+                        }
+                    } else {
+                        // Brief delay before retry
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                }
             }
         }
     }
@@ -1332,6 +1431,14 @@ impl EdgeStrategy {
                         strategy: "edge".into(),
                     };
                     self.risk_gate.write().await.record_trade(&trade);
+                    self.record_trade(
+                        &order.mint,
+                        "USDC",
+                        "sell",
+                        exit_price,
+                        Decimal::from(order.amount),
+                        Decimal::ZERO,
+                    );
                 }
             }
         }
@@ -1545,6 +1652,14 @@ impl EdgeStrategy {
                             strategy: "edge".into(),
                         };
                         self.risk_gate.write().await.record_trade(&trade);
+                        self.record_trade(
+                            &symbol,
+                            "USDC",
+                            "sell",
+                            exit_price,
+                            remaining,
+                            Decimal::ZERO,
+                        );
                     }
                     Err(e) => {
                         let err_str = e.to_string();
@@ -1721,6 +1836,14 @@ impl EdgeStrategy {
                             strategy: "edge".into(),
                         };
                         self.risk_gate.write().await.record_trade(&trade);
+                        self.record_trade(
+                            &symbol,
+                            "USDC",
+                            "sell",
+                            exit_price,
+                            remaining,
+                            Decimal::ZERO,
+                        );
                     }
                     Err(e) => {
                         let err_str = e.to_string();
@@ -1899,6 +2022,19 @@ impl EdgeStrategy {
                         if let Err(e) = self.positions.save() {
                             error!(error = %e, "failed to save after stagnation close");
                         }
+                        let exit_price = if remaining > Decimal::ZERO {
+                            usd_received / remaining
+                        } else {
+                            Decimal::ZERO
+                        };
+                        self.record_trade(
+                            &symbol,
+                            "USDC",
+                            "sell",
+                            exit_price,
+                            remaining,
+                            Decimal::ZERO,
+                        );
                     }
                     Err(e) => {
                         let err_str = e.to_string();
@@ -1937,15 +2073,22 @@ impl EdgeStrategy {
 
     /// Step 3: Force-close positions past max age.
     async fn check_age_expired(&mut self) {
-        let expired_ids: Vec<(String, String, u8)> = self
+        let expired_ids: Vec<(String, String, String, u8)> = self
             .positions
             .open_positions()
             .iter()
             .filter(|p| self.positions.check_age_expired(&p.id))
-            .map(|p| (p.id.clone(), p.mint.clone(), p.token_decimals))
+            .map(|p| {
+                (
+                    p.id.clone(),
+                    p.mint.clone(),
+                    p.symbol.clone(),
+                    p.token_decimals,
+                )
+            })
             .collect();
 
-        for (id, mint, pos_decimals) in expired_ids {
+        for (id, mint, symbol, pos_decimals) in expired_ids {
             // Cancel all open trigger orders for this position
             let orders: Vec<String> = self
                 .positions
@@ -2053,6 +2196,14 @@ impl EdgeStrategy {
                             strategy: "edge".into(),
                         };
                         self.risk_gate.write().await.record_trade(&trade);
+                        self.record_trade(
+                            &symbol,
+                            "USDC",
+                            "sell",
+                            exit_price,
+                            remaining,
+                            Decimal::ZERO,
+                        );
                     }
                     Err(e) => {
                         let err_str = e.to_string();
@@ -2615,6 +2766,7 @@ impl EdgeStrategy {
                 exit_retry_count: 0,
                 pnl_accumulated: false,
                 source_tag: Some(format!("{:?}", candidate.source)),
+                stranded_tokens: false,
             };
 
             match exit_mode {
@@ -2857,6 +3009,14 @@ impl EdgeStrategy {
                 strategy: "edge".into(),
             };
             self.risk_gate.write().await.record_trade(&trade);
+            self.record_trade(
+                &candidate.symbol,
+                "USDC",
+                "buy",
+                entry_price,
+                token_amount,
+                Decimal::ZERO,
+            );
 
             let confirmation_tag = if self.smart_money_cache.contains_key(&candidate.mint) {
                 " (confirmed)"
@@ -3455,6 +3615,7 @@ impl EdgeStrategy {
                 exit_retry_count: 0,
                 pnl_accumulated: false,
                 source_tag: Some(format!("{:?}", source)),
+                stranded_tokens: false,
             };
 
             match exit_mode {
@@ -3697,6 +3858,51 @@ impl Strategy for EdgeStrategy {
                     warn!(error = %e, "failed to query USDC balance for budget reconciliation");
                 }
             }
+        }
+
+        // Reconcile token balances: detect phantom positions (live mode only)
+        if !self.config.paper_mode
+            && let (Some(client), Some(pubkey)) = (&self.sol_client, &self.wallet_pubkey)
+        {
+            let open_positions = self.positions.open_positions().to_vec();
+            let mut balances = HashMap::new();
+            let untracked_mints: Vec<String> = Vec::new();
+
+            for pos in &open_positions {
+                if pos.remaining_tokens <= Decimal::ZERO {
+                    continue;
+                }
+                match pos.mint.parse::<Pubkey>() {
+                    Ok(mint_pubkey) => match client.token_balance(pubkey, &mint_pubkey).await {
+                        Ok(raw) => {
+                            balances.insert(pos.mint.clone(), raw);
+                        }
+                        Err(e) => {
+                            debug!(
+                                mint = %pos.mint,
+                                symbol = %pos.symbol,
+                                error = %e,
+                                "failed to query token balance (ATA may not exist)"
+                            );
+                            // If ATA doesn't exist, balance is effectively 0
+                            balances.insert(pos.mint.clone(), 0);
+                        }
+                    },
+                    Err(e) => {
+                        warn!(mint = %pos.mint, error = %e, "invalid mint pubkey, skipping reconciliation");
+                    }
+                }
+            }
+
+            if !balances.is_empty() {
+                self.positions.reconcile_token_balances(&balances);
+                if let Err(e) = self.positions.save() {
+                    error!(error = %e, "failed to save after token reconciliation");
+                }
+            }
+
+            // Log untracked tokens (not implemented: would need to scan all ATAs)
+            let _ = untracked_mints; // suppress unused warning
         }
 
         let (_, open, closed, win_rate) = self.positions.summary();

@@ -54,6 +54,17 @@ pub struct BundleStatus {
     pub landed_slot: Option<u64>,
 }
 
+/// Status information for a Jito bundle, returned by `get_bundle_statuses`.
+#[derive(Debug, Clone)]
+pub struct BundleStatusInfo {
+    /// Unique bundle identifier.
+    pub bundle_id: String,
+    /// Current status: "Invalid", "Failed", "Landed", etc.
+    pub status: String,
+    /// Slot number where the bundle landed, if successful.
+    pub landed_slot: Option<u64>,
+}
+
 impl JitoClient {
     /// Create a new Jito client.
     pub fn new(block_engine_url: &str) -> Self {
@@ -183,6 +194,63 @@ impl JitoClient {
             .and_then(|r| r.value.into_iter().find(|s| s.bundle_id == bundle_id));
 
         Ok(status)
+    }
+
+    /// Check the status of multiple submitted bundles in a single call.
+    ///
+    /// Returns a `Vec<BundleStatusInfo>` with the status of each bundle.
+    /// Bundles not found by the block engine are omitted from the response.
+    pub async fn get_bundle_statuses(
+        &self,
+        bundle_ids: &[String],
+    ) -> Result<Vec<BundleStatusInfo>, FlowpilotError> {
+        let request = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "getBundleStatuses",
+            "params": [bundle_ids]
+        });
+
+        let url = format!("{}/api/v1/bundles", self.block_engine_url);
+
+        let response = self
+            .http
+            .post(&url)
+            .json(&request)
+            .send()
+            .await
+            .map_err(|e| FlowpilotError::Http(format!("bundle statuses check failed: {e}")))?;
+
+        if !response.status().is_success() {
+            let body = response.text().await.unwrap_or_default();
+            warn!(body = %body, "bundle statuses check returned error");
+            return Ok(Vec::new());
+        }
+
+        let status_response: BundleStatusResponse = response.json().await.map_err(|e| {
+            FlowpilotError::Serialization(format!("failed to parse bundle statuses: {e}"))
+        })?;
+
+        if let Some(err) = status_response.error {
+            warn!(error = %err.message, "bundle statuses error");
+            return Ok(Vec::new());
+        }
+
+        let statuses = status_response
+            .result
+            .map(|r| {
+                r.value
+                    .into_iter()
+                    .map(|s| BundleStatusInfo {
+                        bundle_id: s.bundle_id,
+                        status: s.status,
+                        landed_slot: s.landed_slot,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok(statuses)
     }
 
     /// Create a tip instruction to the Jito tip program.
@@ -395,5 +463,39 @@ mod tests {
         assert_eq!(result.value.len(), 2);
         assert_eq!(result.value[0].bundle_id, "bundle1");
         assert_eq!(result.value[1].bundle_id, "bundle2");
+    }
+
+    #[test]
+    fn test_bundle_status_info_landed() {
+        let info = BundleStatusInfo {
+            bundle_id: "abc123".to_string(),
+            status: "Landed".to_string(),
+            landed_slot: Some(42_000_000),
+        };
+        assert_eq!(info.status, "Landed");
+        assert_eq!(info.landed_slot, Some(42_000_000));
+    }
+
+    #[test]
+    fn test_bundle_status_info_invalid() {
+        let info = BundleStatusInfo {
+            bundle_id: "def456".to_string(),
+            status: "Invalid".to_string(),
+            landed_slot: None,
+        };
+        assert_eq!(info.status, "Invalid");
+        assert!(info.landed_slot.is_none());
+    }
+
+    #[test]
+    fn test_bundle_status_info_clone() {
+        let info = BundleStatusInfo {
+            bundle_id: "clone-test".to_string(),
+            status: "Failed".to_string(),
+            landed_slot: None,
+        };
+        let cloned = info.clone();
+        assert_eq!(cloned.bundle_id, info.bundle_id);
+        assert_eq!(cloned.status, info.status);
     }
 }

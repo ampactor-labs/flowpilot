@@ -1497,7 +1497,7 @@ fn default_edge_telegram_summary_ticks() -> u64 {
     20 // 20 × 15s = 5 min
 }
 fn default_edge_min_position_usd() -> Decimal {
-    rust_decimal_macros::dec!(5.00)
+    rust_decimal_macros::dec!(10.00)
 }
 fn default_edge_max_position_usd() -> Decimal {
     rust_decimal_macros::dec!(500.00)

@@ -1639,6 +1639,7 @@ dependencies = [
  "futures",
  "mockall",
  "reqwest 0.13.1",
+ "rusqlite",
  "rust_decimal",
  "rust_decimal_macros",
  "serde",

@@ -16,6 +16,15 @@ use flowpilot_core::config::SolanaConfig;
 const MAX_RETRIES: u32 = 3;
 const BASE_DELAY_MS: u64 = 500;
 
+/// On-chain transaction status information.
+#[derive(Debug, Clone)]
+pub struct SignatureStatusInfo {
+    /// Confirmation level: "processed", "confirmed", or "finalized".
+    pub confirmation_status: Option<String>,
+    /// Transaction error, if the transaction failed on-chain.
+    pub err: Option<serde_json::Value>,
+}
+
 /// Wrapper around Solana RPC client with retry and backoff.
 pub struct SolanaClient {
     rpc: Arc<RpcClient>,
@@ -200,6 +209,44 @@ impl SolanaClient {
         .await
     }
 
+    /// Check the on-chain status of a transaction by signature.
+    ///
+    /// Returns `None` if the signature is not found. Returns `Some(info)` with
+    /// confirmation status and any transaction error.
+    /// Passes `searchTransactionHistory: true` to search beyond recent slots.
+    pub async fn get_signature_status(
+        &self,
+        signature: &str,
+    ) -> Result<Option<SignatureStatusInfo>, FlowpilotError> {
+        let rpc = self.rpc.clone();
+        let sig = Signature::from_str(signature)
+            .map_err(|e| FlowpilotError::SolanaRpc(format!("invalid signature: {e}")))?;
+
+        retry_rpc(|| {
+            let rpc = rpc.clone();
+            async move {
+                let statuses = tokio::task::spawn_blocking(move || {
+                    rpc.get_signature_statuses_with_history(&[sig])
+                })
+                .await
+                .map_err(|e| FlowpilotError::SolanaRpc(format!("task join error: {e}")))?
+                .map_err(|e| FlowpilotError::SolanaRpc(e.to_string()))?;
+
+                let status = statuses.value.into_iter().next().flatten();
+
+                Ok(status.map(|s| SignatureStatusInfo {
+                    confirmation_status: s
+                        .confirmation_status
+                        .map(|c| format!("{c:?}").to_lowercase()),
+                    err: s
+                        .err
+                        .map(|e| serde_json::to_value(e.to_string()).unwrap_or_default()),
+                }))
+            }
+        })
+        .await
+    }
+
     /// Get reference to the inner RPC client.
     pub fn rpc(&self) -> &RpcClient {
         &self.rpc
@@ -344,5 +391,35 @@ mod tests {
         let lamports: u64 = 500_000_000_000_000_000;
         let sol = Decimal::from(lamports) / Decimal::from(1_000_000_000u64);
         assert_eq!(sol, Decimal::from(500_000_000));
+    }
+
+    #[test]
+    fn test_signature_status_info_confirmed() {
+        let info = SignatureStatusInfo {
+            confirmation_status: Some("confirmed".to_string()),
+            err: None,
+        };
+        assert_eq!(info.confirmation_status.as_deref(), Some("confirmed"));
+        assert!(info.err.is_none());
+    }
+
+    #[test]
+    fn test_signature_status_info_with_error() {
+        let info = SignatureStatusInfo {
+            confirmation_status: Some("finalized".to_string()),
+            err: Some(serde_json::json!({"InstructionError": [0, "InsufficientFunds"]})),
+        };
+        assert!(info.err.is_some());
+        let err = info.err.unwrap();
+        assert!(err["InstructionError"].is_array());
+    }
+
+    #[test]
+    fn test_signature_status_info_none_status() {
+        let info = SignatureStatusInfo {
+            confirmation_status: None,
+            err: None,
+        };
+        assert!(info.confirmation_status.is_none());
     }
 }

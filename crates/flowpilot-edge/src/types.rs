@@ -251,6 +251,9 @@ pub struct Position {
     /// Signal source that originated this position (for slot reservation logic).
     #[serde(default)]
     pub source_tag: Option<String>,
+    /// Whether tokens are stranded on-chain after failed sell attempts.
+    #[serde(default)]
+    pub stranded_tokens: bool,
 }
 
 /// Record of a partial exit (one tier filled).
@@ -513,6 +516,7 @@ mod tests {
             exit_retry_count: 0,
             pnl_accumulated: false,
             source_tag: None,
+            stranded_tokens: false,
         }
     }
 

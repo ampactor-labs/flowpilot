@@ -9,7 +9,7 @@
 //!
 //! ### GET /ultra/v1/order
 //! Query params: `inputMint`, `outputMint`, `amount` (lamports), `taker` (wallet pubkey)
-//! Optional: `slippageBps`
+//! When `slippageBps` is omitted, Jupiter Ultra V3 uses RTSE (Real-Time Slippage Estimation).
 //! Response: `{ requestId, transaction (base64), inAmount, outAmount, priceImpact, ... }`
 //! Error codes in response body: 1=insufficient funds, 2=need SOL for gas
 //!
@@ -34,7 +34,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use solana_sdk::signer::Signer;
 use solana_sdk::signer::keypair::Keypair;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 const MAX_RETRIES: u32 = 3;
 const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
@@ -159,18 +159,16 @@ impl EdgeExecutor {
     }
 
     /// Fetch a Jupiter Ultra order, sign it, and return all components needed for execution.
+    ///
+    /// Omits `slippageBps` so Jupiter Ultra V3 uses RTSE (Real-Time Slippage Estimation).
     async fn fetch_and_sign_order(&self, order: &SwapOrder) -> anyhow::Result<SignedOrder> {
         let base = self.jupiter_base_url();
-        let slippage = order.slippage_bps.unwrap_or(self.config.slippage_exit_bps);
         let url = format!(
-            "{}/ultra/v1/order?inputMint={}&outputMint={}&amount={}&taker={}&slippageBps={}",
-            base,
-            order.input_mint,
-            order.output_mint,
-            order.amount_lamports,
-            self.wallet_pubkey,
-            slippage,
+            "{}/ultra/v1/order?inputMint={}&outputMint={}&amount={}&taker={}",
+            base, order.input_mint, order.output_mint, order.amount_lamports, self.wallet_pubkey,
         );
+
+        debug!("RTSE: submitting order without slippageBps — Jupiter will auto-estimate");
 
         let resp_text = self
             .send_with_retry(|| self.add_api_key(self.http.get(&url)))
@@ -224,6 +222,85 @@ impl EdgeExecutor {
         })
     }
 
+    /// Build the Solana RPC URL from the Helius API key if available.
+    fn rpc_url(&self) -> Option<String> {
+        self.config
+            .helius_api_key
+            .as_ref()
+            .map(|key| format!("https://mainnet.helius-rpc.com/?api-key={key}"))
+    }
+
+    /// Verify a transaction landed on-chain by checking its signature status.
+    ///
+    /// Polls `getSignatureStatuses` up to 5 times (2s apart). Returns `Ok(())`
+    /// if the tx is confirmed/finalized without error, or an error if the tx
+    /// failed on-chain or was never confirmed.
+    async fn verify_tx_onchain(&self, txid: &str) -> anyhow::Result<()> {
+        let rpc_url = match self.rpc_url() {
+            Some(url) => url,
+            None => {
+                warn!("TX_VERIFY_SKIP: no Helius API key — cannot verify {txid} on-chain");
+                return Ok(());
+            }
+        };
+
+        for attempt in 0..5u32 {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+
+            let request = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "getSignatureStatuses",
+                "params": [[txid], {"searchTransactionHistory": true}]
+            });
+
+            let resp = match self.http.post(&rpc_url).json(&request).send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    warn!(attempt, txid, error = %e, "tx verification request failed");
+                    continue;
+                }
+            };
+
+            let body: serde_json::Value = match resp.json().await {
+                Ok(v) => v,
+                Err(e) => {
+                    warn!(attempt, txid, error = %e, "tx verification parse failed");
+                    continue;
+                }
+            };
+
+            let status = &body["result"]["value"][0];
+            if status.is_null() {
+                debug!(attempt, txid, "tx not yet found, retrying");
+                continue;
+            }
+
+            // Check for on-chain error
+            if !status["err"].is_null() {
+                error!(txid, err = %status["err"], "SWAP_FAILED_ONCHAIN");
+                return Err(anyhow::anyhow!(
+                    "tx {txid} failed on-chain: {}",
+                    status["err"]
+                ));
+            }
+
+            let confirmation = status["confirmationStatus"].as_str().unwrap_or("unknown");
+
+            if confirmation == "confirmed" || confirmation == "finalized" {
+                info!(txid, confirmation, "TX_CONFIRMED on-chain");
+                return Ok(());
+            }
+
+            debug!(attempt, txid, confirmation, "tx not yet confirmed");
+        }
+
+        error!(txid, "SWAP_NEVER_LANDED: tx not confirmed after 5 attempts");
+        Err(anyhow::anyhow!(
+            "tx {txid} never confirmed on-chain after 10s"
+        ))
+    }
+
     /// Submit a signed order to Jupiter Ultra execute endpoint.
     async fn execute_via_jupiter(
         &self,
@@ -263,6 +340,9 @@ impl EdgeExecutor {
         let signature = exec_resp
             .signature
             .ok_or_else(|| anyhow::anyhow!("no signature in execute response"))?;
+
+        // Verify the swap actually landed on-chain
+        self.verify_tx_onchain(&signature).await?;
 
         Ok(SwapResult {
             signature,
@@ -310,16 +390,85 @@ impl SwapExecutor for EdgeExecutor {
                     info!(
                         request_id = %signed.request_id,
                         bundle_id = %bundle_id,
-                        "swap executed via jito bundle"
+                        "jito bundle submitted, verifying on-chain"
                     );
-                    return Ok(SwapResult {
-                        signature: signed.signature.to_string(),
-                        input_mint: order.input_mint.clone(),
-                        output_mint: order.output_mint.clone(),
-                        in_amount: signed.in_amount,
-                        out_amount: signed.out_amount,
-                        price_impact: signed.price_impact,
-                    });
+
+                    // Verify the bundle actually landed
+                    let mut bundle_landed = false;
+                    for attempt in 0..5u32 {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        match jito
+                            .get_bundle_statuses(std::slice::from_ref(&bundle_id))
+                            .await
+                        {
+                            Ok(statuses) if !statuses.is_empty() => {
+                                let status = &statuses[0];
+                                match status.status.as_str() {
+                                    "Landed" => {
+                                        info!(
+                                            bundle_id = %bundle_id,
+                                            slot = ?status.landed_slot,
+                                            "BUNDLE_LANDED"
+                                        );
+                                        // Verify the tx signature on-chain too
+                                        let txid = signed.signature.to_string();
+                                        match self.verify_tx_onchain(&txid).await {
+                                            Ok(()) => {
+                                                bundle_landed = true;
+                                                break;
+                                            }
+                                            Err(e) => {
+                                                warn!(
+                                                    bundle_id = %bundle_id,
+                                                    error = %e,
+                                                    "bundle landed but tx verification failed"
+                                                );
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    "Invalid" | "Failed" => {
+                                        warn!(
+                                            bundle_id = %bundle_id,
+                                            status = %status.status,
+                                            "BUNDLE_FAILED"
+                                        );
+                                        break;
+                                    }
+                                    _ => {
+                                        debug!(
+                                            attempt,
+                                            bundle_id = %bundle_id,
+                                            status = %status.status,
+                                            "bundle not yet landed"
+                                        );
+                                    }
+                                }
+                            }
+                            Ok(_) => {
+                                debug!(attempt, "bundle status not yet available");
+                            }
+                            Err(e) => {
+                                warn!(attempt, error = %e, "bundle status check failed");
+                            }
+                        }
+                    }
+
+                    if bundle_landed {
+                        return Ok(SwapResult {
+                            signature: signed.signature.to_string(),
+                            input_mint: order.input_mint.clone(),
+                            output_mint: order.output_mint.clone(),
+                            in_amount: signed.in_amount,
+                            out_amount: signed.out_amount,
+                            price_impact: signed.price_impact,
+                        });
+                    }
+
+                    warn!(
+                        bundle_id = %bundle_id,
+                        "bundle not confirmed, falling back to Jupiter Ultra"
+                    );
                 }
                 Err(e) => {
                     warn!(

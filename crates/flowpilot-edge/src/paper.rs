@@ -659,6 +659,7 @@ mod tests {
             exit_retry_count: 0,
             pnl_accumulated: false,
             source_tag: None,
+            stranded_tokens: false,
         };
 
         let orders = mgr.place_graduated_exits(&position).await.unwrap();
