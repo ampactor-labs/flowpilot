@@ -3979,6 +3979,11 @@ impl EdgeStrategy {
                         .unwrap_or(Decimal::ZERO)
                         / dec!(1_000_000);
                     self.executor.credit_balance(usd_received);
+                    if !self.config.paper_mode {
+                        if let Some(ref mut bal) = self.cached_usdc_balance {
+                            *bal = (*bal + usd_received).max(Decimal::ZERO);
+                        }
+                    }
                     if self.config.paper_mode { self.wallet_depleted = false; }
                     info!(mint = %mint, usd_received = %usd_received, "scout dump on intel abort successful");
                 }
