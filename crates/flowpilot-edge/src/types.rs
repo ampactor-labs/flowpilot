@@ -187,6 +187,8 @@ pub enum ExitTier {
     TakeProfit3,
     /// Dynamic trailing stop-loss.
     TrailingStop,
+    /// Market sell (hard stop, stagnation, age expire, software trail, force-close).
+    MarketSell,
 }
 
 // ── Position types ──

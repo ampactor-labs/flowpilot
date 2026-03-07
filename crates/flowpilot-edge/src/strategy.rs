@@ -528,8 +528,20 @@ impl EdgeStrategy {
             retry_order.slippage_bps = Some(slippage);
             match self.executor.execute_swap(&retry_order).await {
                 Ok(r) => {
-                    info!(symbol = %pos.symbol, sig = %r.signature, attempt, "force-closed position");
-                    self.positions.close_position(&pos.id, reason.clone());
+                    let usd_received: Decimal = r
+                        .out_amount
+                        .parse::<Decimal>()
+                        .unwrap_or(Decimal::ZERO)
+                        / dec!(1_000_000);
+                    info!(symbol = %pos.symbol, sig = %r.signature, attempt, %usd_received, "force-closed position");
+                    self.positions.record_market_exit(&pos.id, usd_received, r.signature.clone(), reason.clone());
+                    self.executor.credit_balance(usd_received);
+                    if self.config.paper_mode { self.wallet_depleted = false; }
+                    if !self.config.paper_mode {
+                        if let Some(ref mut bal) = self.cached_usdc_balance {
+                            *bal = (*bal + usd_received).max(Decimal::ZERO);
+                        }
+                    }
                     self.recently_closed
                         .insert(pos.mint.clone(), chrono::Utc::now().timestamp());
                     if let Err(e) = self.positions.save() {
@@ -596,7 +608,7 @@ impl EdgeStrategy {
         }
         match self.cached_usdc_balance {
             Some(balance) => balance >= required,
-            None => true, // No balance data yet — don't block (first tick)
+            None => false, // No balance data yet — block entries until first successful query
         }
     }
 
@@ -785,6 +797,12 @@ impl EdgeStrategy {
             match self.executor.execute_swap(&swap_order).await {
                 Ok(result) => {
                     self.gas_topup_done_this_tick = true;
+                    // Decrement cached balance to reflect USDC spent on gas
+                    if !self.config.paper_mode {
+                        if let Some(ref mut bal) = self.cached_usdc_balance {
+                            *bal = (*bal - topup_usd).max(Decimal::ZERO);
+                        }
+                    }
                     let raw_out: u64 = result.out_amount.parse().unwrap_or(0);
                     let sol_received = Decimal::from(raw_out) / dec!(1_000_000_000);
                     info!(
@@ -1058,20 +1076,23 @@ impl EdgeStrategy {
                             Ok(mut order) => {
                                 order.tier = Some(crate::types::ExitTier::TakeProfit1);
                                 let mut orders = vec![order];
-                                // Trailing stop on full amount (rides remaining after TP1 fills)
+                                // Trailing stop on remaining tokens (not escrowed by TP1)
+                                let stop_amount = full_raw - tp1_amount;
                                 let stop_price = position.entry_price
                                     * (Decimal::ONE - self.config.trailing_stop_pct / dec!(100));
+                                if stop_amount > 0 {
                                 if let Ok(stop) = self
                                     .trigger
                                     .place_stop_loss(
                                         &position.mint,
-                                        full_raw,
+                                        stop_amount,
                                         stop_price,
                                         position.token_decimals,
                                     )
                                     .await
                                 {
                                     orders.push(stop);
+                                }
                                 }
                                 Ok(orders)
                             }
@@ -1893,7 +1914,10 @@ impl EdgeStrategy {
                         );
                     }
                     Err(e) => {
-                        warn!(%symbol, position = %id, error = %e, "failed to update trailing stop");
+                        warn!(%symbol, position = %id, error = %e, "failed to update trailing stop — marking old order cancelled so software fallback activates");
+                        // Mark old order as Cancelled in local state so software_trailing_stop_check
+                        // sees no active on-chain stop and fires the software fallback.
+                        self.positions.mark_trigger_order_cancelled(id, &old_order_id);
                     }
                 }
             }
@@ -1992,9 +2016,14 @@ impl EdgeStrategy {
                         .await;
 
                         self.positions
-                            .close_position(&id, CloseReason::TrailingStop);
+                            .record_market_exit(&id, usd_received, result.signature.clone(), CloseReason::TrailingStop);
                         self.executor.credit_balance(usd_received);
                         if self.config.paper_mode { self.wallet_depleted = false; }
+                        if !self.config.paper_mode {
+                            if let Some(ref mut bal) = self.cached_usdc_balance {
+                                *bal = (*bal + usd_received).max(Decimal::ZERO);
+                            }
+                        }
                         self.recently_closed
                             .insert(mint.clone(), Utc::now().timestamp());
                         if pnl_pct < Decimal::ZERO {
@@ -2157,9 +2186,15 @@ impl EdgeStrategy {
                         .await;
 
                         self.positions
-                            .close_position(&id, CloseReason::HardStopLoss);
+                            .record_market_exit(&id, usd_received, result.signature.clone(), CloseReason::HardStopLoss);
                         self.executor.credit_balance(usd_received);
                         if self.config.paper_mode { self.wallet_depleted = false; }
+                        // Decrement cached balance to reflect USDC received
+                        if !self.config.paper_mode {
+                            if let Some(ref mut bal) = self.cached_usdc_balance {
+                                *bal = (*bal + usd_received).max(Decimal::ZERO);
+                            }
+                        }
                         // Track mint for re-entry cooldown
                         self.recently_closed
                             .insert(mint.clone(), Utc::now().timestamp());
@@ -2365,9 +2400,14 @@ impl EdgeStrategy {
                             ),
                         ))
                         .await;
-                        self.positions.close_position(&id, CloseReason::Stagnation);
+                        self.positions.record_market_exit(&id, usd_received, result.signature.clone(), CloseReason::Stagnation);
                         self.executor.credit_balance(usd_received);
                         if self.config.paper_mode { self.wallet_depleted = false; }
+                        if !self.config.paper_mode {
+                            if let Some(ref mut bal) = self.cached_usdc_balance {
+                                *bal = (*bal + usd_received).max(Decimal::ZERO);
+                            }
+                        }
                         // Track mint for re-entry cooldown
                         self.recently_closed
                             .insert(mint.clone(), Utc::now().timestamp());
@@ -2502,9 +2542,14 @@ impl EdgeStrategy {
                             / dec!(1_000_000);
 
                         // Only close after successful force-sell
-                        self.positions.close_position(&id, CloseReason::AgeExpired);
+                        self.positions.record_market_exit(&id, usd_received, result.signature.clone(), CloseReason::AgeExpired);
                         self.executor.credit_balance(usd_received);
                         if self.config.paper_mode { self.wallet_depleted = false; }
+                        if !self.config.paper_mode {
+                            if let Some(ref mut bal) = self.cached_usdc_balance {
+                                *bal = (*bal + usd_received).max(Decimal::ZERO);
+                            }
+                        }
                         // Track mint for re-entry cooldown
                         self.recently_closed
                             .insert(mint.clone(), Utc::now().timestamp());
@@ -3034,7 +3079,15 @@ impl EdgeStrategy {
             };
 
             let swap_result = match self.executor.execute_swap(&order).await {
-                Ok(r) => r,
+                Ok(r) => {
+                    // Decrement cached balance to reflect USDC spent on entry
+                    if !self.config.paper_mode {
+                        if let Some(ref mut bal) = self.cached_usdc_balance {
+                            *bal = (*bal - position_size).max(Decimal::ZERO);
+                        }
+                    }
+                    r
+                }
                 Err(e) => {
                     let err_str = e.to_string();
                     if err_str.contains("Insufficient funds") {
@@ -3805,6 +3858,13 @@ impl EdgeStrategy {
 
         info!(mint = %mint, signature = %swap_res.signature, "scout buy successful");
 
+        // Decrement cached balance to reflect USDC spent on scout buy
+        if !self.config.paper_mode {
+            if let Some(ref mut bal) = self.cached_usdc_balance {
+                *bal = (*bal - scout_usd).max(Decimal::ZERO);
+            }
+        }
+
         // 3. Score Intel
         let score = crate::scoring::score_pumpfun_candidate(&intel_result);
         info!(mint = %mint, score = score, "intel gathered and scored");
@@ -3906,6 +3966,12 @@ impl EdgeStrategy {
                             info!(mint = %mint, signature = %res.signature, "scale-in successful");
                             token_amount_raw += res.out_amount.parse::<u64>().unwrap_or(0);
                             total_invested_usd += scale_in_usd;
+                            // Decrement cached balance for scale-in spend
+                            if !self.config.paper_mode {
+                                if let Some(ref mut bal) = self.cached_usdc_balance {
+                                    *bal = (*bal - scale_in_usd).max(Decimal::ZERO);
+                                }
+                            }
                         }
                         Err(e) => {
                             warn!(mint = %mint, error = %e, "scale-in failed, proceeding with scout size");

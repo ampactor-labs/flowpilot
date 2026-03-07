@@ -433,6 +433,51 @@ impl EdgePositionManager {
         );
     }
 
+    /// Record a market sell exit (hard stop, stagnation, age expire, software trail, force-close).
+    /// Records a PartialExit so realized_pnl() is accurate, then closes the position.
+    pub fn record_market_exit(
+        &mut self,
+        id: &str,
+        usd_received: Decimal,
+        signature: String,
+        reason: CloseReason,
+    ) {
+        if let Some(pos) = self.positions.iter_mut().find(|p| p.id == id) {
+            let amount_sold = pos.remaining_tokens;
+            if amount_sold > Decimal::ZERO {
+                pos.partial_exits.push(PartialExit {
+                    tier: ExitTier::MarketSell,
+                    amount_sold,
+                    usd_received,
+                    signature,
+                    timestamp: chrono::Utc::now().timestamp(),
+                });
+                pos.remaining_tokens = Decimal::ZERO;
+            }
+            // Accumulate PnL into cumulative total
+            let exit_proceeds: Decimal = pos.partial_exits.iter().map(|e| e.usd_received).sum();
+            let pnl = exit_proceeds - pos.entry_amount_usd;
+            self.cumulative_realized_pnl += pnl;
+            pos.pnl_accumulated = true;
+            pos.status = PositionStatus::Closed(reason);
+        }
+    }
+
+    /// Mark a specific trigger order as cancelled in local state.
+    /// Used when an on-chain cancel succeeds but replacement placement fails,
+    /// so the software trailing stop fallback can activate.
+    pub fn mark_trigger_order_cancelled(&mut self, position_id: &str, order_id: &str) {
+        if let Some(pos) = self.positions.iter_mut().find(|p| p.id == position_id) {
+            if let Some(order) = pos
+                .trigger_orders
+                .iter_mut()
+                .find(|o| o.order_id == order_id)
+            {
+                order.status = TriggerOrderStatus::Cancelled;
+            }
+        }
+    }
+
     /// Close a position with the given reason.
     pub fn close_position(&mut self, id: &str, reason: CloseReason) {
         if let Some(pos) = self.positions.iter_mut().find(|p| p.id == id) {
@@ -616,19 +661,28 @@ impl EdgePositionManager {
     }
 
     /// Effective budget: wallet-derived in live mode, config-derived in paper.
-    /// With compounding, adds realized PnL to base.
+    ///
+    /// Live mode (wallet_budget is Some): wallet_budget already reflects all wins/losses
+    /// through the actual USDC balance, so we use it directly. Adding realized_pnl would
+    /// double-count.
+    ///
+    /// Paper mode (wallet_budget is None): use seed + compounding via realized_pnl.
     pub fn effective_budget(&self) -> Decimal {
-        // Base: wallet-derived budget if available, else config seed (paper mode / first tick)
-        let base = self.wallet_budget.unwrap_or(self.config.seed_budget_usd);
+        let ceiling =
+            self.config.max_position_usd * Decimal::from(self.config.max_positions_cap as u64);
 
-        if self.config.compound_profits {
-            let pnl = self.realized_pnl();
-            let raw = (base + pnl).max(Decimal::ZERO);
-            let ceiling =
-                self.config.max_position_usd * Decimal::from(self.config.max_positions_cap as u64);
-            raw.min(ceiling)
+        if let Some(wb) = self.wallet_budget {
+            // Live mode: wallet IS ground truth. No compounding math needed.
+            wb.min(ceiling)
         } else {
-            base
+            // Paper mode: seed + realized PnL compounding
+            if self.config.compound_profits {
+                let pnl = self.realized_pnl();
+                let raw = (self.config.seed_budget_usd + pnl).max(Decimal::ZERO);
+                raw.min(ceiling)
+            } else {
+                self.config.seed_budget_usd
+            }
         }
     }
 
