@@ -1418,7 +1418,7 @@ pub struct EdgeConfig {
 }
 
 fn default_edge_scan_interval() -> u64 {
-    300
+    60
 }
 fn default_edge_max_positions() -> usize {
     4
@@ -1590,10 +1590,10 @@ fn default_curve_tracking_window() -> u64 {
     300
 }
 fn default_curve_min_bonding_pct() -> f64 {
-    30.0
+    15.0
 }
 fn default_curve_max_bonding_pct() -> f64 {
-    70.0
+    50.0
 }
 fn default_dump_sell_threshold() -> f64 {
     5.0
@@ -2059,8 +2059,8 @@ mod tests {
                 curve_min_unique_buyers: 3,
                 curve_max_tracked_tokens: 50,
                 curve_tracking_window_secs: 300,
-                curve_min_bonding_pct: 30.0,
-                curve_max_bonding_pct: 70.0,
+                curve_min_bonding_pct: 15.0,
+                curve_max_bonding_pct: 50.0,
                 dump_detect_enabled: true,
                 dump_sell_threshold_pct: 5.0,
                 dump_pattern_window_secs: 60,

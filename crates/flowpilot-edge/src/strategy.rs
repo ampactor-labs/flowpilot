@@ -3122,16 +3122,6 @@ impl EdgeStrategy {
                 continue;
             }
 
-            // Wait for post-graduation selloff to settle (15s cooldown)
-            let age_secs = now - received_at;
-            if age_secs < 15 {
-                debug!(
-                    mint = &mint[..8.min(mint.len())],
-                    age_secs, "graduate cooling off (post-graduation selloff window)"
-                );
-                continue;
-            }
-
             let is_held = self
                 .positions
                 .open_positions()

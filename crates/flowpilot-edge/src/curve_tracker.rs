@@ -10,8 +10,9 @@
 //! 2. Subscribe to `subscribeTokenTrade` for each new mint via the WS channel
 //! 3. Accumulate trade data in rolling windows per token
 //! 4. Compute velocity metrics: buy volume (5m), buy/sell ratio, unique buyers, acceleration
-//! 5. When composite velocity exceeds threshold AND bonding progress is 30-70% (Moralis):
+//! 5. When composite velocity exceeds threshold AND bonding progress is 15-50% (Moralis):
 //!    emit `CurveEntrySignal` for the strategy to act on
+//! 6. Acceleration override: if velocity doubles within 30s, enter regardless of bonding %
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -316,13 +317,19 @@ impl BondingCurveTracker {
             }
         };
 
-        // Bonding progress must be in the sweet spot (30-70%)
-        if bonding_pct < self.config.curve_min_bonding_pct
-            || bonding_pct > self.config.curve_max_bonding_pct
+        // Bonding progress must be in the configured window,
+        // UNLESS velocity doubled within 30s (acceleration >= 2.0)
+        let acceleration_override = metrics.acceleration >= 2.0;
+        if !acceleration_override
+            && (bonding_pct < self.config.curve_min_bonding_pct
+                || bonding_pct > self.config.curve_max_bonding_pct)
         {
             debug!(
                 mint = &trade.mint[..8.min(trade.mint.len())],
-                bonding_pct, "bonding progress outside 30-70% window"
+                bonding_pct,
+                min = self.config.curve_min_bonding_pct,
+                max = self.config.curve_max_bonding_pct,
+                "bonding progress outside configured window"
             );
             return;
         }
@@ -404,7 +411,7 @@ fn compute_metrics_from_trades(trades: &VecDeque<TradeRecord>, now: i64) -> Velo
     let mut sell_volume = 0.0;
     let mut unique_buyers = HashSet::new();
 
-    // Recent 1-minute buy volume (for acceleration)
+    // Buy volume in recent 30s and previous 30s (for acceleration detection)
     let mut recent_buy_vol = 0.0;
     let mut prev_buy_vol = 0.0;
 
@@ -413,9 +420,9 @@ fn compute_metrics_from_trades(trades: &VecDeque<TradeRecord>, now: i64) -> Velo
             buy_volume += trade.sol_amount;
             unique_buyers.insert(&trade.wallet);
 
-            if now - trade.timestamp <= 60 {
+            if now - trade.timestamp <= 30 {
                 recent_buy_vol += trade.sol_amount;
-            } else if now - trade.timestamp <= 120 {
+            } else if now - trade.timestamp <= 60 {
                 prev_buy_vol += trade.sol_amount;
             }
         } else {

@@ -34,9 +34,33 @@ pub fn score_candidate(candidate: &EdgeCandidate) -> f64 {
         + holders * 0.05
         + audit * 0.10;
 
-    // Anti-chase multipliers
+    // Anti-chase multipliers — age-aware to avoid penalizing fresh post-graduation momentum
+    let token_age_secs = chrono::Utc::now().timestamp() - candidate.discovered_at;
+    let is_fresh_source = matches!(
+        candidate.source,
+        SignalSource::PumpFunGraduated | SignalSource::BondingCurveEntry | SignalSource::Graduating
+    );
+    let effective_age_mins = if is_fresh_source {
+        // Fresh sources: use discovered_at directly
+        token_age_secs as f64 / 60.0
+    } else {
+        // Scanner sources: treat as mature (30+ min)
+        30.0_f64.max(token_age_secs as f64 / 60.0)
+    };
+
+    // 1h price change penalty: age-aware
     if candidate.price_change_1h > 200.0 {
-        score *= 0.2;
+        if effective_age_mins < 30.0 {
+            // Tokens < 30min: no penalty — post-graduation momentum is expected
+        } else if effective_age_mins < 120.0 {
+            // Tokens 30min–2h: mild penalty above 300%
+            if candidate.price_change_1h > 300.0 {
+                score *= 0.7;
+            }
+        } else {
+            // Tokens > 2h: harsh penalty — chasing IS dangerous for older tokens
+            score *= 0.2;
+        }
     }
     if candidate.price_change_24h > 500.0 {
         score *= 0.1;
@@ -660,17 +684,62 @@ mod tests {
         assert_eq!(audit_score(Some(false), Some(true)), 0.7);
     }
 
-    // ─── Anti-chase multipliers ───
+    // ─── Anti-chase multipliers (age-aware) ───
 
     #[test]
-    fn anti_chase_1h_over_200() {
+    fn anti_chase_fresh_token_no_penalty() {
+        // Fresh PumpFunGraduated token (<30min) should NOT be penalized even at 250% 1h
         let mut c = base_candidate();
-        c.price_change_1h = 201.0; // triggers 0.2x multiplier (threshold raised to 200%)
+        c.price_change_1h = 250.0;
+        c.source = SignalSource::PumpFunGraduated;
+        c.discovered_at = chrono::Utc::now().timestamp() - 600; // 10 min ago
+
+        let score_fresh = score_candidate(&c);
+
+        // Same token but old (>2h) — should get 0.2x penalty
+        let mut c_old = c.clone();
+        c_old.source = SignalSource::JupiterOrganicScore; // scanner = treated as mature
+        c_old.discovered_at = chrono::Utc::now().timestamp() - 7200; // 2h ago
+
+        let score_old = score_candidate(&c_old);
+        assert!(
+            score_fresh > score_old * 2.0,
+            "fresh token should score much higher than old: fresh={score_fresh}, old={score_old}"
+        );
+    }
+
+    #[test]
+    fn anti_chase_mid_age_mild_penalty() {
+        // Token 30min-2h old with >300% 1h change gets 0.7x
+        let mut c = base_candidate();
+        c.price_change_1h = 350.0;
+        c.source = SignalSource::PumpFunGraduated;
+        c.discovered_at = chrono::Utc::now().timestamp() - 3600; // 60 min ago
+
+        let score_penalized = score_candidate(&c);
+
+        // Same but < 300%: no penalty in 30min-2h bracket
+        let mut c_no_penalty = c.clone();
+        c_no_penalty.price_change_1h = 250.0;
+        let score_no_penalty = score_candidate(&c_no_penalty);
+
+        assert!(
+            score_penalized < score_no_penalty,
+            "350% should be penalized more than 250% for mid-age token: penalized={score_penalized}, no_penalty={score_no_penalty}"
+        );
+    }
+
+    #[test]
+    fn anti_chase_old_token_harsh_penalty() {
+        // Token > 2h old with >200% 1h change gets 0.2x
+        let mut c = base_candidate();
+        c.price_change_1h = 201.0;
+        c.discovered_at = chrono::Utc::now().timestamp() - 86400; // 24h ago
 
         let score = score_candidate(&c);
         assert!(
             score < 0.25,
-            "1h > 200% should apply 0.2x penalty, score={score}"
+            "old token with >200% should get 0.2x penalty, score={score}"
         );
     }
 
@@ -710,12 +779,13 @@ mod tests {
 
     #[test]
     fn score_always_clamped_0_to_1() {
-        // Pathological: all anti-chase multipliers fire simultaneously
+        // Pathological: all anti-chase multipliers fire simultaneously (old token)
         let mut c = base_candidate();
         c.price_change_1h = 200.0;
         c.price_change_24h = 600.0;
         c.source = SignalSource::JupiterRecent;
         c.organic_score = None;
+        c.discovered_at = chrono::Utc::now().timestamp() - 86400; // old token
         let score = score_candidate(&c);
         assert!(
             (0.0..=1.0).contains(&score),
