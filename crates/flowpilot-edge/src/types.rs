@@ -420,6 +420,32 @@ pub trait TriggerManager: Send + Sync {
     /// Cancel an existing trigger order.
     async fn cancel_order(&self, order_id: &str) -> anyhow::Result<()>;
 
+    /// Wait for cancelled trigger orders to settle on-chain (tokens released from escrow).
+    /// Polls `open_orders()` until none of the given order IDs appear, or timeout.
+    async fn await_cancel_settlement(&self, order_ids: &[String]) -> anyhow::Result<()> {
+        for attempt in 0..5 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+            match self.open_orders().await {
+                Ok(orders) => {
+                    let still_open = order_ids
+                        .iter()
+                        .any(|id| orders.iter().any(|o| o.order_id == *id));
+                    if !still_open {
+                        return Ok(());
+                    }
+                    tracing::debug!(attempt, "cancelled orders still visible, waiting for settlement");
+                }
+                Err(e) => {
+                    tracing::warn!(attempt, error = %e, "failed to check open orders during settlement");
+                }
+            }
+        }
+        tracing::warn!("cancel settlement timeout — proceeding anyway after 10s");
+        Ok(())
+    }
+
     /// Get all open trigger orders for our wallet.
     async fn open_orders(&self) -> anyhow::Result<Vec<TriggerOrder>>;
 

@@ -48,11 +48,13 @@ use crate::types::{SwapExecutor, SwapOrder, SwapResult};
 struct OrderResponse {
     request_id: String,
     transaction: Option<String>,
-    in_amount: String,
-    out_amount: String,
+    in_amount: Option<String>,
+    out_amount: Option<String>,
     price_impact: Option<f64>,
     error_code: Option<serde_json::Value>,
     error_message: Option<String>,
+    /// Bare error field returned when Jupiter can't quote at all.
+    error: Option<String>,
 }
 
 /// Jupiter Ultra execute response.
@@ -178,6 +180,11 @@ impl EdgeExecutor {
 
         let order_resp: OrderResponse = serde_json::from_str(&resp_text)
             .map_err(|e| anyhow::anyhow!("failed to parse order response: {e} body={resp_text}"))?;
+
+        // Check bare error field (Jupiter returns this when it can't quote at all)
+        if let Some(ref err) = order_resp.error {
+            return Err(anyhow::anyhow!("jupiter order error: {}", err));
+        }
 
         if let Some(ref code) = order_resp.error_code {
             let msg = order_resp
@@ -348,8 +355,8 @@ impl EdgeExecutor {
             signature,
             input_mint: order.input_mint.clone(),
             output_mint: order.output_mint.clone(),
-            in_amount: signed.in_amount.clone(),
-            out_amount: signed.out_amount.clone(),
+            in_amount: signed.in_amount.clone().unwrap_or_default(),
+            out_amount: signed.out_amount.clone().unwrap_or_default(),
             price_impact: signed.price_impact,
         })
     }
@@ -360,8 +367,8 @@ struct SignedOrder {
     request_id: String,
     signed_base64: String,
     signature: solana_sdk::signature::Signature,
-    in_amount: String,
-    out_amount: String,
+    in_amount: Option<String>,
+    out_amount: Option<String>,
     price_impact: Option<f64>,
     recent_blockhash: solana_sdk::hash::Hash,
 }
@@ -459,8 +466,8 @@ impl SwapExecutor for EdgeExecutor {
                             signature: signed.signature.to_string(),
                             input_mint: order.input_mint.clone(),
                             output_mint: order.output_mint.clone(),
-                            in_amount: signed.in_amount,
-                            out_amount: signed.out_amount,
+                            in_amount: signed.in_amount.unwrap_or_default(),
+                            out_amount: signed.out_amount.unwrap_or_default(),
                             price_impact: signed.price_impact,
                         });
                     }

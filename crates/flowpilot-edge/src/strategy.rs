@@ -437,12 +437,20 @@ impl EdgeStrategy {
     /// Force-close a position via market sell with up to 3 retries.
     /// After 3 failures, marks position as stranded and closes the slot.
     async fn force_close_position(&mut self, pos: &Position, reason: CloseReason) {
-        // Cancel open trigger orders first
+        // Cancel open trigger orders and wait for escrow settlement
+        let mut cancelled_ids = Vec::new();
         for order in &pos.trigger_orders {
-            if order.status == TriggerOrderStatus::Open
-                && let Err(e) = self.trigger.cancel_order(&order.order_id).await
-            {
-                warn!(order = %order.order_id, error = %e, "failed to cancel trigger on force-close");
+            if order.status == TriggerOrderStatus::Open {
+                if let Err(e) = self.trigger.cancel_order(&order.order_id).await {
+                    warn!(order = %order.order_id, error = %e, "failed to cancel trigger on force-close");
+                } else {
+                    cancelled_ids.push(order.order_id.clone());
+                }
+            }
+        }
+        if !cancelled_ids.is_empty() {
+            if let Err(e) = self.trigger.await_cancel_settlement(&cancelled_ids).await {
+                warn!(error = %e, "cancel settlement check failed, proceeding anyway");
             }
         }
 
@@ -1679,9 +1687,17 @@ impl EdgeStrategy {
                 })
                 .unwrap_or_default();
 
+            let mut cancelled = Vec::new();
             for order_id in &orders {
                 if let Err(e) = self.trigger.cancel_order(order_id).await {
                     warn!(order_id, error = %e, "failed to cancel trigger order for software trailing stop");
+                } else {
+                    cancelled.push(order_id.clone());
+                }
+            }
+            if !cancelled.is_empty() {
+                if let Err(e) = self.trigger.await_cancel_settlement(&cancelled).await {
+                    warn!(error = %e, "cancel settlement check failed for trailing stop");
                 }
             }
 
@@ -1788,15 +1804,8 @@ impl EdgeStrategy {
                         if err_str.contains("Insufficient funds") {
                             warn!(
                                 position = %id,
-                                "software trailing stop: tokens in escrow, force-closing"
+                                "software trailing stop: tokens likely in escrow, will retry next tick"
                             );
-                            self.positions
-                                .close_position(&id, CloseReason::TrailingStop);
-                            self.recently_closed
-                                .insert(mint.clone(), Utc::now().timestamp());
-                            if let Err(e) = self.positions.save() {
-                                error!(error = %e, "failed to save after software trailing stop force-close");
-                            }
                         } else {
                             error!(
                                 position = %id,
@@ -1857,9 +1866,17 @@ impl EdgeStrategy {
                 })
                 .unwrap_or_default();
 
+            let mut cancelled = Vec::new();
             for order_id in &orders {
                 if let Err(e) = self.trigger.cancel_order(order_id).await {
                     warn!(order_id, error = %e, "failed to cancel trigger order for hard stop");
+                } else {
+                    cancelled.push(order_id.clone());
+                }
+            }
+            if !cancelled.is_empty() {
+                if let Err(e) = self.trigger.await_cancel_settlement(&cancelled).await {
+                    warn!(error = %e, "cancel settlement check failed for hard stop");
                 }
             }
 
@@ -1970,19 +1987,12 @@ impl EdgeStrategy {
                     Err(e) => {
                         let err_str = e.to_string();
                         if err_str.contains("Insufficient funds") {
-                            // Tokens are likely in trigger order escrow or already sold.
-                            // Force-close the position rather than retrying forever.
+                            // Tokens may still be settling from escrow — retry next tick
                             warn!(
                                 position = %id,
                                 %symbol,
-                                "hard stop: Insufficient funds — tokens likely in escrow, force-closing"
+                                "hard stop: Insufficient funds — escrow may still be settling, will retry next tick"
                             );
-                            self.positions
-                                .close_position(&id, CloseReason::HardStopLoss);
-                            self.last_loss_exit_at = Some(Utc::now().timestamp());
-                            if let Err(e) = self.positions.save() {
-                                error!(error = %e, "failed to save after hard stop force-close");
-                            }
                         } else {
                             error!(
                                 position = %id,
@@ -2079,9 +2089,17 @@ impl EdgeStrategy {
                 })
                 .unwrap_or_default();
 
+            let mut cancelled = Vec::new();
             for order_id in &orders {
                 if let Err(e) = self.trigger.cancel_order(order_id).await {
                     warn!(order_id, error = %e, "failed to cancel trigger for stagnation exit");
+                } else {
+                    cancelled.push(order_id.clone());
+                }
+            }
+            if !cancelled.is_empty() {
+                if let Err(e) = self.trigger.await_cancel_settlement(&cancelled).await {
+                    warn!(error = %e, "cancel settlement check failed for stagnation exit");
                 }
             }
 
@@ -2184,20 +2202,12 @@ impl EdgeStrategy {
                     Err(e) => {
                         let err_str = e.to_string();
                         if err_str.contains("Insufficient funds") {
+                            // Tokens may still be settling from escrow — retry next tick
                             warn!(
                                 position = %id,
                                 %symbol,
-                                "stagnation exit: Insufficient funds — tokens likely in escrow, force-closing"
+                                "stagnation exit: Insufficient funds — escrow may still be settling, will retry next tick"
                             );
-                            self.positions.close_position(&id, CloseReason::Stagnation);
-                            self.recently_closed
-                                .insert(mint.clone(), Utc::now().timestamp());
-                            if pnl_pct < Decimal::ZERO {
-                                self.last_loss_exit_at = Some(Utc::now().timestamp());
-                            }
-                            if let Err(e) = self.positions.save() {
-                                error!(error = %e, "failed to save after stagnation force-close");
-                            }
                         } else {
                             error!(
                                 position = %id,
@@ -2249,9 +2259,17 @@ impl EdgeStrategy {
                 })
                 .unwrap_or_default();
 
+            let mut cancelled = Vec::new();
             for order_id in &orders {
                 if let Err(e) = self.trigger.cancel_order(order_id).await {
                     warn!(order_id, error = %e, "failed to cancel trigger order");
+                } else {
+                    cancelled.push(order_id.clone());
+                }
+            }
+            if !cancelled.is_empty() {
+                if let Err(e) = self.trigger.await_cancel_settlement(&cancelled).await {
+                    warn!(error = %e, "cancel settlement check failed for age-expired exit");
                 }
             }
 
@@ -2353,16 +2371,11 @@ impl EdgeStrategy {
                     Err(e) => {
                         let err_str = e.to_string();
                         if err_str.contains("Insufficient funds") {
+                            // Tokens may still be settling from escrow — retry next tick
                             warn!(
                                 position = %id,
-                                "age-expired: Insufficient funds — tokens likely in escrow, force-closing"
+                                "age-expired: Insufficient funds — escrow may still be settling, will retry next tick"
                             );
-                            self.positions.close_position(&id, CloseReason::AgeExpired);
-                            self.recently_closed
-                                .insert(mint.clone(), Utc::now().timestamp());
-                            if let Err(e) = self.positions.save() {
-                                error!(error = %e, "failed to save after age-expired force-close");
-                            }
                         } else {
                             error!(
                                 position = %id,
