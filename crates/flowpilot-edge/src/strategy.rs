@@ -611,6 +611,27 @@ impl EdgeStrategy {
                     symbol = %signal.symbol,
                     "SMART MONEY IMMEDIATE ENTRY"
                 );
+                // Shield-only safety check before spending capital
+                match self.safety.check_shield_only(&signal.mint).await {
+                    Ok(result) if result.is_safe => {
+                        info!(
+                            mint = &signal.mint[..8.min(signal.mint.len())],
+                            "shield check passed for smart money entry"
+                        );
+                    }
+                    Ok(result) => {
+                        warn!(
+                            mint = &signal.mint[..8.min(signal.mint.len())],
+                            warnings = ?result.shield_warnings,
+                            "smart money entry blocked by shield — caching for scanner confirmation"
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "shield check failed for smart money, skipping");
+                        continue;
+                    }
+                }
                 if let Err(e) = self
                     .scout_and_scale(
                         signal.mint.clone(),
@@ -3035,6 +3056,7 @@ impl EdgeStrategy {
             }
         }
 
+        let is_copy_trade = matches!(source, SignalSource::CopyTrade { .. });
         let scout_usd = {
             let effective = self.positions.effective_budget();
             let dynamic_max = self.positions.dynamic_max_positions();
@@ -3045,11 +3067,17 @@ impl EdgeStrategy {
             let reserve_rem = effective * self.config.deploy_reserve_pct / dec!(100);
             let remaining_usdc = (raw_rem - reserve_rem).max(Decimal::ZERO);
             let per_slot = remaining_usdc / Decimal::from(remaining_slots as u64);
-            if per_slot <= self.config.scout_buy_usd * dec!(1.5) {
+            let base = if per_slot <= self.config.scout_buy_usd * dec!(1.5) {
                 // Per-slot budget too small for meaningful scout/scale split — buy full slot
                 per_slot.max(self.config.min_position_usd)
             } else {
                 (per_slot * dec!(0.10)).max(self.config.scout_buy_usd)
+            };
+            // Copy trades: cap at copy_fixed_amount to limit rug exposure
+            if is_copy_trade {
+                base.min(self.config.copy_fixed_amount_usd)
+            } else {
+                base
             }
         };
 
@@ -3168,7 +3196,12 @@ impl EdgeStrategy {
             let reserve_rem = effective * self.config.deploy_reserve_pct / dec!(100);
             let remaining_usdc = (raw_rem - reserve_rem).max(Decimal::ZERO);
             let per_slot = remaining_usdc / Decimal::from(remaining_slots as u64);
-            let scale_in_usd = self.config.max_position_usd.min(per_slot) - scout_usd;
+            let max_for_source = if is_copy_trade {
+                self.config.copy_fixed_amount_usd
+            } else {
+                self.config.max_position_usd.min(per_slot)
+            };
+            let scale_in_usd = max_for_source - scout_usd;
 
             if scale_in_usd > Decimal::ZERO {
                 let scale_lamports = (scale_in_usd * dec!(1_000_000)).to_u64().unwrap_or(0);
