@@ -213,9 +213,13 @@ async fn main() -> anyhow::Result<()> {
             run_tax_report(&db, year, &method, &output)?;
         }
 
-        Command::Cleanup { config, sell } => {
+        Command::Cleanup {
+            config,
+            sell,
+            force,
+        } => {
             fmt().with_target(false).with_ansi(true).init();
-            run_cleanup(&config, sell).await?;
+            run_cleanup(&config, sell, force).await?;
         }
 
         Command::Reset { strategy, config } => {
@@ -667,7 +671,7 @@ fn run_reset(strategy: StrategyChoice, config_path: &str) -> anyhow::Result<()> 
 }
 
 /// Cancel all open trigger orders and optionally sell recovered tokens.
-async fn run_cleanup(config_path: &str, sell: bool) -> anyhow::Result<()> {
+async fn run_cleanup(config_path: &str, sell: bool, force: bool) -> anyhow::Result<()> {
     let app_config = AppConfig::load(config_path)?;
     let edge_cfg = app_config
         .edge
@@ -684,6 +688,36 @@ async fn run_cleanup(config_path: &str, sell: bool) -> anyhow::Result<()> {
     println!("=== flowpilot cleanup ===");
     println!("Wallet: {}", wallet_pubkey);
 
+    // Load active position mints to skip (unless --force)
+    let active_mints: std::collections::HashSet<String> = if force {
+        std::collections::HashSet::new()
+    } else {
+        let mut pm = flowpilot_edge::EdgePositionManager::new(edge_cfg.clone());
+        match pm.load() {
+            Ok(()) => {
+                let mints: std::collections::HashSet<String> =
+                    pm.open_positions().iter().map(|p| p.mint.clone()).collect();
+                if !mints.is_empty() {
+                    println!(
+                        "Protecting {} active position(s) (use --force to override):",
+                        mints.len()
+                    );
+                    for m in &mints {
+                        println!("  {}", m);
+                    }
+                }
+                mints
+            }
+            Err(e) => {
+                println!(
+                    "Warning: could not load positions ({}), proceeding with full cleanup",
+                    e
+                );
+                std::collections::HashSet::new()
+            }
+        }
+    };
+
     // Phase 1: Cancel all open trigger orders
     let trigger_mgr = flowpilot_edge::EdgeTriggerManager::new(edge_cfg.clone(), keypair.clone());
     let open_orders = trigger_mgr.open_orders_raw().await?;
@@ -695,7 +729,16 @@ async fn run_cleanup(config_path: &str, sell: bool) -> anyhow::Result<()> {
             "Found {} open trigger orders. Cancelling...",
             open_orders.len()
         );
-        for (i, (order_key, _input_mint)) in open_orders.iter().enumerate() {
+        for (i, (order_key, input_mint)) in open_orders.iter().enumerate() {
+            if active_mints.contains(input_mint) {
+                println!(
+                    "  [{}/{}] Skipping {} (active position)",
+                    i + 1,
+                    open_orders.len(),
+                    &order_key[..12]
+                );
+                continue;
+            }
             print!(
                 "  [{}/{}] Cancelling {}... ",
                 i + 1,
@@ -783,6 +826,14 @@ async fn run_cleanup(config_path: &str, sell: bool) -> anyhow::Result<()> {
     let mut total_usdc_recovered = 0f64;
 
     for (mint, raw_amount, ui_amount) in &all_tokens {
+        if active_mints.contains(mint) {
+            println!(
+                "  Skipping {} of {} (active position)",
+                ui_amount,
+                &mint[..12.min(mint.len())]
+            );
+            continue;
+        }
         print!(
             "  Selling {} of {}... ",
             ui_amount,

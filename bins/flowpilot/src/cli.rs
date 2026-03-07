@@ -121,6 +121,10 @@ pub enum Command {
         /// Sell recovered tokens for USDC (default: just cancel orders)
         #[arg(long)]
         sell: bool,
+
+        /// Force cleanup even for mints with active positions
+        #[arg(long)]
+        force: bool,
     },
 
     /// Reset strategy state (clear positions and start fresh)
