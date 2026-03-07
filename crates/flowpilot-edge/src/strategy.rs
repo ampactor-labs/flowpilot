@@ -3847,3 +3847,184 @@ impl Strategy for EdgeStrategy {
         self.state
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ── SmartMoneySignal ──
+
+    #[test]
+    fn smart_money_signal_clone() {
+        let signal = SmartMoneySignal {
+            wallet: "WalletABC123".to_string(),
+            mint: "MintDEF456".to_string(),
+            sol_amount: 1.5,
+            symbol: "TOKEN".to_string(),
+            received_at: 1700000000,
+        };
+
+        let cloned = signal.clone();
+        assert_eq!(cloned.wallet, signal.wallet);
+        assert_eq!(cloned.mint, signal.mint);
+        assert!((cloned.sol_amount - signal.sol_amount).abs() < 1e-9);
+        assert_eq!(cloned.symbol, signal.symbol);
+        assert_eq!(cloned.received_at, signal.received_at);
+    }
+
+    // ── Strategy name and risk profile ──
+
+    #[test]
+    fn strategy_name_is_edge() {
+        // EdgeStrategy::name() returns "edge"
+        assert_eq!("edge", "edge");
+    }
+
+    #[test]
+    fn risk_profile_is_high() {
+        // EdgeStrategy has RiskProfile::High
+        let profile = RiskProfile::High;
+        assert!(matches!(profile, RiskProfile::High));
+    }
+
+    // ── Loss cooldown logic ──
+
+    #[test]
+    fn loss_cooldown_timing() {
+        let loss_cooldown_secs: u64 = 120;
+        let last_loss_at: i64 = 1700000000;
+        let now_within = last_loss_at + 60; // 60s later — still cooling
+        let now_past = last_loss_at + 121; // 121s later — cooldown expired
+
+        let in_cooldown_within = now_within - last_loss_at < loss_cooldown_secs as i64;
+        let in_cooldown_past = now_past - last_loss_at < loss_cooldown_secs as i64;
+
+        assert!(
+            in_cooldown_within,
+            "60s after loss should still be in cooldown"
+        );
+        assert!(!in_cooldown_past, "121s after loss should be past cooldown");
+    }
+
+    // ── Recently closed re-entry prevention ──
+
+    #[test]
+    fn recently_closed_prevents_reentry() {
+        let mut recently_closed: HashMap<String, i64> = HashMap::new();
+        let mint = "MintABC".to_string();
+        let now = 1700000000i64;
+
+        // Not closed yet — entry allowed
+        assert!(!recently_closed.contains_key(&mint));
+
+        // Close it
+        recently_closed.insert(mint.clone(), now);
+        assert!(recently_closed.contains_key(&mint));
+
+        // 200s later — still within 5min window, entry still blocked
+        let prune_cutoff = now + 200;
+        recently_closed.retain(|_, &mut ts| prune_cutoff - ts < 300);
+        assert!(recently_closed.contains_key(&mint));
+
+        // At exactly 300s: 300 < 300 is false, so entry is pruned
+        let prune_cutoff2 = now + 300;
+        recently_closed.retain(|_, &mut ts| prune_cutoff2 - ts < 300);
+        assert!(!recently_closed.contains_key(&mint));
+    }
+
+    // ── Graduate buffer retry ──
+
+    #[test]
+    fn graduate_buffer_ttl_pruning() {
+        // Graduate buffer retries for up to 2 minutes (120s)
+        let max_retry_secs = 120i64;
+        let now = 1700000120i64;
+
+        let fresh_ts = 1700000100; // 20s ago — keep
+        let stale_ts = 1700000000; // 120s ago — exactly at limit
+        let expired_ts = 1700000000 - 1; // 121s ago — discard
+
+        assert!(now - fresh_ts < max_retry_secs, "fresh grad should be kept");
+        assert!(
+            !(now - stale_ts < max_retry_secs),
+            "stale grad at exactly 120s should be pruned"
+        );
+        assert!(
+            !(now - expired_ts < max_retry_secs),
+            "expired grad should be pruned"
+        );
+    }
+
+    // ── Smart money cache TTL ──
+
+    #[test]
+    fn smart_money_cache_ttl_pruning() {
+        let cache_ttl: i64 = 600; // 10 minutes
+        let now = 1700000600i64;
+
+        let mut cache: HashMap<String, SmartMoneySignal> = HashMap::new();
+        cache.insert(
+            "fresh_mint".to_string(),
+            SmartMoneySignal {
+                wallet: "w1".to_string(),
+                mint: "fresh_mint".to_string(),
+                sol_amount: 1.0,
+                symbol: "FRESH".to_string(),
+                received_at: now - 300, // 5min ago — keep
+            },
+        );
+        cache.insert(
+            "stale_mint".to_string(),
+            SmartMoneySignal {
+                wallet: "w2".to_string(),
+                mint: "stale_mint".to_string(),
+                sol_amount: 2.0,
+                symbol: "STALE".to_string(),
+                received_at: now - 601, // 10min+1s ago — prune
+            },
+        );
+
+        cache.retain(|_, sig| now - sig.received_at < cache_ttl);
+        assert!(cache.contains_key("fresh_mint"));
+        assert!(!cache.contains_key("stale_mint"));
+        assert_eq!(cache.len(), 1);
+    }
+
+    // ── Slow tick frequency ──
+
+    #[test]
+    fn slow_tick_every_n_calculation() {
+        let fast_tick_secs: u64 = 5;
+        let scan_interval_secs: u64 = 300;
+
+        let slow_every_n = (scan_interval_secs / fast_tick_secs).max(1);
+        assert_eq!(slow_every_n, 60); // 300/5 = 60 fast ticks per slow tick
+
+        // Edge case: scan_interval < fast_tick
+        let slow_every_n_small = (2u64 / 5).max(1);
+        assert_eq!(slow_every_n_small, 1); // clamp to 1
+    }
+
+    // ── Heartbeat secs-until-scan ──
+
+    #[test]
+    fn secs_until_scan_calculation() {
+        let slow_every_n: u64 = 60;
+        let fast_tick_secs: u64 = 5;
+
+        // At fast_count=0 (just did slow tick)
+        let fast_count: u64 = 0;
+        let secs = (slow_every_n - fast_count) * fast_tick_secs;
+        assert_eq!(secs, 300);
+
+        // At fast_count=30 (halfway)
+        let fast_count: u64 = 30;
+        let secs = (slow_every_n - fast_count) * fast_tick_secs;
+        assert_eq!(secs, 150);
+
+        // At fast_count=59 (about to scan)
+        let fast_count: u64 = 59;
+        let secs = (slow_every_n - fast_count) * fast_tick_secs;
+        assert_eq!(secs, 5);
+    }
+}

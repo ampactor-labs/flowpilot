@@ -625,3 +625,185 @@ impl TriggerManager for EdgeTriggerManager {
             .await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_order_response_deserialize_success() {
+        let json = r#"{
+            "order": "ORDER_KEY_123",
+            "transaction": "dHhfYmFzZTY0",
+            "requestId": "req-abc",
+            "success": true
+        }"#;
+        let resp: CreateOrderResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(resp.order.as_deref(), Some("ORDER_KEY_123"));
+        assert_eq!(resp.transaction.as_deref(), Some("dHhfYmFzZTY0"));
+        assert_eq!(resp.request_id.as_deref(), Some("req-abc"));
+        assert_eq!(resp.success, Some(true));
+        assert!(resp.error.is_none());
+        assert!(resp.code.is_none());
+    }
+
+    #[test]
+    fn create_order_response_deserialize_error() {
+        let json = r#"{
+            "success": false,
+            "code": 3012,
+            "message": "Insufficient funds",
+            "error": "not enough tokens"
+        }"#;
+        let resp: CreateOrderResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(resp.success, Some(false));
+        assert_eq!(resp.code, Some(3012));
+        assert_eq!(resp.message.as_deref(), Some("Insufficient funds"));
+        assert!(resp.order.is_none());
+        assert!(resp.transaction.is_none());
+    }
+
+    #[test]
+    fn execute_response_deserialize_success() {
+        let json = r#"{
+            "status": "Success",
+            "signature": "5xSig..."
+        }"#;
+        let resp: ExecuteResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(resp.status.as_deref(), Some("Success"));
+        assert_eq!(resp.signature.as_deref(), Some("5xSig..."));
+        assert!(resp.error.is_none());
+    }
+
+    #[test]
+    fn execute_response_deserialize_failure() {
+        let json = r#"{
+            "status": "Failed",
+            "error": "Transaction simulation failed"
+        }"#;
+        let resp: ExecuteResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(resp.status.as_deref(), Some("Failed"));
+        assert_eq!(resp.error.as_deref(), Some("Transaction simulation failed"));
+        assert!(resp.signature.is_none());
+    }
+
+    #[test]
+    fn cancel_order_response_deserialize() {
+        let json = r#"{
+            "transaction": "dHhfY2FuY2Vs",
+            "requestId": "cancel-req-1"
+        }"#;
+        let resp: CancelOrderResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(resp.transaction.as_deref(), Some("dHhfY2FuY2Vs"));
+        assert_eq!(resp.request_id.as_deref(), Some("cancel-req-1"));
+        assert!(resp.error.is_none());
+        assert!(resp.message.is_none());
+    }
+
+    #[test]
+    fn get_orders_response_deserialize() {
+        let json = r#"{
+            "orders": [{
+                "orderKey": "ORD-1",
+                "inputMint": "MINT_A",
+                "outputMint": "USDC_MINT",
+                "makingAmount": "1000000000",
+                "takingAmount": "5000000",
+                "status": "open"
+            }],
+            "totalPages": 1,
+            "page": 1
+        }"#;
+        let resp: GetOrdersResponse = serde_json::from_str(json).unwrap();
+        assert_eq!(resp.orders.len(), 1);
+        assert_eq!(resp.orders[0].order_key, "ORD-1");
+        assert_eq!(resp.orders[0].input_mint, "MINT_A");
+        assert_eq!(resp.orders[0].making_amount, "1000000000");
+        assert_eq!(resp.orders[0].taking_amount, "5000000");
+        assert_eq!(resp.orders[0].status, "open");
+    }
+
+    #[test]
+    fn get_orders_response_empty() {
+        let json = r#"{"orders": []}"#;
+        let resp: GetOrdersResponse = serde_json::from_str(json).unwrap();
+        assert!(resp.orders.is_empty());
+        assert!(resp.total_pages.is_none());
+    }
+
+    #[test]
+    fn graduated_exit_tier_amounts() {
+        // Reproduce the tier amount calculation from place_graduated_exits
+        let remaining_tokens = dec!(1000.0);
+        let token_decimals: u8 = 9;
+        let raw_total = remaining_tokens * Decimal::from(10u64.pow(token_decimals as u32));
+
+        let tier1_amount = (raw_total * dec!(33) / dec!(100)).to_u64().unwrap_or(0);
+        let tier2_amount = (raw_total * dec!(33) / dec!(100)).to_u64().unwrap_or(0);
+        let tier3_amount = (raw_total - Decimal::from(tier1_amount) - Decimal::from(tier2_amount))
+            .to_u64()
+            .unwrap_or(0);
+
+        // Total should equal raw_total
+        assert_eq!(
+            tier1_amount + tier2_amount + tier3_amount,
+            raw_total.to_u64().unwrap()
+        );
+        // Tier1 and Tier2 are each 33%
+        assert_eq!(tier1_amount, 330_000_000_000);
+        assert_eq!(tier2_amount, 330_000_000_000);
+        // Tier3 gets the remainder (34%)
+        assert_eq!(tier3_amount, 340_000_000_000);
+    }
+
+    #[test]
+    fn graduated_exit_tier_prices() {
+        let entry_price = dec!(0.001);
+        let tp1_pct = dec!(50);
+        let tp2_pct = dec!(100);
+        let tp3_pct = dec!(200);
+
+        let tier1_price = entry_price * (dec!(1) + tp1_pct / dec!(100));
+        let tier2_price = entry_price * (dec!(1) + tp2_pct / dec!(100));
+        let tier3_price = entry_price * (dec!(1) + tp3_pct / dec!(100));
+
+        assert_eq!(tier1_price, dec!(0.0015)); // +50%
+        assert_eq!(tier2_price, dec!(0.002)); // +100%
+        assert_eq!(tier3_price, dec!(0.003)); // +200%
+    }
+
+    #[test]
+    fn take_profit_taking_amount_calculation() {
+        // Reproduce the taking_amount calc from place_take_profit
+        let amount: u64 = 1_000_000_000; // 1 token with 9 decimals
+        let token_decimals: u8 = 9;
+        let target_price = dec!(1.50);
+
+        let human_tokens = Decimal::from(amount) / Decimal::from(10u64.pow(token_decimals as u32));
+        assert_eq!(human_tokens, dec!(1));
+
+        let taking_amount = (human_tokens * target_price * Decimal::from(1_000_000u64))
+            .to_u64()
+            .unwrap_or(0);
+        // 1 token * $1.50 * 1_000_000 (USDC decimals) = 1_500_000
+        assert_eq!(taking_amount, 1_500_000);
+    }
+
+    #[test]
+    fn take_profit_zero_amount_rejected() {
+        // Tiny positions can compute zero taking_amount
+        let amount: u64 = 1; // 1 raw unit = 0.000000001 tokens
+        let token_decimals: u8 = 9;
+        let target_price = dec!(0.0001);
+
+        let human_tokens = Decimal::from(amount) / Decimal::from(10u64.pow(token_decimals as u32));
+        let taking_amount = (human_tokens * target_price * Decimal::from(1_000_000u64))
+            .to_u64()
+            .unwrap_or(0);
+
+        assert_eq!(
+            taking_amount, 0,
+            "tiny positions should produce zero taking_amount"
+        );
+    }
+}

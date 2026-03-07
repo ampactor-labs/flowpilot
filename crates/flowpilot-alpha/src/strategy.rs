@@ -464,3 +464,183 @@ impl Strategy for AlphaStrategy {
         self.state
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AlphaConfig;
+    use crate::positions::PositionManager;
+    use crate::types::{MockSafetyGate, MockSwapExecutor, MockTokenScanner};
+    use rust_decimal_macros::dec;
+
+    /// Stub RiskGate that always approves orders.
+    struct StubRiskGate;
+
+    #[async_trait]
+    impl RiskGate for StubRiskGate {
+        async fn check_order(&self, _order: &NewOrder, _portfolio: &Portfolio) -> RiskDecision {
+            RiskDecision::Approved
+        }
+        async fn check_drawdown(&self, _portfolio: &Portfolio) -> RiskDecision {
+            RiskDecision::Approved
+        }
+        fn record_trade(&mut self, _trade: &Trade) {}
+        fn is_circuit_breaker_active(&self) -> bool {
+            false
+        }
+        fn reset_daily(&mut self) {}
+    }
+
+    fn test_config() -> AlphaConfig {
+        AlphaConfig {
+            enabled: true,
+            scan_interval_secs: 300,
+            max_positions: 4,
+            position_size_usd: dec!(5.00),
+            seed_budget_usd: dec!(20.00),
+            min_liquidity_usd: 10_000.0,
+            min_volume_24h: 5_000.0,
+            min_price_change_1h: 2.0,
+            max_risk_score: 30,
+            trailing_stop_pct: dec!(15),
+            take_profit_pct: dec!(100),
+            max_position_age_hours: 48,
+            tokensafe_url: "http://localhost:3000".into(),
+            jupiter_api_key: None,
+            data_dir: "data".into(),
+            tokensafe_enabled: true,
+        }
+    }
+
+    fn make_strategy(config: AlphaConfig) -> AlphaStrategy {
+        let positions = PositionManager::new(config.clone());
+        let risk_gate: Arc<RwLock<dyn RiskGate>> = Arc::new(RwLock::new(StubRiskGate));
+        AlphaStrategy::new(
+            config,
+            Box::new(MockTokenScanner::new()),
+            Box::new(MockSafetyGate::new()),
+            Box::new(MockSwapExecutor::new()),
+            positions,
+            risk_gate,
+        )
+    }
+
+    // ── build_portfolio — no positions ─────────────────────────────────
+
+    #[test]
+    fn build_portfolio_empty() {
+        let config = test_config();
+        let strategy = make_strategy(config.clone());
+        let portfolio = strategy.build_portfolio();
+
+        // No positions: total_value = available_budget (20) + 0 current_value
+        assert_eq!(portfolio.total_value_usd, config.seed_budget_usd);
+        assert_eq!(portfolio.current_drawdown_pct, Decimal::ZERO);
+    }
+
+    // ── build_portfolio — with positions at entry price ────────────────
+
+    #[test]
+    fn build_portfolio_with_positions_no_drawdown() {
+        let config = test_config();
+        let mut strategy = make_strategy(config.clone());
+
+        // Open a position: $5 invested, 5 tokens at $1.00
+        strategy.positions.open_position(
+            "MINT_A".to_string(),
+            "AAA".to_string(),
+            dec!(1.00),
+            dec!(5.00),
+            dec!(5.0),
+            9,
+        );
+
+        let portfolio = strategy.build_portfolio();
+
+        // available_budget = 20 - 5 = 15
+        // current_value = 5.0 tokens * $1.00 = $5.00
+        // total_value = 15 + 5 = 20
+        assert_eq!(portfolio.total_value_usd, dec!(20.00));
+        // invested = 5.00, current_value = 5.00, drawdown = 0
+        assert_eq!(portfolio.current_drawdown_pct, Decimal::ZERO);
+    }
+
+    // ── build_portfolio — with drawdown ───────────────────────────────
+
+    #[test]
+    fn build_portfolio_with_drawdown() {
+        let config = test_config();
+        let mut strategy = make_strategy(config);
+
+        // Open position: $5 invested, 5 tokens at $1.00
+        strategy.positions.open_position(
+            "MINT_A".to_string(),
+            "AAA".to_string(),
+            dec!(1.00),
+            dec!(5.00),
+            dec!(5.0),
+            9,
+        );
+
+        // Price drops to $0.80 — 20% drawdown on invested capital
+        strategy.positions.update_price("MINT_A", dec!(0.80));
+
+        let portfolio = strategy.build_portfolio();
+
+        // available_budget = 20 - 5 = 15
+        // current_value = 5.0 * 0.80 = 4.00
+        // total_value = 15 + 4 = 19
+        assert_eq!(portfolio.total_value_usd, dec!(19.00));
+        // drawdown = (invested - current_value) / invested * 100
+        // = (5.00 - 4.00) / 5.00 * 100 = 20
+        assert_eq!(portfolio.current_drawdown_pct, dec!(20));
+    }
+
+    // ── build_portfolio — gain means no drawdown ──────────────────────
+
+    #[test]
+    fn build_portfolio_gain_no_drawdown() {
+        let config = test_config();
+        let mut strategy = make_strategy(config);
+
+        strategy.positions.open_position(
+            "MINT_A".to_string(),
+            "AAA".to_string(),
+            dec!(1.00),
+            dec!(5.00),
+            dec!(5.0),
+            9,
+        );
+
+        // Price goes up to $1.50 — a gain, not a drawdown
+        strategy.positions.update_price("MINT_A", dec!(1.50));
+
+        let portfolio = strategy.build_portfolio();
+
+        // current_value = 5.0 * 1.50 = 7.50
+        // invested = 5.00, current_value > invested → raw drawdown negative → clamped to 0
+        assert_eq!(portfolio.current_drawdown_pct, Decimal::ZERO);
+        // total_value = 15 (budget) + 7.50 = 22.50
+        assert_eq!(portfolio.total_value_usd, dec!(22.50));
+    }
+
+    // ── Strategy trait basics ─────────────────────────────────────────
+
+    #[test]
+    fn strategy_name() {
+        let strategy = make_strategy(test_config());
+        assert_eq!(strategy.name(), "alpha");
+    }
+
+    #[test]
+    fn strategy_risk_profile() {
+        let strategy = make_strategy(test_config());
+        assert_eq!(strategy.risk_profile(), RiskProfile::High);
+    }
+
+    #[test]
+    fn strategy_initial_state() {
+        let strategy = make_strategy(test_config());
+        assert_eq!(strategy.current_state(), StrategyState::Initializing);
+    }
+}

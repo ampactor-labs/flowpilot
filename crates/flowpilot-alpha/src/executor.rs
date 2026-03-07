@@ -257,3 +257,151 @@ impl SwapExecutor for JupiterUltraExecutor {
             .ok_or_else(|| anyhow::anyhow!("usd_price is null for mint {}", mint))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AlphaConfig;
+    use rust_decimal_macros::dec;
+    use solana_sdk::signer::keypair::Keypair;
+
+    fn test_config(api_key: Option<String>) -> AlphaConfig {
+        AlphaConfig {
+            enabled: true,
+            scan_interval_secs: 300,
+            max_positions: 4,
+            position_size_usd: dec!(5.00),
+            seed_budget_usd: dec!(20.00),
+            min_liquidity_usd: 10_000.0,
+            min_volume_24h: 5_000.0,
+            min_price_change_1h: 2.0,
+            max_risk_score: 30,
+            trailing_stop_pct: dec!(15),
+            take_profit_pct: dec!(100),
+            max_position_age_hours: 48,
+            tokensafe_url: "http://localhost:3000".into(),
+            jupiter_api_key: api_key,
+            data_dir: "data".into(),
+            tokensafe_enabled: true,
+        }
+    }
+
+    fn make_executor(api_key: Option<String>) -> JupiterUltraExecutor {
+        let wallet = Arc::new(Keypair::new());
+        JupiterUltraExecutor::new(test_config(api_key), wallet)
+    }
+
+    // ── jupiter_base_url ──────────────────────────────────────────────
+
+    #[test]
+    fn base_url_without_api_key() {
+        let executor = make_executor(None);
+        assert_eq!(executor.jupiter_base_url(), "https://lite-api.jup.ag");
+    }
+
+    #[test]
+    fn base_url_with_api_key() {
+        let executor = make_executor(Some("test-key-123".to_string()));
+        assert_eq!(executor.jupiter_base_url(), "https://api.jup.ag");
+    }
+
+    // ── OrderResponse deserialization ─────────────────────────────────
+
+    #[test]
+    fn order_response_success_deser() {
+        let json = r#"{
+            "requestId": "req-abc-123",
+            "transaction": "dHhfYmFzZTY0X2RhdGE=",
+            "inAmount": "5000000",
+            "outAmount": "1234567890",
+            "priceImpact": 0.12,
+            "errorCode": null,
+            "errorMessage": null
+        }"#;
+
+        let resp: OrderResponse = serde_json::from_str(json).expect("deser failed");
+        assert_eq!(resp.request_id, "req-abc-123");
+        assert_eq!(resp.transaction, Some("dHhfYmFzZTY0X2RhdGE=".to_string()));
+        assert_eq!(resp.in_amount, "5000000");
+        assert_eq!(resp.out_amount, "1234567890");
+        assert_eq!(resp.price_impact, Some(0.12));
+        assert!(resp.error_code.is_none());
+        assert!(resp.error_message.is_none());
+    }
+
+    #[test]
+    fn order_response_error_deser() {
+        let json = r#"{
+            "requestId": "req-err",
+            "transaction": null,
+            "inAmount": "0",
+            "outAmount": "0",
+            "priceImpact": null,
+            "errorCode": 1,
+            "errorMessage": "Insufficient funds"
+        }"#;
+
+        let resp: OrderResponse = serde_json::from_str(json).expect("deser failed");
+        assert!(resp.transaction.is_none());
+        assert!(resp.error_code.is_some());
+        assert_eq!(resp.error_message, Some("Insufficient funds".to_string()));
+    }
+
+    // ── ExecuteResponse deserialization ────────────────────────────────
+
+    #[test]
+    fn execute_response_success_deser() {
+        let json = r#"{
+            "status": "Success",
+            "signature": "5K7x...abc"
+        }"#;
+
+        let resp: ExecuteResponse = serde_json::from_str(json).expect("deser failed");
+        assert_eq!(resp.status, "Success");
+        assert_eq!(resp.signature, Some("5K7x...abc".to_string()));
+    }
+
+    #[test]
+    fn execute_response_failure_deser() {
+        let json = r#"{
+            "status": "Failed",
+            "signature": null
+        }"#;
+
+        let resp: ExecuteResponse = serde_json::from_str(json).expect("deser failed");
+        assert_eq!(resp.status, "Failed");
+        assert!(resp.signature.is_none());
+    }
+
+    // ── PriceEntry deserialization ────────────────────────────────────
+
+    #[test]
+    fn price_entry_with_price() {
+        let json = r#"{"usdPrice": 1.23}"#;
+        let entry: PriceEntry = serde_json::from_str(json).expect("deser failed");
+        assert_eq!(entry.usd_price, Some(1.23));
+    }
+
+    #[test]
+    fn price_entry_null_price() {
+        let json = r#"{"usdPrice": null}"#;
+        let entry: PriceEntry = serde_json::from_str(json).expect("deser failed");
+        assert!(entry.usd_price.is_none());
+    }
+
+    // ── ExecuteRequest serialization ──────────────────────────────────
+
+    #[test]
+    fn execute_request_serializes_camel_case() {
+        let req = ExecuteRequest {
+            signed_transaction: "base64data".to_string(),
+            request_id: "req-123".to_string(),
+        };
+        let json = serde_json::to_string(&req).expect("serialize failed");
+        assert!(json.contains("signedTransaction"));
+        assert!(json.contains("requestId"));
+        // Must NOT contain snake_case keys
+        assert!(!json.contains("signed_transaction"));
+        assert!(!json.contains("request_id"));
+    }
+}

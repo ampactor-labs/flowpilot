@@ -680,3 +680,244 @@ impl TokenScanner for EdgeScanner {
         Ok(candidates)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::SignalSource;
+
+    fn make_config() -> EdgeConfig {
+        EdgeConfig {
+            enabled: true,
+            scan_interval_secs: 300,
+            fast_tick_secs: 15,
+            telegram_summary_interval_ticks: 20,
+            max_positions: 4,
+            seed_budget_usd: rust_decimal_macros::dec!(100),
+            compound_profits: true,
+            min_position_usd: rust_decimal_macros::dec!(5),
+            max_position_usd: rust_decimal_macros::dec!(500),
+            wallet_discovery_enabled: false,
+            wallet_discovery_top_n: 10,
+            wallet_discovery_refresh_hours: 4,
+            max_position_liquidity_pct: 2.0,
+            target_position_usd: rust_decimal::Decimal::ZERO,
+            min_positions: 2,
+            max_positions_cap: 20,
+            min_exit_order_usd: rust_decimal_macros::dec!(5),
+            min_signal_score: 0.3,
+            min_liquidity_usd: 10_000.0,
+            min_volume_24h: 5_000.0,
+            min_price_change_1h: 2.0,
+            max_risk_score: 30,
+            trailing_stop_pct: rust_decimal_macros::dec!(15),
+            pumpfun_trailing_stop_pct: rust_decimal_macros::dec!(20),
+            take_profit_tier1_pct: rust_decimal_macros::dec!(50),
+            take_profit_tier2_pct: rust_decimal_macros::dec!(100),
+            take_profit_tier3_pct: rust_decimal_macros::dec!(200),
+            max_position_age_hours: 48,
+            hard_stop_loss_pct: rust_decimal_macros::dec!(20),
+            daily_summary_hour_utc: 0,
+            circuit_breaker_pct: rust_decimal_macros::dec!(20),
+            slippage_entry_bps: 100,
+            slippage_exit_bps: 200,
+            slippage_emergency_bps: 500,
+            copy_trade_enabled: false,
+            copy_wallets: vec![],
+            copy_fixed_amount_usd: rust_decimal_macros::dec!(10),
+            min_token_age_hours: 1.0,
+            min_sol_reserve: 0.01,
+            gas_topup_enabled: false,
+            est_sol_per_trade: 0.005,
+            gas_topup_runway_trades: 5,
+            paper_mode: true,
+            jupiter_api_key: None,
+            helius_api_key: None,
+            data_dir: "/tmp/test-scanner".to_string(),
+            jito_enabled: false,
+            jito_tip_lamports: 100_000,
+            jito_max_retries: 3,
+            scout_buy_usd: rust_decimal_macros::dec!(2),
+            dev_intel_enabled: false,
+            holder_intel_enabled: false,
+            max_creator_deploys_24h: 5,
+            max_top1_holder_pct: 30.0,
+            stagnation_exit_after_mins: 120,
+            stagnation_exit_threshold_pct: rust_decimal_macros::dec!(5),
+            deploy_reserve_pct: rust_decimal_macros::dec!(25),
+            max_entries_per_scan: 2,
+            loss_cooldown_secs: 120,
+            est_round_trip_fee_usd: rust_decimal_macros::dec!(0.90),
+            smart_money_confirmation_multiplier: 1.5,
+            smart_money_cache_ttl_secs: 600,
+            wallet_discovery_timeframe: 7,
+            wallet_min_win_rate: 0.50,
+            solana_tracker_api_key: None,
+            moralis_api_key: None,
+            curve_trading_enabled: false,
+            curve_scout_buy_sol: 0.005,
+            curve_scale_in_sol: 0.03,
+            curve_min_velocity_sol_5m: 0.5,
+            curve_min_unique_buyers: 3,
+            curve_max_tracked_tokens: 50,
+            curve_tracking_window_secs: 300,
+            curve_min_bonding_pct: 30.0,
+            curve_max_bonding_pct: 70.0,
+            dump_detect_enabled: true,
+            dump_sell_threshold_pct: 5.0,
+            dump_pattern_window_secs: 60,
+            max_bundler_pct: 30.0,
+            copy_trade_poll_interval_secs: 60,
+            copy_trade_max_wallets_per_cycle: 5,
+        }
+    }
+
+    fn make_jupiter_token(id: &str, symbol: &str) -> JupiterToken {
+        JupiterToken {
+            id: id.to_string(),
+            name: format!("{symbol} Token"),
+            symbol: symbol.to_string(),
+            usd_price: Some(1.23),
+            liquidity: Some(50_000.0),
+            fdv: Some(1_000_000.0),
+            mcap: Some(800_000.0),
+            organic_score: Some(75.0),
+            holder_count: Some(500),
+            decimals: Some(9),
+            audit: Some(JupiterAudit {
+                mint_authority_disabled: Some(true),
+                freeze_authority_disabled: Some(true),
+            }),
+            stats_5m: Some(JupiterStats {
+                price_change: Some(2.5),
+                buy_volume: Some(10_000.0),
+                sell_volume: Some(5_000.0),
+            }),
+            stats_1h: Some(JupiterStats {
+                price_change: Some(8.0),
+                buy_volume: Some(80_000.0),
+                sell_volume: Some(40_000.0),
+            }),
+            stats_6h: None,
+            stats_24h: Some(JupiterStats {
+                price_change: Some(25.0),
+                buy_volume: Some(300_000.0),
+                sell_volume: Some(200_000.0),
+            }),
+        }
+    }
+
+    #[test]
+    fn jupiter_to_candidate_maps_all_fields() {
+        let scanner = EdgeScanner::new(make_config());
+        let token = make_jupiter_token("MINT123", "TKN");
+        let now = 1700000000;
+
+        let candidate =
+            scanner.jupiter_to_candidate(&token, SignalSource::JupiterOrganicScore, now);
+
+        assert_eq!(candidate.mint, "MINT123");
+        assert_eq!(candidate.symbol, "TKN");
+        assert_eq!(candidate.name, "TKN Token");
+        assert!((candidate.price_usd - 1.23).abs() < 1e-9);
+        assert!((candidate.liquidity_usd - 50_000.0).abs() < 1e-9);
+        assert_eq!(candidate.market_cap, Some(800_000.0)); // mcap preferred over fdv
+        assert_eq!(candidate.organic_score, Some(75.0));
+        assert_eq!(candidate.holder_count, Some(500));
+        assert_eq!(candidate.decimals, 9);
+        assert_eq!(candidate.audit_mint_disabled, Some(true));
+        assert_eq!(candidate.audit_freeze_disabled, Some(true));
+        assert_eq!(candidate.discovered_at, now);
+        assert_eq!(candidate.source, SignalSource::JupiterOrganicScore);
+    }
+
+    #[test]
+    fn jupiter_to_candidate_volume_24h_sums_buy_and_sell() {
+        let scanner = EdgeScanner::new(make_config());
+        let token = make_jupiter_token("MINT1", "A");
+        let now = 0;
+
+        let candidate = scanner.jupiter_to_candidate(&token, SignalSource::JupiterTopTraded, now);
+
+        // buy_volume=300_000 + sell_volume=200_000 = 500_000
+        assert!((candidate.volume_24h - 500_000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn jupiter_to_candidate_buy_pressure_ratio() {
+        let scanner = EdgeScanner::new(make_config());
+        let token = make_jupiter_token("MINT1", "A");
+        let now = 0;
+
+        let candidate =
+            scanner.jupiter_to_candidate(&token, SignalSource::JupiterOrganicScore, now);
+
+        // 1h buy_volume=80_000, sell_volume=40_000, total=120_000
+        // buy_pressure = 80_000/120_000 = 0.6667
+        let bp = candidate.buy_pressure_1h.unwrap();
+        assert!(
+            (bp - 0.6667).abs() < 0.001,
+            "buy pressure should be ~0.667, got {bp}"
+        );
+    }
+
+    #[test]
+    fn jupiter_to_candidate_missing_stats_defaults() {
+        let scanner = EdgeScanner::new(make_config());
+        let token = JupiterToken {
+            id: "BARE".to_string(),
+            name: String::new(),
+            symbol: "BARE".to_string(),
+            usd_price: None,
+            liquidity: None,
+            fdv: None,
+            mcap: None,
+            organic_score: None,
+            holder_count: None,
+            decimals: None,
+            audit: None,
+            stats_5m: None,
+            stats_1h: None,
+            stats_6h: None,
+            stats_24h: None,
+        };
+
+        let candidate = scanner.jupiter_to_candidate(&token, SignalSource::JupiterRecent, 0);
+
+        assert_eq!(candidate.price_usd, 0.0);
+        assert_eq!(candidate.liquidity_usd, 0.0);
+        assert_eq!(candidate.volume_24h, 0.0);
+        assert_eq!(candidate.price_change_5m, 0.0);
+        assert_eq!(candidate.price_change_1h, 0.0);
+        assert_eq!(candidate.price_change_24h, 0.0);
+        assert!(candidate.buy_pressure_1h.is_none());
+        assert!(candidate.organic_score.is_none());
+        assert_eq!(candidate.decimals, 9); // default
+        assert!(candidate.market_cap.is_none());
+    }
+
+    #[test]
+    fn jupiter_to_candidate_fdv_fallback_when_no_mcap() {
+        let scanner = EdgeScanner::new(make_config());
+        let mut token = make_jupiter_token("MINT1", "A");
+        token.mcap = None;
+        token.fdv = Some(2_000_000.0);
+
+        let candidate = scanner.jupiter_to_candidate(&token, SignalSource::JupiterRecent, 0);
+
+        assert_eq!(candidate.market_cap, Some(2_000_000.0));
+    }
+
+    #[test]
+    fn jupiter_base_url_with_and_without_api_key() {
+        let mut config = make_config();
+        config.jupiter_api_key = None;
+        let scanner = EdgeScanner::new(config);
+        assert_eq!(scanner.jupiter_base_url(), "https://lite-api.jup.ag");
+
+        let mut config2 = make_config();
+        config2.jupiter_api_key = Some("test-key".to_string());
+        let scanner2 = EdgeScanner::new(config2);
+        assert_eq!(scanner2.jupiter_base_url(), "https://api.jup.ag");
+    }
+}

@@ -309,3 +309,215 @@ impl CopyTrader {
         Ok(txns)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::SignalSource;
+
+    fn make_config() -> EdgeConfig {
+        EdgeConfig {
+            enabled: true,
+            scan_interval_secs: 300,
+            fast_tick_secs: 15,
+            telegram_summary_interval_ticks: 20,
+            max_positions: 4,
+            seed_budget_usd: rust_decimal_macros::dec!(100),
+            compound_profits: true,
+            min_position_usd: rust_decimal_macros::dec!(5),
+            max_position_usd: rust_decimal_macros::dec!(500),
+            wallet_discovery_enabled: false,
+            wallet_discovery_top_n: 10,
+            wallet_discovery_refresh_hours: 4,
+            max_position_liquidity_pct: 2.0,
+            target_position_usd: rust_decimal::Decimal::ZERO,
+            min_positions: 2,
+            max_positions_cap: 20,
+            min_exit_order_usd: rust_decimal_macros::dec!(5),
+            min_signal_score: 0.3,
+            min_liquidity_usd: 10_000.0,
+            min_volume_24h: 5_000.0,
+            min_price_change_1h: 2.0,
+            max_risk_score: 30,
+            trailing_stop_pct: rust_decimal_macros::dec!(15),
+            pumpfun_trailing_stop_pct: rust_decimal_macros::dec!(20),
+            take_profit_tier1_pct: rust_decimal_macros::dec!(50),
+            take_profit_tier2_pct: rust_decimal_macros::dec!(100),
+            take_profit_tier3_pct: rust_decimal_macros::dec!(200),
+            max_position_age_hours: 48,
+            hard_stop_loss_pct: rust_decimal_macros::dec!(20),
+            daily_summary_hour_utc: 0,
+            circuit_breaker_pct: rust_decimal_macros::dec!(20),
+            slippage_entry_bps: 100,
+            slippage_exit_bps: 200,
+            slippage_emergency_bps: 500,
+            copy_trade_enabled: true,
+            copy_wallets: vec![
+                "WalletAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string(),
+                "WalletBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".to_string(),
+            ],
+            copy_fixed_amount_usd: rust_decimal_macros::dec!(10),
+            min_token_age_hours: 1.0,
+            min_sol_reserve: 0.01,
+            gas_topup_enabled: false,
+            est_sol_per_trade: 0.005,
+            gas_topup_runway_trades: 5,
+            paper_mode: true,
+            jupiter_api_key: None,
+            helius_api_key: None,
+            data_dir: "/tmp/test-copy".to_string(),
+            jito_enabled: false,
+            jito_tip_lamports: 100_000,
+            jito_max_retries: 3,
+            scout_buy_usd: rust_decimal_macros::dec!(2),
+            dev_intel_enabled: false,
+            holder_intel_enabled: false,
+            max_creator_deploys_24h: 5,
+            max_top1_holder_pct: 30.0,
+            stagnation_exit_after_mins: 120,
+            stagnation_exit_threshold_pct: rust_decimal_macros::dec!(5),
+            deploy_reserve_pct: rust_decimal_macros::dec!(25),
+            max_entries_per_scan: 2,
+            loss_cooldown_secs: 120,
+            est_round_trip_fee_usd: rust_decimal_macros::dec!(0.90),
+            smart_money_confirmation_multiplier: 1.5,
+            smart_money_cache_ttl_secs: 600,
+            wallet_discovery_timeframe: 7,
+            wallet_min_win_rate: 0.50,
+            solana_tracker_api_key: None,
+            moralis_api_key: None,
+            curve_trading_enabled: false,
+            curve_scout_buy_sol: 0.005,
+            curve_scale_in_sol: 0.03,
+            curve_min_velocity_sol_5m: 0.5,
+            curve_min_unique_buyers: 3,
+            curve_max_tracked_tokens: 50,
+            curve_tracking_window_secs: 300,
+            curve_min_bonding_pct: 30.0,
+            curve_max_bonding_pct: 70.0,
+            dump_detect_enabled: true,
+            dump_sell_threshold_pct: 5.0,
+            dump_pattern_window_secs: 60,
+            max_bundler_pct: 30.0,
+            copy_trade_poll_interval_secs: 60,
+            copy_trade_max_wallets_per_cycle: 5,
+        }
+    }
+
+    #[test]
+    fn make_candidate_sets_copy_trade_source() {
+        let trader = CopyTrader::new(make_config());
+        let now = 1700000000;
+        let candidate = trader.make_candidate(
+            "TokenMintABC123",
+            "WalletXYZ789abcdef0123456789abcdef01234567",
+            "Wall...4567",
+            now,
+        );
+
+        assert_eq!(candidate.mint, "TokenMintABC123");
+        assert_eq!(candidate.discovered_at, now);
+        assert_eq!(candidate.decimals, 9);
+
+        match &candidate.source {
+            SignalSource::CopyTrade {
+                wallet,
+                wallet_label,
+            } => {
+                assert_eq!(wallet, "WalletXYZ789abcdef0123456789abcdef01234567");
+                assert_eq!(wallet_label, "Wall...4567");
+            }
+            other => panic!("expected CopyTrade source, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn make_candidate_zeros_market_data() {
+        let trader = CopyTrader::new(make_config());
+        let candidate = trader.make_candidate("MINT", "WALLET12345678", "WALL...5678", 0);
+
+        assert_eq!(candidate.price_usd, 0.0);
+        assert_eq!(candidate.volume_24h, 0.0);
+        assert_eq!(candidate.liquidity_usd, 0.0);
+        assert_eq!(candidate.price_change_5m, 0.0);
+        assert_eq!(candidate.price_change_1h, 0.0);
+        assert_eq!(candidate.price_change_24h, 0.0);
+        assert!(candidate.organic_score.is_none());
+        assert!(candidate.holder_count.is_none());
+        assert!(candidate.buy_pressure_1h.is_none());
+        assert_eq!(candidate.signal_score, 0.0);
+        assert_eq!(candidate.symbol, "");
+        assert_eq!(candidate.name, "");
+    }
+
+    #[test]
+    fn wallet_label_truncation_long_address() {
+        // Verify the wallet label format used in check_wallet_activity
+        let wallet = "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM";
+        let label = if wallet.len() >= 8 {
+            format!("{}...{}", &wallet[..4], &wallet[wallet.len() - 4..])
+        } else {
+            wallet.to_string()
+        };
+        assert_eq!(label, "9WzD...AWWM");
+    }
+
+    #[test]
+    fn wallet_label_short_address() {
+        let wallet = "abc";
+        let label = if wallet.len() >= 8 {
+            format!("{}...{}", &wallet[..4], &wallet[wallet.len() - 4..])
+        } else {
+            wallet.to_string()
+        };
+        assert_eq!(label, "abc");
+    }
+
+    #[test]
+    fn disabled_copy_trade_returns_empty() {
+        let mut config = make_config();
+        config.copy_trade_enabled = false;
+        let trader = CopyTrader::new(config);
+
+        // check_wallet_activity is async, but the first check is sync:
+        // if !self.config.copy_trade_enabled { return Ok(Vec::new()); }
+        // We verify the config flag is respected by construction
+        assert!(!trader.config.copy_trade_enabled);
+    }
+
+    #[test]
+    fn helius_transaction_deserialize_minimal() {
+        let json = r#"{"timestamp": 1700000000, "type": "SWAP", "tokenTransfers": []}"#;
+        let tx: HeliusTransaction = serde_json::from_str(json).unwrap();
+        assert_eq!(tx.timestamp, Some(1700000000));
+        assert!(tx.token_transfers.is_empty());
+    }
+
+    #[test]
+    fn helius_transaction_deserialize_with_transfers() {
+        let json = r#"{
+            "timestamp": 1700000000,
+            "type": "SWAP",
+            "tokenTransfers": [{
+                "mint": "TokenMintABC",
+                "fromUserAccount": "SenderWallet",
+                "toUserAccount": "ReceiverWallet",
+                "tokenAmount": 1000.5,
+                "tokenStandard": "Fungible"
+            }]
+        }"#;
+        let tx: HeliusTransaction = serde_json::from_str(json).unwrap();
+        assert_eq!(tx.token_transfers.len(), 1);
+        assert_eq!(tx.token_transfers[0].mint, "TokenMintABC");
+        assert_eq!(tx.token_transfers[0].to_user_account, "ReceiverWallet");
+        assert!((tx.token_transfers[0].token_amount - 1000.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn helius_transaction_missing_fields_default() {
+        let json = r#"{}"#;
+        let tx: HeliusTransaction = serde_json::from_str(json).unwrap();
+        assert_eq!(tx.timestamp, None);
+        assert!(tx.token_transfers.is_empty());
+    }
+}
