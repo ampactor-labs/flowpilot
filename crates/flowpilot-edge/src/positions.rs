@@ -51,6 +51,24 @@ impl EdgePositionManager {
         }
     }
 
+    /// Cap seed_budget_usd to match actual wallet balance.
+    /// Call after loading positions to prevent budget tracker divergence.
+    pub fn reconcile_seed_budget(&mut self, actual_usdc: Decimal) {
+        let invested = self.total_invested();
+        let max_budget = actual_usdc + invested;
+        if self.config.seed_budget_usd > max_budget {
+            let old = self.config.seed_budget_usd;
+            self.config.seed_budget_usd = max_budget;
+            warn!(
+                old_budget = %old,
+                new_budget = %max_budget,
+                wallet_usdc = %actual_usdc,
+                invested = %invested,
+                "budget reconciled: wallet has less USDC than configured seed"
+            );
+        }
+    }
+
     /// Get a reference to recently_closed for external use.
     pub fn recently_closed(&self) -> &HashMap<String, i64> {
         &self.recently_closed
@@ -150,6 +168,60 @@ impl EdgePositionManager {
         } else {
             None
         }
+    }
+
+    /// Check if a position's software trailing stop should fire.
+    ///
+    /// Returns `true` when `current_price < highest_price * (1 - trail_pct)` AND
+    /// there is no working on-chain TrailingStop trigger order (the on-chain order
+    /// is the preferred mechanism; this is the fallback).
+    ///
+    /// Uses the same dynamic tier logic as `should_update_trailing_stop`:
+    /// - >100% PnL: 3% trail
+    /// - >50% PnL: 4%
+    /// - >20% PnL: 5%
+    /// - <20% PnL: config `trailing_stop_pct` (or `pumpfun_trailing_stop_pct` for pumpfun sources)
+    pub fn software_trailing_stop_check(&self, id: &str) -> bool {
+        let Some(pos) = self.positions.iter().find(|p| p.id == id) else {
+            return false;
+        };
+        if !self.is_open(&pos.status) {
+            return false;
+        }
+
+        // Skip if an on-chain trailing stop order exists and is open
+        let has_onchain_stop = pos.trigger_orders.iter().any(|o| {
+            o.tier == Some(ExitTier::TrailingStop) && o.status == TriggerOrderStatus::Open
+        });
+        if has_onchain_stop {
+            return false;
+        }
+
+        // Need a valid highest_price to trail from
+        if pos.highest_price <= Decimal::ZERO || pos.current_price <= Decimal::ZERO {
+            return false;
+        }
+
+        let pnl_pct = pos.pnl_pct;
+        let is_pumpfun = pos
+            .source_tag
+            .as_deref()
+            .is_some_and(|s| s == "PumpFunGraduated" || s == "BondingCurveEntry");
+
+        let dynamic_trail = if pnl_pct > dec!(100) {
+            dec!(3)
+        } else if pnl_pct > dec!(50) {
+            dec!(4)
+        } else if pnl_pct > dec!(20) {
+            dec!(5)
+        } else if is_pumpfun {
+            self.config.pumpfun_trailing_stop_pct
+        } else {
+            self.config.trailing_stop_pct
+        };
+
+        let floor = pos.highest_price * (Decimal::ONE - dynamic_trail / dec!(100));
+        pos.current_price < floor
     }
 
     /// Check if a position has exceeded the max age limit.

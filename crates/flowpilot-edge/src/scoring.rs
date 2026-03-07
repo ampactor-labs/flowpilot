@@ -99,20 +99,20 @@ fn momentum_score(candidate: &EdgeCandidate) -> f64 {
     (base + bonus).min(1.0)
 }
 
-/// Organic score factor: organic_score / 100, fallback 0.5 if None (unknown = neutral).
+/// Organic score factor: organic_score / 100, fallback 0.3 if None (unknown = suspicious).
 /// DexScreener-sourced tokens always have None — safety gate handles scam detection.
 fn organic_score_factor(organic_score: Option<f64>) -> f64 {
     match organic_score {
         Some(s) => (s / 100.0).clamp(0.0, 1.0),
-        None => 0.5,
+        None => 0.3,
     }
 }
 
 /// Buy pressure: buy_volume / (buy_volume + sell_volume) for 1h.
-/// >0.65 = strong accumulation, <0.35 = distribution (bearish). None = neutral.
+/// >0.65 = strong accumulation, <0.35 = distribution (bearish). None = suspicious.
 fn buy_pressure_score(buy_pressure: Option<f64>) -> f64 {
     match buy_pressure {
-        None => 0.5, // unknown = neutral
+        None => 0.3, // unknown = suspicious
         Some(p) if p >= 0.7 => 1.0,
         Some(p) if p >= 0.55 => 0.6 + (p - 0.55) / 0.15 * 0.4,
         Some(p) if p >= 0.45 => 0.5,
@@ -174,13 +174,13 @@ fn holder_count_score(holder_count: Option<u64>) -> f64 {
     }
 }
 
-/// Audit cleanliness: both disabled = 1.0, one true = 0.7, both active = 0.3, unknown = 0.5.
+/// Audit cleanliness: both disabled = 1.0, one true = 0.7, both active = 0.3, unknown = 0.3.
 fn audit_score(mint_disabled: Option<bool>, freeze_disabled: Option<bool>) -> f64 {
     match (mint_disabled, freeze_disabled) {
         (Some(true), Some(true)) => 1.0,
         (Some(true), _) | (_, Some(true)) => 0.7,
         (Some(false), Some(false)) => 0.3,
-        _ => 0.5, // Unknown / None treated as neutral
+        _ => 0.3, // Unknown / None treated as suspicious
     }
 }
 
@@ -278,15 +278,15 @@ fn dev_quality_score(report: &IntelReport) -> f64 {
 
 /// Holder fairness (0.0 - 1.0).
 /// Fair distribution = strong community = sustainable pump.
-/// - holder_count==0 = 0.5 (RPC failure → neutral, not worst-case)
+/// - holder_count==0 = 0.3 (RPC failure → suspicious, not neutral)
 /// - Top holder > 30% = 0.0 (whale will dump)
 /// - Top 5 > 50% = 0.3 (concentrated — risky)
 /// - Even distribution = 1.0
 fn holder_fairness_score(report: &IntelReport) -> f64 {
     // RPC failure: holder_count==0 with top1==100% is a data gap, not a real whale.
-    // Fresh pump.fun graduates may not have indexed holders yet. Treat as neutral.
+    // Fresh pump.fun graduates may not have indexed holders yet. Treat as suspicious.
     if report.holder_count == 0 {
-        return 0.5;
+        return 0.3;
     }
 
     // Hard reject if a single whale holds >30%.
@@ -539,8 +539,8 @@ mod tests {
     // ─── Organic score ───
 
     #[test]
-    fn organic_none_fallback_neutral() {
-        assert_eq!(organic_score_factor(None), 0.5);
+    fn organic_none_fallback_suspicious() {
+        assert_eq!(organic_score_factor(None), 0.3);
         assert!((organic_score_factor(Some(100.0)) - 1.0).abs() < 1e-9);
         assert!((organic_score_factor(Some(0.0)) - 0.0).abs() < 1e-9);
         assert!((organic_score_factor(Some(50.0)) - 0.5).abs() < 1e-9);
@@ -550,8 +550,8 @@ mod tests {
 
     #[test]
     fn buy_pressure_score_thresholds() {
-        // None = neutral 0.5
-        assert_eq!(buy_pressure_score(None), 0.5);
+        // None = suspicious 0.3
+        assert_eq!(buy_pressure_score(None), 0.3);
         // Strong accumulation
         assert_eq!(buy_pressure_score(Some(0.7)), 1.0);
         assert_eq!(buy_pressure_score(Some(0.9)), 1.0);
@@ -653,8 +653,8 @@ mod tests {
     fn audit_both_disabled_max_score() {
         assert_eq!(audit_score(Some(true), Some(true)), 1.0);
         assert_eq!(audit_score(Some(false), Some(false)), 0.3); // was 0.1
-        // Unknown / None -> 0.5
-        assert_eq!(audit_score(None, None), 0.5);
+        // Unknown / None -> 0.3
+        assert_eq!(audit_score(None, None), 0.3);
         // One true -> 0.7 (was 0.5)
         assert_eq!(audit_score(Some(true), Some(false)), 0.7);
         assert_eq!(audit_score(Some(false), Some(true)), 0.7);

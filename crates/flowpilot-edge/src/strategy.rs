@@ -1408,6 +1408,169 @@ impl EdgeStrategy {
                 }
             }
         }
+
+        // Software trailing stop pass — fallback when no on-chain trailing stop exists
+        let soft_stop_ids: Vec<(String, String, String, u8, Decimal, Decimal)> = self
+            .positions
+            .open_positions()
+            .iter()
+            .filter(|p| self.positions.software_trailing_stop_check(&p.id))
+            .map(|p| {
+                (
+                    p.id.clone(),
+                    p.mint.clone(),
+                    p.symbol.clone(),
+                    p.token_decimals,
+                    p.pnl_pct,
+                    p.entry_amount_usd,
+                )
+            })
+            .collect();
+
+        for (id, mint, symbol, pos_decimals, pnl_pct, entry_usd) in soft_stop_ids {
+            warn!(
+                %symbol,
+                position = %id,
+                %pnl_pct,
+                "SOFTWARE trailing stop triggered"
+            );
+
+            // Cancel any existing trigger orders for this position
+            let orders: Vec<String> = self
+                .positions
+                .open_positions()
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| {
+                    p.trigger_orders
+                        .iter()
+                        .filter(|o| o.status == TriggerOrderStatus::Open)
+                        .map(|o| o.order_id.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            for order_id in &orders {
+                if let Err(e) = self.trigger.cancel_order(order_id).await {
+                    warn!(order_id, error = %e, "failed to cancel trigger order for software trailing stop");
+                }
+            }
+
+            // Market sell remaining tokens
+            let remaining = self
+                .positions
+                .open_positions()
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| p.remaining_tokens)
+                .unwrap_or(Decimal::ZERO);
+
+            if remaining > Decimal::ZERO {
+                let raw_amount = (remaining * Decimal::from(10u64.pow(pos_decimals as u32)))
+                    .to_u64()
+                    .unwrap_or(0);
+                if raw_amount == 0 {
+                    warn!(position = %id, "computed zero raw_amount for software trailing stop");
+                    continue;
+                }
+                let order = SwapOrder {
+                    input_mint: mint.clone(),
+                    output_mint: USDC_MINT.to_string(),
+                    amount_lamports: raw_amount,
+                    slippage_bps: Some(self.config.slippage_emergency_bps),
+                    output_decimals: Some(6),
+                    input_decimals: Some(pos_decimals),
+                    pool_liquidity_usd: None,
+                };
+
+                match self.executor.execute_swap(&order).await {
+                    Ok(result) => {
+                        let usd_received: Decimal = result
+                            .out_amount
+                            .parse::<Decimal>()
+                            .unwrap_or(Decimal::ZERO)
+                            / dec!(1_000_000);
+                        info!(
+                            position = %id,
+                            %symbol,
+                            sig = %result.signature,
+                            %pnl_pct,
+                            usd_received = %usd_received,
+                            "SOFTWARE trailing stop executed"
+                        );
+                        let pnl_usd = usd_received - entry_usd;
+                        self.notify(Alert::warning(
+                            "EDGE TRAIL STOP",
+                            format!(
+                                "{symbol} software trail stop {pnl_pct:.1}%\n\
+                                 ${invested:.2} in → ${out:.2} out ({pnl:+.2})",
+                                symbol = symbol,
+                                pnl_pct = pnl_pct,
+                                invested = entry_usd,
+                                out = usd_received,
+                                pnl = pnl_usd,
+                            ),
+                        ))
+                        .await;
+
+                        self.positions
+                            .close_position(&id, CloseReason::TrailingStop);
+                        self.executor.credit_balance(usd_received);
+                        self.wallet_depleted = false;
+                        self.recently_closed
+                            .insert(mint.clone(), Utc::now().timestamp());
+                        if pnl_pct < Decimal::ZERO {
+                            self.last_loss_exit_at = Some(Utc::now().timestamp());
+                        }
+
+                        if let Err(e) = self.positions.save() {
+                            error!(error = %e, "failed to save after software trailing stop");
+                        }
+
+                        let exit_price = if remaining > Decimal::ZERO {
+                            usd_received / remaining
+                        } else {
+                            Decimal::ZERO
+                        };
+                        let trade = Trade {
+                            id: result.signature,
+                            order_id: format!("edge-sw-trail-stop-{}", id),
+                            pair: TradePair::new("TOKEN", "USDC"),
+                            side: OrderSide::Sell,
+                            price: exit_price,
+                            quantity: remaining,
+                            fee: Decimal::ZERO,
+                            fee_asset: "USDC".into(),
+                            timestamp: Utc::now(),
+                            strategy: "edge".into(),
+                        };
+                        self.risk_gate.write().await.record_trade(&trade);
+                    }
+                    Err(e) => {
+                        let err_str = e.to_string();
+                        if err_str.contains("Insufficient funds") {
+                            warn!(
+                                position = %id,
+                                "software trailing stop: tokens in escrow, force-closing"
+                            );
+                            self.positions
+                                .close_position(&id, CloseReason::TrailingStop);
+                            self.recently_closed
+                                .insert(mint.clone(), Utc::now().timestamp());
+                            if let Err(e) = self.positions.save() {
+                                error!(error = %e, "failed to save after software trailing stop force-close");
+                            }
+                        } else {
+                            error!(
+                                position = %id,
+                                error = %e,
+                                "software trailing stop sell failed, will retry next tick"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Step 2c: Hard stop-loss — force-close positions that dropped too far below entry.
@@ -1852,24 +2015,26 @@ impl EdgeStrategy {
                         ))
                         .await;
 
-                        // Only close after successful force-sell
-                        self.positions.close_position(&id, CloseReason::AgeExpired);
-                        // Track mint for re-entry cooldown
-                        self.recently_closed
-                            .insert(mint.clone(), Utc::now().timestamp());
-
-                        // Eager save after closing
-                        if let Err(e) = self.positions.save() {
-                            error!(error = %e, "failed to save after age-expired close");
-                        }
-
-                        // Record sell trade in risk manager
                         // out_amount is USDC raw (6 decimals) — convert to USD
                         let usd_received: Decimal = result
                             .out_amount
                             .parse::<Decimal>()
                             .unwrap_or(Decimal::ZERO)
                             / dec!(1_000_000);
+
+                        // Only close after successful force-sell
+                        self.positions.close_position(&id, CloseReason::AgeExpired);
+                        self.executor.credit_balance(usd_received);
+                        self.wallet_depleted = false;
+                        // Track mint for re-entry cooldown
+                        self.recently_closed
+                            .insert(mint.clone(), Utc::now().timestamp());
+
+                        if let Err(e) = self.positions.save() {
+                            error!(error = %e, "failed to save after age-expired close");
+                        }
+
+                        // Record sell trade in risk manager
                         let exit_price = if remaining > Decimal::ZERO {
                             usd_received / remaining
                         } else {
@@ -3173,6 +3338,8 @@ impl EdgeStrategy {
             && !intel_result.has_telegram
         {
             warn!(mint = %mint, score = score, "scout aborted: all intel sources returned empty data");
+            // Wait for on-chain settlement before dumping
+            tokio::time::sleep(Duration::from_secs(3)).await;
             let sell_order = SwapOrder {
                 input_mint: mint.clone(),
                 output_mint: crate::types::USDC_MINT.to_string(),
@@ -3182,8 +3349,20 @@ impl EdgeStrategy {
                 input_decimals: Some(6),
                 pool_liquidity_usd: None,
             };
-            if let Err(e) = self.executor.execute_swap(&sell_order).await {
-                warn!(mint = %mint, error = %e, "failed to sell scout tokens back");
+            match self.executor.execute_swap(&sell_order).await {
+                Ok(result) => {
+                    let usd_received: Decimal = result
+                        .out_amount
+                        .parse::<Decimal>()
+                        .unwrap_or(Decimal::ZERO)
+                        / dec!(1_000_000);
+                    self.executor.credit_balance(usd_received);
+                    self.wallet_depleted = false;
+                    info!(mint = %mint, usd_received = %usd_received, "scout dump on intel abort successful");
+                }
+                Err(e) => {
+                    warn!(mint = %mint, error = %e, "failed to sell scout tokens back");
+                }
             }
             return Ok(());
         }
@@ -3392,6 +3571,8 @@ impl EdgeStrategy {
             // DUMP
             info!(mint = %mint, score = score, "scout rejected. DUMPING");
             if token_amount_raw > 0 {
+                // Wait for on-chain settlement before dumping
+                tokio::time::sleep(Duration::from_secs(3)).await;
                 let dump_order = SwapOrder {
                     input_mint: mint.clone(),
                     output_mint: USDC_MINT.to_string(),
@@ -3404,7 +3585,12 @@ impl EdgeStrategy {
 
                 match self.executor.execute_swap(&dump_order).await {
                     Ok(r) => {
-                        info!(mint = %mint, signature = %r.signature, "scout dump successful");
+                        let usd_received: Decimal =
+                            r.out_amount.parse::<Decimal>().unwrap_or(Decimal::ZERO)
+                                / dec!(1_000_000);
+                        self.executor.credit_balance(usd_received);
+                        self.wallet_depleted = false;
+                        info!(mint = %mint, usd_received = %usd_received, "scout dump successful");
                     }
                     Err(e) => {
                         warn!(mint = %mint, error = %e, "scout dump failed");
@@ -3485,6 +3671,29 @@ impl Strategy for EdgeStrategy {
                 }
                 Err(e) => {
                     warn!(error = %e, "failed to query trigger orders for startup reconciliation");
+                }
+            }
+        }
+
+        // Reconcile budget with actual wallet USDC balance (live mode only)
+        if !self.config.paper_mode {
+            if let (Some(client), Some(pubkey)) = (&self.sol_client, &self.wallet_pubkey) {
+                let usdc_mint = USDC_MINT
+                    .parse::<Pubkey>()
+                    .map_err(|e| FlowpilotError::Config(format!("invalid USDC mint: {e}")))?;
+                match client.token_balance(pubkey, &usdc_mint).await {
+                    Ok(raw) => {
+                        let actual_usdc = Decimal::from(raw) / dec!(1_000_000);
+                        self.positions.reconcile_seed_budget(actual_usdc);
+                        // Also update strategy's own config copy
+                        self.config.seed_budget_usd = self
+                            .config
+                            .seed_budget_usd
+                            .min(actual_usdc + self.positions.total_invested());
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "failed to query USDC balance for budget reconciliation");
+                    }
                 }
             }
         }
