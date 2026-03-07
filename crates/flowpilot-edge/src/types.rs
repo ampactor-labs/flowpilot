@@ -310,6 +310,8 @@ pub enum CloseReason {
     Stagnation,
     /// Dump detected via real-time stream (large sell or rapid sell-off).
     DumpDetected,
+    /// Scout dump failed — tokens stranded on-chain, awaiting recovery.
+    ScoutDumpFailed,
 }
 
 // ── Remote command types ──

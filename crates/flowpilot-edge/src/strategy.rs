@@ -91,6 +91,8 @@ pub struct EdgeStrategy {
     wallet_pubkey: Option<Pubkey>,
     gas_alert_sent: bool,
     gas_topup_done_this_tick: bool,
+    /// Session-total gas topup in USD — capped to prevent draining capital on gas.
+    session_gas_topup_usd: Decimal,
     tick_count: u64,
     ticks_since_summary: u64,
     last_daily_summary_date: Option<chrono::NaiveDate>,
@@ -166,6 +168,7 @@ impl EdgeStrategy {
             wallet_pubkey: deps.wallet_pubkey,
             gas_alert_sent: false,
             gas_topup_done_this_tick: false,
+            session_gas_topup_usd: Decimal::ZERO,
             tick_count: 0,
             ticks_since_summary: 0,
             last_daily_summary_date: None,
@@ -755,7 +758,12 @@ impl EdgeStrategy {
         }
 
         // Balance below threshold — attempt dynamic top-up if enabled (max 1 per tick)
-        if self.config.gas_topup_enabled && !self.gas_topup_done_this_tick {
+        // Session cap: never spend more than 10% of seed budget on gas across all topups.
+        let session_gas_cap = self.config.seed_budget_usd * dec!(0.10);
+        if self.config.gas_topup_enabled
+            && !self.gas_topup_done_this_tick
+            && self.session_gas_topup_usd < session_gas_cap
+        {
             // Compute how much SOL we need: aim for 4x runway
             let target_sol = est_per_trade * runway_trades * dec!(4);
             let deficit_sol = (target_sol - balance).max(Decimal::ZERO);
@@ -769,12 +777,15 @@ impl EdgeStrategy {
                 }
             };
 
-            // 3% buffer for slippage, clamped to $1–$20, and capped at 10% of budget
+            // 3% buffer for slippage, clamped to $1–$20, and capped at 10% of budget per topup.
+            // Also clamp to remaining session cap headroom.
+            let remaining_cap = session_gas_cap - self.session_gas_topup_usd;
             let max_topup = self.positions.effective_budget() * dec!(0.10);
             let topup_usd = (deficit_sol * sol_price * dec!(1.03))
                 .max(dec!(1.0))
                 .min(dec!(20.0))
-                .min(max_topup);
+                .min(max_topup)
+                .min(remaining_cap);
             let topup_lamports = (topup_usd * dec!(1_000_000)).to_u64().unwrap_or(1_000_000);
 
             info!(
@@ -797,6 +808,7 @@ impl EdgeStrategy {
             match self.executor.execute_swap(&swap_order).await {
                 Ok(result) => {
                     self.gas_topup_done_this_tick = true;
+                    self.session_gas_topup_usd += topup_usd;
                     // Decrement cached balance to reflect USDC spent on gas
                     if !self.config.paper_mode {
                         if let Some(ref mut bal) = self.cached_usdc_balance {
@@ -831,6 +843,14 @@ impl EdgeStrategy {
                     warn!(error = %e, "gas top-up swap failed");
                 }
             }
+        }
+
+        if self.session_gas_topup_usd >= session_gas_cap {
+            warn!(
+                session_total = %self.session_gas_topup_usd,
+                cap = %session_gas_cap,
+                "gas topup session cap reached — no more auto-topups"
+            );
         }
 
         // Still below threshold after top-up attempt (or top-up disabled)
@@ -1010,12 +1030,19 @@ impl EdgeStrategy {
                                 retries = retry_count,
                                 "force-sold position after exit retry limit"
                             );
-                            self.positions.close_position(
+                            self.positions.record_market_exit(
                                 &position.id,
+                                usd_received,
+                                r.signature.clone(),
                                 CloseReason::ExitPlacementRollbackFailed,
                             );
                             self.executor.credit_balance(usd_received);
                             if self.config.paper_mode { self.wallet_depleted = false; }
+                            if !self.config.paper_mode {
+                                if let Some(ref mut bal) = self.cached_usdc_balance {
+                                    *bal = (*bal + usd_received).max(Decimal::ZERO);
+                                }
+                            }
                         }
                         Err(e) => {
                             // Don't close as total loss — tokens are likely still in wallet.
@@ -1026,6 +1053,7 @@ impl EdgeStrategy {
                                     retries = retry_count,
                                     "force-sell failed 30x, closing as unrecoverable — run cleanup to recover tokens"
                                 );
+                                self.positions.mark_stranded(&position.id);
                                 self.positions.close_position(
                                     &position.id,
                                     CloseReason::ExitPlacementRollbackFailed,
@@ -1670,6 +1698,31 @@ impl EdgeStrategy {
                     );
                     self.executor.credit_balance(usd_received);
                     if self.config.paper_mode { self.wallet_depleted = false; }
+                    // Update cached balance with proceeds
+                    if !self.config.paper_mode {
+                        if let Some(ref mut bal) = self.cached_usdc_balance {
+                            *bal = (*bal + usd_received).max(Decimal::ZERO);
+                        }
+                    }
+
+                    // If position is now fully closed, cancel remaining escrow orders on-chain
+                    if self.positions.is_position_closed(&pos_id) {
+                        let remaining_orders = self.positions.open_trigger_order_ids(&pos_id);
+                        if !remaining_orders.is_empty() {
+                            info!(
+                                position = %pos_id,
+                                count = remaining_orders.len(),
+                                "cancelling remaining escrow orders after full exit"
+                            );
+                            for oid in &remaining_orders {
+                                if let Err(e) = self.trigger.cancel_order(oid).await {
+                                    warn!(order = %oid, error = %e, "failed to cancel remaining escrow order");
+                                } else {
+                                    self.positions.mark_trigger_order_cancelled(&pos_id, oid);
+                                }
+                            }
+                        }
+                    }
 
                     // Track mint for re-entry cooldown after trigger-fill close
                     if self.positions.is_position_closed(&pos_id)
@@ -2062,18 +2115,19 @@ impl EdgeStrategy {
                         );
                     }
                     Err(e) => {
-                        let err_str = e.to_string();
-                        if err_str.contains("Insufficient funds") {
-                            warn!(
-                                position = %id,
-                                "software trailing stop: tokens likely in escrow, will retry next tick"
-                            );
+                        let retries = self.positions.increment_exit_retry(&id);
+                        if retries > 5 {
+                            warn!(position = %id, %symbol, retries, "software trailing stop sell failed 5x — escalating to force_close");
+                            if let Some(pos) = self.positions.get_position(&id).cloned() {
+                                self.force_close_position(&pos, CloseReason::TrailingStop).await;
+                            }
                         } else {
-                            error!(
-                                position = %id,
-                                error = %e,
-                                "software trailing stop sell failed, will retry next tick"
-                            );
+                            let err_str = e.to_string();
+                            if err_str.contains("Insufficient funds") {
+                                warn!(position = %id, retries, "software trailing stop: tokens in escrow, will retry");
+                            } else {
+                                error!(position = %id, error = %e, retries, "software trailing stop sell failed, will retry next tick");
+                            }
                         }
                     }
                 }
@@ -2233,20 +2287,19 @@ impl EdgeStrategy {
                         );
                     }
                     Err(e) => {
-                        let err_str = e.to_string();
-                        if err_str.contains("Insufficient funds") {
-                            // Tokens may still be settling from escrow — retry next tick
-                            warn!(
-                                position = %id,
-                                %symbol,
-                                "hard stop: Insufficient funds — escrow may still be settling, will retry next tick"
-                            );
+                        let retries = self.positions.increment_exit_retry(&id);
+                        if retries > 5 {
+                            warn!(position = %id, %symbol, retries, "hard stop sell failed 5x — escalating to force_close");
+                            if let Some(pos) = self.positions.get_position(&id).cloned() {
+                                self.force_close_position(&pos, CloseReason::HardStopLoss).await;
+                            }
                         } else {
-                            error!(
-                                position = %id,
-                                error = %e,
-                                "failed to execute hard stop-loss, will retry next tick"
-                            );
+                            let err_str = e.to_string();
+                            if err_str.contains("Insufficient funds") {
+                                warn!(position = %id, %symbol, retries, "hard stop: Insufficient funds — escrow settling, will retry");
+                            } else {
+                                error!(position = %id, error = %e, retries, "hard stop sell failed, will retry next tick");
+                            }
                         }
                     }
                 }
@@ -2433,20 +2486,19 @@ impl EdgeStrategy {
                         );
                     }
                     Err(e) => {
-                        let err_str = e.to_string();
-                        if err_str.contains("Insufficient funds") {
-                            // Tokens may still be settling from escrow — retry next tick
-                            warn!(
-                                position = %id,
-                                %symbol,
-                                "stagnation exit: Insufficient funds — escrow may still be settling, will retry next tick"
-                            );
+                        let retries = self.positions.increment_exit_retry(&id);
+                        if retries > 5 {
+                            warn!(position = %id, %symbol, retries, "stagnation sell failed 5x — escalating to force_close");
+                            if let Some(pos) = self.positions.get_position(&id).cloned() {
+                                self.force_close_position(&pos, CloseReason::Stagnation).await;
+                            }
                         } else {
-                            error!(
-                                position = %id,
-                                error = %e,
-                                "failed to execute stagnation exit, will retry next tick"
-                            );
+                            let err_str = e.to_string();
+                            if err_str.contains("Insufficient funds") {
+                                warn!(position = %id, %symbol, retries, "stagnation exit: Insufficient funds — escrow settling, will retry");
+                            } else {
+                                error!(position = %id, error = %e, retries, "stagnation sell failed, will retry next tick");
+                            }
                         }
                     }
                 }
@@ -2587,19 +2639,19 @@ impl EdgeStrategy {
                         );
                     }
                     Err(e) => {
-                        let err_str = e.to_string();
-                        if err_str.contains("Insufficient funds") {
-                            // Tokens may still be settling from escrow — retry next tick
-                            warn!(
-                                position = %id,
-                                "age-expired: Insufficient funds — escrow may still be settling, will retry next tick"
-                            );
+                        let retries = self.positions.increment_exit_retry(&id);
+                        if retries > 5 {
+                            warn!(position = %id, retries, "age-expired sell failed 5x — escalating to force_close");
+                            if let Some(pos) = self.positions.get_position(&id).cloned() {
+                                self.force_close_position(&pos, CloseReason::AgeExpired).await;
+                            }
                         } else {
-                            error!(
-                                position = %id,
-                                error = %e,
-                                "failed to force-close position, will retry next tick"
-                            );
+                            let err_str = e.to_string();
+                            if err_str.contains("Insufficient funds") {
+                                warn!(position = %id, retries, "age-expired: Insufficient funds — escrow settling, will retry");
+                            } else {
+                                error!(position = %id, error = %e, retries, "age-expired sell failed, will retry next tick");
+                            }
                         }
                     }
                 }
@@ -3921,7 +3973,30 @@ impl EdgeStrategy {
                     info!(mint = %mint, usd_received = %usd_received, "scout dump on intel abort successful");
                 }
                 Err(e) => {
-                    warn!(mint = %mint, error = %e, "failed to sell scout tokens back");
+                    warn!(mint = %mint, error = %e, "intel-abort dump failed — creating stranded position for recovery");
+                    let token_decimals: u8 = 6;
+                    let divisor = Decimal::from(10u64.pow(token_decimals as u32));
+                    let token_amount = Decimal::from(token_amount_raw) / divisor;
+                    let entry_price = if token_amount > Decimal::ZERO {
+                        scout_usd / token_amount
+                    } else {
+                        Decimal::ZERO
+                    };
+                    let pos = self.positions.open_position(NewPosition {
+                        mint: mint.clone(),
+                        symbol: format!("DUMP-{}", &mint[..8.min(mint.len())]),
+                        entry_price,
+                        invested_usd: scout_usd,
+                        token_amount,
+                        trigger_orders: vec![],
+                        token_decimals,
+                        source_tag: Some("stranded-intel-abort".to_string()),
+                    });
+                    self.positions.mark_stranded(&pos.id);
+                    self.positions.close_position(&pos.id, CloseReason::ScoutDumpFailed);
+                    if let Err(e) = self.positions.save() {
+                        error!(error = %e, "failed to save stranded intel-abort position");
+                    }
                 }
             }
             return Ok(());
@@ -4158,10 +4233,40 @@ impl EdgeStrategy {
                                 / dec!(1_000_000);
                         self.executor.credit_balance(usd_received);
                         if self.config.paper_mode { self.wallet_depleted = false; }
+                        // Update cached balance
+                        if !self.config.paper_mode {
+                            if let Some(ref mut bal) = self.cached_usdc_balance {
+                                *bal = (*bal + usd_received).max(Decimal::ZERO);
+                            }
+                        }
                         info!(mint = %mint, usd_received = %usd_received, "scout dump successful");
                     }
                     Err(e) => {
-                        warn!(mint = %mint, error = %e, "scout dump failed");
+                        warn!(mint = %mint, error = %e, "scout dump failed — creating stranded position for recovery");
+                        // Create a minimal position so recover_stranded_tokens can find and sell it
+                        let token_decimals: u8 = 6;
+                        let divisor = Decimal::from(10u64.pow(token_decimals as u32));
+                        let token_amount = Decimal::from(token_amount_raw) / divisor;
+                        let entry_price = if token_amount > Decimal::ZERO {
+                            scout_usd / token_amount
+                        } else {
+                            Decimal::ZERO
+                        };
+                        let pos = self.positions.open_position(NewPosition {
+                            mint: mint.clone(),
+                            symbol: format!("DUMP-{}", &mint[..8.min(mint.len())]),
+                            entry_price,
+                            invested_usd: scout_usd,
+                            token_amount,
+                            trigger_orders: vec![],
+                            token_decimals,
+                            source_tag: Some("stranded-dump".to_string()),
+                        });
+                        self.positions.mark_stranded(&pos.id);
+                        self.positions.close_position(&pos.id, CloseReason::ScoutDumpFailed);
+                        if let Err(e) = self.positions.save() {
+                            error!(error = %e, "failed to save stranded dump position");
+                        }
                     }
                 }
             }
