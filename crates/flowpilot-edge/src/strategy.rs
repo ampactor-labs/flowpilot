@@ -964,6 +964,11 @@ impl EdgeStrategy {
     /// Log a one-line heartbeat with position P&L summary.
     fn log_heartbeat(&self, cb_active: bool, secs_until_scan: u64) {
         let open = self.positions.open_positions();
+        let now_ts = Utc::now().timestamp();
+        let invested = self.positions.total_invested();
+        let available = self.positions.effective_budget() - invested;
+        let realized = self.positions.realized_pnl();
+
         let pos_summary: String = open
             .iter()
             .map(|p| {
@@ -972,24 +977,33 @@ impl EdgeStrategy {
                 } else {
                     &p.symbol
                 };
-                format!("{}: {:+.1}%", sym, p.pnl_pct)
+                let age_mins = (now_ts - p.opened_at) / 60;
+                format!(
+                    "{} {:+.1}% ${:.2} {}m",
+                    sym, p.pnl_pct, p.entry_amount_usd, age_mins
+                )
             })
             .collect::<Vec<_>>()
             .join(" | ");
 
-        let available = self.positions.effective_budget() - self.positions.total_invested();
-
+        let realized_str = if realized != Decimal::ZERO {
+            format!(" | pnl ${:.2}", realized)
+        } else {
+            String::new()
+        };
         let cb_str = if cb_active { " | CB ACTIVE" } else { "" };
         info!(
-            "[tick {}] {} open | {} | ${:.2} avail | scan {}s{}",
+            "[tick {}] {} open ${:.2} in ${:.2} free{} | {} | scan {}s{}",
             self.tick_count,
             open.len(),
+            invested,
+            available,
+            realized_str,
             if pos_summary.is_empty() {
-                "none"
+                "idle"
             } else {
                 &pos_summary
             },
-            available,
             secs_until_scan,
             cb_str
         );
@@ -1024,15 +1038,26 @@ impl EdgeStrategy {
             Decimal::ZERO
         };
 
+        let now_ts = Utc::now().timestamp();
+
         let mut lines = vec![format!(
-            "EDGE PORTFOLIO: {} pos | ${:.2} ({:+.1}%)",
-            open.len(),
-            budget,
-            growth_pct
+            "EDGE PORTFOLIO ${:.2} ({:+.1}%)",
+            budget, growth_pct
         )];
+        lines.push(format!(
+            "${:.2} invested | ${:.2} free | ${:.2} realized",
+            invested, available, realized
+        ));
+        lines.push(String::new());
 
         for p in &open {
             let current_value = p.remaining_tokens * p.current_price;
+            let age_mins = (now_ts - p.opened_at) / 60;
+            let exit_count = p
+                .trigger_orders
+                .iter()
+                .filter(|o| o.status == TriggerOrderStatus::Open)
+                .count();
             let stop_str = p
                 .trigger_orders
                 .iter()
@@ -1040,18 +1065,19 @@ impl EdgeStrategy {
                     o.tier == Some(crate::types::ExitTier::TrailingStop)
                         && o.status == TriggerOrderStatus::Open
                 })
-                .map(|o| format!("${:.6}", o.target_price))
+                .map(|o| format!("stop ${:.6}", o.target_price))
                 .unwrap_or_else(|| "no stop".to_string());
             lines.push(format!(
-                "  {}: {:+.1}% (${:.2}) stop: {}",
-                p.symbol, p.pnl_pct, current_value, stop_str
+                "{} {:+.1}% · ${:.2} → ${:.2} · {}m · {} exits · {}",
+                p.symbol,
+                p.pnl_pct,
+                p.entry_amount_usd,
+                current_value,
+                age_mins,
+                exit_count,
+                stop_str
             ));
         }
-
-        lines.push(format!(
-            "Invested: ${:.2} | Avail: ${:.2} | Realized: ${:.2}",
-            invested, available, realized
-        ));
 
         self.notify(Alert::info("EDGE PORTFOLIO", lines.join("\n")))
             .await;
@@ -1211,15 +1237,17 @@ impl EdgeStrategy {
                     self.notify(Alert::info(
                         "EDGE EXIT",
                         format!(
-                            "EDGE EXIT: {symbol}\n\
-                             P&L: ${pnl:.2} | held {held}\n\
-                             ${entry:.6} -> ${exit:.6} | {tier}",
+                            "EDGE EXIT: {symbol} · {tier}\n\
+                             ${invested:.2} in → ${out:.2} out ({pnl:+.2})\n\
+                             ${entry:.6} → ${exit:.6} | held {held}",
                             symbol = pos_symbol,
+                            tier = tier_str,
+                            invested = pos_entry_usd,
+                            out = usd_received,
                             pnl = pnl,
-                            held = held_str,
                             entry = pos_entry_price,
                             exit = order.target_price,
-                            tier = tier_str,
+                            held = held_str,
                         ),
                     ))
                     .await;
@@ -1350,7 +1378,7 @@ impl EdgeStrategy {
             return;
         }
 
-        let stop_ids: Vec<(String, String, String, u8, Decimal)> = self
+        let stop_ids: Vec<(String, String, String, u8, Decimal, Decimal)> = self
             .positions
             .open_positions()
             .iter()
@@ -1362,11 +1390,12 @@ impl EdgeStrategy {
                     p.symbol.clone(),
                     p.token_decimals,
                     p.pnl_pct,
+                    p.entry_amount_usd,
                 )
             })
             .collect();
 
-        for (id, mint, symbol, pos_decimals, pnl_pct) in stop_ids {
+        for (id, mint, symbol, pos_decimals, pnl_pct, entry_usd) in stop_ids {
             warn!(
                 %symbol,
                 position = %id,
@@ -1444,11 +1473,17 @@ impl EdgeStrategy {
                             usd_received = %usd_received,
                             "hard stop-loss executed"
                         );
+                        let pnl_usd = usd_received - entry_usd;
                         self.notify(Alert::warning(
                             "EDGE HARD STOP",
                             format!(
-                                "{} stopped out at {:.1}% (${:.2} recovered)",
-                                symbol, pnl_pct, usd_received
+                                "{symbol} stopped out {pnl_pct:.1}%\n\
+                                 ${invested:.2} in → ${out:.2} out ({pnl:+.2})",
+                                symbol = symbol,
+                                pnl_pct = pnl_pct,
+                                invested = entry_usd,
+                                out = usd_received,
+                                pnl = pnl_usd,
                             ),
                         ))
                         .await;
@@ -1626,14 +1661,26 @@ impl EdgeStrategy {
                             usd_received = %usd_received,
                             "stagnation exit executed"
                         );
+                        // Look up position_size before closing
+                        let pos_size = self
+                            .positions
+                            .open_positions()
+                            .iter()
+                            .find(|p| p.id == id)
+                            .map(|p| p.entry_amount_usd)
+                            .unwrap_or(Decimal::ZERO);
+                        let pnl_usd = usd_received - pos_size;
                         self.notify(Alert::warning(
                             "EDGE STAGNATION",
                             format!(
-                                "{} stagnated at {:.1}% after {}min (${:.2} recovered)",
-                                symbol,
+                                "{symbol} stagnated {:+.1}% after {mins}min\n\
+                                 ${invested:.2} in → ${recovered:.2} out ({pnl:+.2})",
                                 pnl_pct,
-                                self.config.stagnation_exit_after_mins,
-                                usd_received
+                                symbol = symbol,
+                                mins = self.config.stagnation_exit_after_mins,
+                                invested = pos_size,
+                                recovered = usd_received,
+                                pnl = pnl_usd,
                             ),
                         ))
                         .await;
@@ -1651,11 +1698,29 @@ impl EdgeStrategy {
                         }
                     }
                     Err(e) => {
-                        error!(
-                            position = %id,
-                            error = %e,
-                            "failed to execute stagnation exit, will retry next tick"
-                        );
+                        let err_str = e.to_string();
+                        if err_str.contains("Insufficient funds") {
+                            warn!(
+                                position = %id,
+                                %symbol,
+                                "stagnation exit: Insufficient funds — tokens likely in escrow, force-closing"
+                            );
+                            self.positions.close_position(&id, CloseReason::Stagnation);
+                            self.recently_closed
+                                .insert(mint.clone(), Utc::now().timestamp());
+                            if pnl_pct < Decimal::ZERO {
+                                self.last_loss_exit_at = Some(Utc::now().timestamp());
+                            }
+                            if let Err(e) = self.positions.save() {
+                                error!(error = %e, "failed to save after stagnation force-close");
+                            }
+                        } else {
+                            error!(
+                                position = %id,
+                                error = %e,
+                                "failed to execute stagnation exit, will retry next tick"
+                            );
+                        }
                     }
                 }
             } else {
@@ -1785,12 +1850,25 @@ impl EdgeStrategy {
                         self.risk_gate.write().await.record_trade(&trade);
                     }
                     Err(e) => {
-                        error!(
-                            position = %id,
-                            error = %e,
-                            "failed to force-close position, will retry next tick"
-                        );
-                        // Do NOT close — position stays open for retry
+                        let err_str = e.to_string();
+                        if err_str.contains("Insufficient funds") {
+                            warn!(
+                                position = %id,
+                                "age-expired: Insufficient funds — tokens likely in escrow, force-closing"
+                            );
+                            self.positions.close_position(&id, CloseReason::AgeExpired);
+                            self.recently_closed
+                                .insert(mint.clone(), Utc::now().timestamp());
+                            if let Err(e) = self.positions.save() {
+                                error!(error = %e, "failed to save after age-expired force-close");
+                            }
+                        } else {
+                            error!(
+                                position = %id,
+                                error = %e,
+                                "failed to force-close position, will retry next tick"
+                            );
+                        }
                     }
                 }
             } else {
