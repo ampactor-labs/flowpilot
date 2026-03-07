@@ -105,7 +105,7 @@ impl EdgeExecutor {
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(30))
                 .build()
-                .expect("failed to build reqwest client"),
+                .unwrap_or_else(|_| reqwest::Client::new()),
             wallet,
             wallet_pubkey,
             jito_client,

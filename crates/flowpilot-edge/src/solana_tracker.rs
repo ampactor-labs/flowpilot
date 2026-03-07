@@ -37,7 +37,7 @@ impl SolanaTrackerClient {
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(15))
                 .build()
-                .expect("failed to build reqwest client"),
+                .unwrap_or_else(|_| reqwest::Client::new()),
             api_key,
             // Start in the past so first request goes through immediately.
             last_request: Arc::new(Mutex::new(Instant::now() - Duration::from_secs(2))),

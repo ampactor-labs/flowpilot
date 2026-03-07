@@ -60,7 +60,7 @@ impl JitoClient {
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(10))
                 .build()
-                .expect("failed to build reqwest client"),
+                .unwrap_or_else(|_| reqwest::Client::new()),
             tip_lamports,
             max_retries,
         }

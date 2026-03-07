@@ -154,7 +154,7 @@ impl EdgeTriggerManager {
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(30))
                 .build()
-                .expect("failed to build reqwest client"),
+                .unwrap_or_else(|_| reqwest::Client::new()),
             wallet,
             wallet_pubkey,
         }
@@ -498,7 +498,7 @@ impl TriggerManager for EdgeTriggerManager {
         let tier3_price = position.entry_price * (dec!(1) + tp3_pct / dec!(100));
 
         let decimals = position.token_decimals;
-        let raw_total = position.token_amount * Decimal::from(10u64.pow(decimals as u32));
+        let raw_total = position.remaining_tokens * Decimal::from(10u64.pow(decimals as u32));
         let tier1_amount = (raw_total * dec!(33) / dec!(100)).to_u64().unwrap_or(0);
         let tier2_amount = (raw_total * dec!(33) / dec!(100)).to_u64().unwrap_or(0);
         let tier3_amount = (raw_total - Decimal::from(tier1_amount) - Decimal::from(tier2_amount))

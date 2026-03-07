@@ -168,7 +168,7 @@ The alpha strategy is a signal-driven momentum trader. Every `scan_interval_secs
 Step 1: SCAN         scanner.scan()                    Fetch trending tokens from Jupiter + DexScreener
 Step 2: FILTER       filter by open_mints              Skip tokens already held
 Step 3: BUDGET       check available_budget()          Ensure budget and slot availability
-Step 4: SAFETY       safety.check(&mint)               Tokensafe risk score check (6s rate limit)
+Step 4: SAFETY       safety.check(&mint)               4-layer safety gate (Shield + Audit + RugCheck + Bundler)
 Step 5: ENTER        executor.execute_swap()            Buy via Jupiter Ultra (USDC -> token)
 Step 6: MONITOR      executor.price(&mint)             Update current prices for open positions
 Step 7: EXIT         positions.check_exits()            Close positions hitting trailing stop / take-profit / age limit
@@ -193,7 +193,7 @@ Step 8: SAVE         positions.save()                   Persist state to data/al
 1. Scanner returns `Vec<TokenCandidate>` with price/volume/liquidity/organic metrics
 2. Filter removes tokens already in portfolio
 3. Budget gate checks `available_budget >= position_size_usd` AND `open_count < max_positions`
-4. Safety gate queries Tokensafe: `risk_score <= max_risk_score`, `can_sell != false`, `has_liquidity`
+4. Safety gate queries RugCheck for danger-level risks, bundler detection via Solana Tracker
 5. Risk gate (`RiskManager.check_order()`) validates portfolio-level limits
 6. Executor sends Jupiter Ultra swap order (USDC -> token)
 7. Raw lamport output is normalized to human units: `token_amount = raw_amount / 10^decimals`
@@ -203,7 +203,7 @@ Step 8: SAVE         positions.save()                   Persist state to data/al
 
 **File:** `crates/flowpilot-edge/src/strategy.rs:92-229`
 
-The edge strategy adds multi-source scoring, triple safety gate, and on-chain exit orders (Jupiter Trigger API) for autonomous exits.
+The edge strategy adds multi-source scoring, 4-layer safety gate, and on-chain exit orders (Jupiter Trigger API) for autonomous exits.
 
 ```
 Step 1: CHECK TRIGGER FILLS    check_trigger_fills()           Detect filled on-chain orders by absence
@@ -243,34 +243,37 @@ These are Jupiter Trigger API limit orders executed by on-chain keepers -- they 
 
 **File:** `crates/flowpilot-edge/src/scoring.rs:12-44`
 
-Seven weighted factors produce a composite score (0.0-1.0):
+Eight weighted factors produce a composite score (0.0-1.0):
 
 | Factor | Weight | Scoring Logic |
 |---|---|---|
 | Source quality | 0.15 | CopyTrade=1.0, JupiterOrganic=0.9, Trending=0.8, DexScreener=0.7, TopTraded=0.6, Recent=0.5 |
-| Momentum | 0.25 | Sweet spot 5-30% 1h change = 1.0; bonus for multi-timeframe alignment |
+| Momentum | 0.20 | Sweet spot 5-15% 1h change = 1.0; bonus for multi-timeframe alignment |
 | Organic score | 0.20 | `organic_score / 100`; fallback 0.5 if unknown |
-| Vol/Liq ratio | 0.15 | Sweet spot 2-10x = 1.0 |
+| Buy pressure | 0.10 | buy_volume / (buy+sell) for 1h; >0.7=1.0, <0.3=0.1 |
+| Vol/Liq ratio | 0.10 | Sweet spot 3-3.5x = 1.0 |
 | Liquidity depth | 0.10 | $10k=0.3, $50k=0.7, $500k+=1.0 |
 | Holder count | 0.05 | <100=0.2, 500+=0.8, 5000+=1.0 |
-| Audit cleanliness | 0.10 | Both authorities disabled=1.0, both active=0.1 |
+| Audit cleanliness | 0.10 | Both authorities disabled=1.0, both active=0.3 |
 
 **Anti-chase multipliers** (applied post-scoring):
 - 1h change > 100%: score *= 0.2
 - 24h change > 500%: score *= 0.1
 - JupiterRecent + no organic score: score *= 0.5
 
-### 3.4 Edge Triple Safety Gate
+### 3.4 Edge 4-Layer Safety Gate
 
 **File:** `crates/flowpilot-edge/src/safety.rs:210-256`
 
-All three layers must pass (`shield_ok && audit_ok && tokensafe_ok`):
+All four layers must pass (`shield_ok && audit_ok && rugcheck_ok && bundler_ok`):
 
 1. **Jupiter Shield** (line 85-114): Queries `api.jup.ag/ultra/v1/shield?mints=<mint>`. Returns warnings list. Pass = empty warnings.
 
 2. **Token API Audit** (line 118-137): Checks `audit_mint_disabled` and `audit_freeze_disabled` fields from the `EdgeCandidate`. Both must be `true`. Exception: organic_score > 80 overrides.
 
-3. **Tokensafe Lite** (line 141-209): Queries Tokensafe API. Checks: `risk_score <= max_risk_score`, `can_sell != false`, `has_liquidity`. Has 6-second rate limiter and 30-minute cache.
+3. **RugCheck** (line 141-209): Free on-chain risk analysis via `api.rugcheck.xyz`. Checks for danger-level risks: authority status, LP lock, holder concentration. No API key required. Fail-closed: API errors block the token.
+
+4. **Bundler detection**: Solana Tracker bundler concentration check. Detects tokens with high bundler activity (coordinated buys). Fail-open: API errors skip this check.
 
 ---
 
@@ -545,9 +548,10 @@ Edit the weights in `crates/flowpilot-edge/src/scoring.rs:24-30`:
 
 ```rust
 let mut score = source * 0.15
-    + momentum * 0.25
+    + momentum * 0.20
     + organic * 0.20
-    + vol_liq * 0.15
+    + buy_pressure * 0.10
+    + vol_liq * 0.10
     + depth * 0.10
     + holders * 0.05
     + audit * 0.10;

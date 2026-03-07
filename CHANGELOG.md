@@ -29,7 +29,7 @@ When releasing, move `[Unreleased]` entries to a new version heading with the da
 - **LP management** (`flowpilot-lp`): Orca Whirlpool concentrated liquidity positions, impermanent loss tracking, fee compounding, and multiple rebalance strategies (centered, fee-aware, volatility-adaptive)
 - **DCA strategy** (`flowpilot-dca`): dollar-cost averaging with configurable intervals and price bounds
 - **Alpha signal strategy** (`flowpilot-alpha`): 8-step tick cycle (scan, filter, budget, safety, enter, monitor, exit, save) with Jupiter Token API + DexScreener scanning, Tokensafe safety gate, Jupiter Ultra execution
-- **Edge signal strategy** (`flowpilot-edge`): 6-step tick cycle with multi-source scoring (7-factor weighted), triple safety gate (Jupiter Shield + audit + Tokensafe), on-chain graduated exits (TP1/TP2/TP3 + trailing stop) via Jupiter Trigger API, copy trading support, paper mode
+- **Edge signal strategy** (`flowpilot-edge`): 6-step tick cycle with multi-source scoring (8-factor weighted), 4-layer safety gate (Jupiter Shield + audit + RugCheck + bundler detection), on-chain graduated exits (TP1/TP2/TP3 + trailing stop) via Jupiter Trigger API, copy trading support, paper mode
 - **Risk management** (`flowpilot-risk`): 5-step order gate (circuit breaker, daily loss, open orders, position size, stop-loss), portfolio drawdown circuit breaker with cooldown
 - **P&L tracking** (`flowpilot-pnl`): SQLite-backed trade persistence, realized P&L, win/loss tracking
 - **Analytics** (`flowpilot-analytics`): performance metrics (win rate, profit factor, expectancy), trade export (CSV/JSON), Form 8949 tax report generation (FIFO/LIFO/HIFO)
@@ -51,7 +51,7 @@ When releasing, move `[Unreleased]` entries to a new version heading with the da
 
 - Token decimal normalization in alpha and edge strategies (Jupiter returns raw lamports)
 - Risk gate wired into alpha and edge strategy entry flows
-- Made Tokensafe safety check optional (configurable per strategy)
+- Made safety check optional (configurable per strategy)
 - Resolved clippy warnings, dependency issues, and test failures from audit
 
 ### Security

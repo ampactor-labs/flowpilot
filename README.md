@@ -2,7 +2,7 @@
 
 Automated Solana token trading. Discovers trending tokens, filters for safety, and executes swaps via Jupiter.
 
-The primary strategy is **edge** — multi-source signal scoring, triple safety gate (authority checks + honeypot detection + on-chain holder analysis via [TokenSafe](https://tokensafe-production.up.railway.app)), graduated take-profit exits via Jupiter Trigger API, and dynamic trailing stop-loss. Designed for micro-capital portfolios ($20+).
+The primary strategy is **edge** — multi-source signal scoring, 4-layer safety gate (Jupiter Shield + Token API audit + RugCheck + bundler detection), graduated take-profit exits via Jupiter Trigger API, and dynamic trailing stop-loss. Designed for micro-capital portfolios ($20+).
 
 Other strategies (grid, arb, LP, DCA, alpha) exist in the codebase but edge is the active focus.
 
@@ -14,7 +14,7 @@ cargo build --release
 
 # 2. Configure
 cp .env.example .env
-# Edit .env: set SOLANA_KEYPAIR_PATH, TELEGRAM_BOT_TOKEN, TOKENSAFE_API_KEY, JUP_API_KEY
+# Edit .env: set SOLANA_KEYPAIR_PATH, TELEGRAM_BOT_TOKEN, JUP_API_KEY
 
 # 3. Paper trade (default — no real money)
 cargo run -p flowpilot -- run -c config/edge.toml --strategy edge
@@ -27,8 +27,8 @@ cargo run -p flowpilot -- run -c config/edge.toml --strategy edge
 ## How Edge Works
 
 ```
-Scanner + CopyTrader → Scorer → Triple Safety Gate → Jupiter Ultra → Trigger Orders
-  discover tokens       rank     Shield+Audit+TokenSafe  buy token    TP1/TP2/TP3 + trailing stop
+Scanner + CopyTrader → Scorer → 4-Layer Safety Gate → Jupiter Ultra → Trigger Orders
+  discover tokens       rank     Shield+Audit+RugCheck+Bundler  buy token    TP1/TP2/TP3 + trailing stop
 ```
 
 Every `fast_tick_secs` (15s), edge runs a 5-step tick cycle:
@@ -46,22 +46,24 @@ Every `fast_tick_secs` (15s), edge runs a 5-step tick cycle:
 | Factor | Weight | Description |
 |---|---|---|
 | Source quality | 15% | CopyTrade 1.0, OrganicScore 0.9, Trending 0.8, Boosted 0.7, TopTraded 0.6, Recent 0.5 |
-| Momentum | 25% | Sweet spot: 5–30% 1h gain. Multi-timeframe bonus if 5m and 1h both positive |
+| Momentum | 20% | Sweet spot: 5–15% 1h gain. Multi-timeframe bonus if 5m and 1h both positive |
 | Organic score | 20% | Jupiter organic score 0–100 (filters wash trading) |
-| Volume/liquidity | 15% | Turnover relative to pool size |
+| Buy pressure | 10% | Buy/sell ratio for 1h; >0.7 = strong accumulation |
+| Volume/liquidity | 10% | Turnover relative to pool size |
 | Liquidity depth | 10% | Raw pool liquidity |
 | Holder count | 5% | Token distribution |
 | Audit cleanliness | 10% | Mint + freeze authorities renounced |
 
-Anti-chase: score ×0.2 if 1h > +100%, ×0.1 if 24h > +500%.
+Anti-chase: score ×0.2 if 1h > +200%, ×0.1 if 24h > +500%.
 
-### Triple Safety Gate
+### 4-Layer Safety Gate
 
-Every candidate passes three layers before entry:
+Every candidate passes four layers before entry:
 
 1. **Shield** — basic sanity: mint/freeze authority status, token age, liquidity existence
 2. **Audit** — configurable field checks (organic score thresholds, authority requirements)
-3. **TokenSafe** — full on-chain analysis via `/v1/check`: holder concentration, LP lock status, honeypot detection, Token-2022 extensions. Rejects `risk_score > max_risk_score` (default: 30) and partial-confidence results
+3. **RugCheck** — free on-chain risk analysis: authority status, LP lock, holder concentration. Fail-closed: API errors block the token
+4. **Bundler detection** — Solana Tracker bundler concentration check. Fail-open: API errors skip this check
 
 ### Graduated Take-Profit
 
@@ -137,7 +139,7 @@ min_signal_score = 0.3              # Minimum composite score (0.0–1.0)
 min_liquidity_usd = 10000.0
 min_volume_24h = 5000.0
 min_price_change_1h = 2.0
-max_risk_score = 30                 # TokenSafe threshold (0 = safest, 100 = riskiest)
+max_risk_score = 30                 # RugCheck danger threshold
 
 # ── Dynamic Sizing ──
 seed_budget_usd = "20.00"
@@ -171,10 +173,6 @@ min_sol_reserve = 0.01              # Absolute floor — halt if below
 gas_topup_enabled = true
 est_sol_per_trade = 0.005           # ~0.002–0.005 SOL per Jupiter Ultra swap
 gas_topup_runway_trades = 5         # Topup when < 5 trades of gas left
-tokensafe_url = "https://tokensafe-production.up.railway.app"
-tokensafe_api_key = "${TOKENSAFE_API_KEY}"
-tokensafe_enabled = true
-
 # ── Copy Trading (opt-in) ──
 copy_trade_enabled = false
 copy_wallets = []
@@ -193,7 +191,6 @@ data_dir = "data/edge"
 SOLANA_KEYPAIR_PATH=/path/to/keypair.json
 
 # Required for edge
-TOKENSAFE_API_KEY=tks_...           # Enterprise access: 600/min, no delays
 JUP_API_KEY=...                     # Higher rate limits on Jupiter APIs
 
 # Notifications
@@ -266,8 +263,7 @@ Note: reset does NOT cancel on-chain Jupiter Trigger orders. If you have live tr
 1. Paper trade for 2+ hours — verify entries, exits, trailing stops, Telegram alerts
 2. Wallet has >= `seed_budget_usd` in USDC ($20 default + gas topup headroom)
 3. Wallet has >= 0.02 SOL (above the 0.01 absolute floor)
-4. `TOKENSAFE_API_KEY` is set and valid
-5. `JUP_API_KEY` is set and valid
+4. `JUP_API_KEY` is set and valid
 6. Reset edge state: `flowpilot reset -c config/edge.toml --strategy edge`
 7. Edit `config/edge.toml`: set `paper_mode = false` and `mode = "live"`
 8. Run: `cargo run -p flowpilot -- run -c config/edge.toml --strategy edge`
@@ -300,7 +296,7 @@ All financial math uses `rust_decimal::Decimal` — never floating point for mon
 
 ## Risks
 
-- **Rug risk**: triple safety gate reduces but does not eliminate scam exposure. Never risk more than you can lose.
+- **Rug risk**: 4-layer safety gate reduces but does not eliminate scam exposure. Never risk more than you can lose.
 - **Slippage**: low-liquidity tokens have wide spreads. Tiered slippage helps but can't eliminate it.
 - **Jupiter Trigger API**: exits depend on Jupiter's keeper network. Keepers may be slow or temporarily unavailable.
 - **On-chain fees**: each entry places 4 trigger orders (TP1, TP2, TP3, stop). Each costs SOL gas.
@@ -313,13 +309,13 @@ All financial math uses `rust_decimal::Decimal` — never floating point for mon
 - Never commit `.env` or keypair files — they're in `.gitignore`
 - Use a **dedicated bot wallet** with only trading funds
 - Set tight risk limits in `[risk]` — the circuit breaker is your safety net
-- `TOKENSAFE_API_KEY` and `JUP_API_KEY` should only be in `.env`, never in config files
+- `JUP_API_KEY` should only be in `.env`, never in config files
 
 ## Troubleshooting
 
 **"no candidates found" every cycle** — normal when the market is quiet. Candidates must pass all filters. Lower `min_price_change_1h` or `min_signal_score` to widen the funnel.
 
-**"tokensafe rate limited" / 429** — set `TOKENSAFE_API_KEY` for enterprise access (600/min). Free tier is ~10/min.
+**"rugcheck request failed"** — RugCheck is a free API with no key required. If it's returning errors, the service may be temporarily down. Tokens are rejected (fail-closed) when RugCheck is unavailable.
 
 **"Jupiter Ultra swap failed"** — check USDC + SOL balance. May be insufficient liquidity or temporary API issues.
 

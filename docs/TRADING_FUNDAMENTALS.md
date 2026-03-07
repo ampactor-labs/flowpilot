@@ -330,15 +330,16 @@ Both alpha and edge discover tokens through multiple sources:
 
 Source: `crates/flowpilot-edge/src/scoring.rs:12-44`
 
-Edge computes a 7-factor composite score (0.0-1.0):
+Edge computes an 8-factor composite score (0.0-1.0):
 
 ```
-score = source_quality * 0.15
-      + momentum       * 0.25
-      + organic_score  * 0.20
-      + vol_liq_ratio  * 0.15
-      + liquidity_depth * 0.10
-      + holder_count   * 0.05
+score = source_quality    * 0.15
+      + momentum          * 0.20
+      + organic_score     * 0.20
+      + buy_pressure      * 0.10
+      + vol_liq_ratio     * 0.10
+      + liquidity_depth   * 0.10
+      + holder_count      * 0.05
       + audit_cleanliness * 0.10
 ```
 
@@ -355,10 +356,11 @@ Multi-timeframe alignment bonus (+0.2) if 5m and 1h both positive.
 `risk_score > max_risk_score`, `can_sell == false`, or `has_liquidity == false`.
 Source: `crates/flowpilot-alpha/src/safety.rs`.
 
-**Edge**: triple-layer gate (all must pass):
+**Edge**: 4-layer gate (all must pass):
 1. Jupiter Shield — warning-free
 2. Token API audit — mint and freeze authorities disabled
-3. Tokensafe — risk_score, honeypot, liquidity checks
+3. RugCheck — on-chain risk analysis (authorities, LP, holders)
+4. Bundler detection — Solana Tracker bundler concentration
 Source: `crates/flowpilot-edge/src/safety.rs` (full implementation at lines 80-248).
 
 ### Position Management
@@ -390,8 +392,8 @@ Position entries apply a `min_signal_score` filter (edge) and a
 already moved parabolically are penalized by the scoring anti-chase multipliers.
 
 The alpha scanner scans at most 5 candidates per cycle for safety checking
-(respecting the 6-second Tokensafe rate limit). Only the first safe candidate
-triggers an entry per cycle.
+(respecting the 6-second Tokensafe rate limit for alpha's safety gate). Only
+the first safe candidate triggers an entry per cycle.
 
 ---
 

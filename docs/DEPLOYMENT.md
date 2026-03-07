@@ -10,7 +10,7 @@ Step-by-step guide for deploying flowpilot on a Linux VPS (Ubuntu/Debian).
 - **RAM:** Minimum 4 GB (the Solana SDK requires ~2 GB during compilation)
 - **Disk:** 10 GB free (source + build artifacts + data)
 - **CPU:** 2+ cores recommended for build speed
-- **Network:** Outbound HTTPS access to Solana RPC, Jupiter API, Tokensafe
+- **Network:** Outbound HTTPS access to Solana RPC, Jupiter API, RugCheck
 
 ---
 
@@ -122,7 +122,6 @@ keypair_path = "/home/flowpilot/.config/solana/id.json"
 enabled = true
 paper_mode = true    # Set false ONLY for live trading
 seed_budget_usd = "20.00"
-tokensafe_url = "https://tokensafe-production.up.railway.app"
 data_dir = "data/edge"
 # jupiter_api_key = "${JUP_API_KEY}"
 ```

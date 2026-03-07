@@ -1,10 +1,13 @@
-//! Safety gate (Jupiter Shield + Token API audit + RugCheck).
+//! Safety gate: 4-layer token safety validation.
 //!
-//! Three layers must pass for a token to be considered safe:
+//! Four layers must pass for a token to be considered safe:
 //!
 //! 1. **Jupiter Shield** — free, fast honeypot/warning check via Jupiter's shield endpoint.
 //! 2. **Token API audit** — mint/freeze authority checks from EdgeCandidate audit fields.
 //! 3. **RugCheck** — free on-chain risk analysis (authority, LP, holder concentration).
+//!    Fail-closed: API errors block the token.
+//! 4. **Bundler detection** — Solana Tracker bundler concentration check.
+//!    Fail-open: API errors skip this check (supplementary, unreliable API).
 //!
 //! For high-conviction sources (CopyTrade, PumpFunGraduated), audit + RugCheck are
 //! bypassed since those tokens may be too new for indexing. Shield always runs.
@@ -43,7 +46,7 @@ impl EdgeSafetyGate {
             http: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(10))
                 .build()
-                .expect("failed to build reqwest client"),
+                .unwrap_or_else(|_| reqwest::Client::new()),
             cache: Mutex::new(HashMap::new()),
             solana_tracker: None,
         }
@@ -233,15 +236,15 @@ impl EdgeSafetyGate {
         let response = match self.http.get(&url).send().await {
             Ok(r) => r,
             Err(e) => {
-                warn!(mint, error = %e, "rugcheck request failed, treating as unknown");
-                return (true, "Unknown".to_string()); // fail-open: don't block on API errors
+                warn!(mint, error = %e, "rugcheck request failed, blocking (fail-closed)");
+                return (false, "Unknown".to_string()); // fail-closed: block on API errors
             }
         };
 
         if !response.status().is_success() {
             let status = response.status();
-            warn!(mint, %status, "rugcheck returned non-200");
-            return (true, "Unknown".to_string());
+            warn!(mint, %status, "rugcheck returned non-200, blocking (fail-closed)");
+            return (false, "Unknown".to_string());
         }
 
         #[derive(Debug, Deserialize)]
@@ -265,8 +268,8 @@ impl EdgeSafetyGate {
         let body: RugCheckSummary = match response.json().await {
             Ok(b) => b,
             Err(e) => {
-                warn!(mint, error = %e, "rugcheck parse failed");
-                return (true, "Unknown".to_string());
+                warn!(mint, error = %e, "rugcheck parse failed, blocking (fail-closed)");
+                return (false, "Unknown".to_string());
             }
         };
 
@@ -336,6 +339,16 @@ impl SafetyGate for EdgeSafetyGate {
         candidate: Option<&EdgeCandidate>,
     ) -> anyhow::Result<SafetyResult> {
         let now = chrono::Utc::now().timestamp();
+
+        // Check cache first (30-minute TTL)
+        if let Ok(cache) = self.cache.lock() {
+            if let Some((cached_result, cached_at)) = cache.get(mint) {
+                if now - cached_at < 1800 {
+                    info!(mint, age_secs = now - cached_at, "safety cache hit");
+                    return Ok(cached_result.clone());
+                }
+            }
+        }
 
         // Layer 1: Jupiter Shield.
         let (shield_ok, shield_warnings) = self.check_jupiter_shield(mint).await;
@@ -592,7 +605,7 @@ mod tests {
             cache.insert(mint.to_string(), (stale_result.clone(), now - 1801));
         }
 
-        // The cache check in check_tokensafe uses: now - cached_at < 1800
+        // The cache check in check() uses: now - cached_at < 1800
         // A 1801s old entry should NOT be returned from cache.
         // We verify by checking the cache directly that the entry is stale.
         {

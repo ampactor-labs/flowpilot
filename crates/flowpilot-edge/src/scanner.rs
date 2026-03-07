@@ -146,7 +146,7 @@ impl EdgeScanner {
         let http = reqwest::Client::builder()
             .user_agent("flowpilot-edge/0.1")
             .build()
-            .expect("failed to build reqwest client");
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self { config, http }
     }
 

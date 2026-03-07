@@ -7,6 +7,7 @@ use chrono::{Duration, Utc};
 use rust_decimal::Decimal;
 use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::Path;
 use tracing::{debug, info, warn};
 
@@ -24,6 +25,9 @@ struct PositionFileData {
     cumulative_realized_pnl: Decimal,
     /// Active + recently closed positions.
     positions: Vec<Position>,
+    /// Recently closed mints with timestamps — survives restart for re-entry cooldown.
+    #[serde(default)]
+    recently_closed: HashMap<String, i64>,
 }
 
 /// Manages the lifecycle of edge trading positions.
@@ -32,6 +36,8 @@ pub struct EdgePositionManager {
     config: EdgeConfig,
     /// Accumulated realized P&L from all closed positions (including pruned).
     cumulative_realized_pnl: Decimal,
+    /// Recently closed mints — externally managed, persisted through save/load.
+    recently_closed: HashMap<String, i64>,
 }
 
 impl EdgePositionManager {
@@ -41,7 +47,18 @@ impl EdgePositionManager {
             positions: Vec::new(),
             config,
             cumulative_realized_pnl: Decimal::ZERO,
+            recently_closed: HashMap::new(),
         }
+    }
+
+    /// Get a reference to recently_closed for external use.
+    pub fn recently_closed(&self) -> &HashMap<String, i64> {
+        &self.recently_closed
+    }
+
+    /// Set the recently_closed map (called from strategy to sync state).
+    pub fn set_recently_closed(&mut self, map: HashMap<String, i64>) {
+        self.recently_closed = map;
     }
 
     /// Open a new position with trigger order references.
@@ -412,9 +429,7 @@ impl EdgePositionManager {
                 Decimal::try_from(budget_multiplier_f64.sqrt()).unwrap_or(Decimal::ONE);
             let adjusted_target_usd = self.config.target_position_usd * target_multiplier;
 
-            let raw = (budget / adjusted_target_usd)
-                .to_string()
-                .parse::<f64>()
+            let raw = rust_decimal::prelude::ToPrimitive::to_f64(&(budget / adjusted_target_usd))
                 .unwrap_or(0.0) as usize;
             raw.clamp(self.config.min_positions, self.config.max_positions_cap)
         } else {
@@ -560,12 +575,24 @@ impl EdgePositionManager {
             })
             .collect();
 
+        // Filter recently_closed to entries within last 30 minutes
+        let now = chrono::Utc::now().timestamp();
+        let recent: HashMap<String, i64> = self
+            .recently_closed
+            .iter()
+            .filter(|(_, ts)| now - **ts < 1800)
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+
         let file_data = PositionFileData {
             cumulative_realized_pnl: pnl_from_pruned,
             positions: to_persist.into_iter().cloned().collect(),
+            recently_closed: recent,
         };
         let json = serde_json::to_string_pretty(&file_data)?;
-        std::fs::write(&path, json)?;
+        let tmp_path = path.with_extension("json.tmp");
+        std::fs::write(&tmp_path, &json)?;
+        std::fs::rename(&tmp_path, &path)?;
         debug!(
             path = %path.display(),
             count = file_data.positions.len(),
@@ -585,6 +612,10 @@ impl EdgePositionManager {
             if let Ok(file_data) = serde_json::from_str::<PositionFileData>(&data) {
                 self.positions = file_data.positions;
                 self.cumulative_realized_pnl = file_data.cumulative_realized_pnl;
+                self.recently_closed = file_data.recently_closed;
+                // Prune entries older than 30 minutes on load
+                let now = chrono::Utc::now().timestamp();
+                self.recently_closed.retain(|_, ts| now - *ts < 1800);
             } else {
                 self.positions = serde_json::from_str(&data)?;
                 self.cumulative_realized_pnl = Decimal::ZERO;

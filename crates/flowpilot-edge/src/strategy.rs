@@ -333,6 +333,28 @@ impl EdgeStrategy {
             }
             EdgeCommand::Reset => {
                 info!("resetting edge positions via Telegram");
+                // Cancel open trigger orders before reset (same as teardown)
+                if !self.config.paper_mode {
+                    let open_order_ids: Vec<String> = self
+                        .positions
+                        .open_positions()
+                        .iter()
+                        .flat_map(|p| p.trigger_orders.iter())
+                        .filter(|o| o.status == TriggerOrderStatus::Open)
+                        .map(|o| o.order_id.clone())
+                        .collect();
+                    if !open_order_ids.is_empty() {
+                        info!(
+                            count = open_order_ids.len(),
+                            "cancelling open trigger orders on reset"
+                        );
+                        for order_id in &open_order_ids {
+                            if let Err(e) = self.trigger.cancel_order(order_id).await {
+                                warn!(order_id, error = %e, "failed to cancel trigger on reset");
+                            }
+                        }
+                    }
+                }
                 self.positions = EdgePositionManager::new(self.config.clone());
                 if let Err(e) = self.positions.save() {
                     error!(error = %e, "failed to save after reset");
@@ -361,32 +383,40 @@ impl EdgeStrategy {
         .to_u64()
         .unwrap_or(0);
 
-        if raw_amount > 0 {
-            let order = SwapOrder {
-                input_mint: pos.mint.clone(),
-                output_mint: USDC_MINT.to_string(),
-                amount_lamports: raw_amount,
-                slippage_bps: Some(self.config.slippage_exit_bps),
-                output_decimals: Some(6),
-                input_decimals: Some(pos.token_decimals),
-                pool_liquidity_usd: None,
-            };
-            match self.executor.execute_swap(&order).await {
-                Ok(r) => {
-                    info!(symbol = %pos.symbol, sig = %r.signature, "force-closed position");
-                }
-                Err(e) => {
-                    error!(symbol = %pos.symbol, error = %e, "force-sell failed on manual close");
-                }
+        if raw_amount == 0 {
+            // No tokens left — safe to close tracking
+            self.positions.close_position(&pos.id, reason);
+            self.recently_closed
+                .insert(pos.mint.clone(), chrono::Utc::now().timestamp());
+            if let Err(e) = self.positions.save() {
+                error!(error = %e, "failed to save after force-close");
             }
+            return;
         }
 
-        self.positions.close_position(&pos.id, reason);
-        // Track mint for re-entry cooldown
-        self.recently_closed
-            .insert(pos.mint.clone(), chrono::Utc::now().timestamp());
-        if let Err(e) = self.positions.save() {
-            error!(error = %e, "failed to save after force-close");
+        let order = SwapOrder {
+            input_mint: pos.mint.clone(),
+            output_mint: USDC_MINT.to_string(),
+            amount_lamports: raw_amount,
+            slippage_bps: Some(self.config.slippage_exit_bps),
+            output_decimals: Some(6),
+            input_decimals: Some(pos.token_decimals),
+            pool_liquidity_usd: None,
+        };
+        match self.executor.execute_swap(&order).await {
+            Ok(r) => {
+                info!(symbol = %pos.symbol, sig = %r.signature, "force-closed position");
+                self.positions.close_position(&pos.id, reason);
+                self.recently_closed
+                    .insert(pos.mint.clone(), chrono::Utc::now().timestamp());
+                if let Err(e) = self.positions.save() {
+                    error!(error = %e, "failed to save after force-close");
+                }
+            }
+            Err(e) => {
+                error!(symbol = %pos.symbol, error = %e,
+                    "force-sell failed — position kept open, will retry");
+            }
         }
     }
 
@@ -1071,6 +1101,23 @@ impl EdgeStrategy {
         let open_order_ids: std::collections::HashSet<String> =
             api_orders.iter().map(|o| o.order_id.clone()).collect();
 
+        // Staleness guard: if API returns zero orders but we track open ones, treat as API error
+        let tracked_open_count: usize = self
+            .positions
+            .open_positions()
+            .iter()
+            .flat_map(|p| p.trigger_orders.iter())
+            .filter(|o| o.status == TriggerOrderStatus::Open)
+            .count();
+        if api_orders.is_empty() && tracked_open_count > 0 {
+            warn!(
+                tracked = tracked_open_count,
+                "trigger API returned zero orders but we track {} — treating as API error",
+                tracked_open_count
+            );
+            return;
+        }
+
         let open_positions: Vec<_> = self
             .positions
             .open_positions()
@@ -1108,7 +1155,15 @@ impl EdgeStrategy {
                     let human_tokens =
                         Decimal::from(order.amount) / Decimal::from(10u64.pow(pos_decimals as u32));
                     let usd_received = human_tokens * order.target_price;
-                    let pnl = usd_received - pos_entry_usd;
+                    let raw_total_amount: Decimal =
+                        trigger_orders.iter().map(|o| Decimal::from(o.amount)).sum();
+                    let fill_fraction = if raw_total_amount > Decimal::ZERO {
+                        Decimal::from(order.amount) / raw_total_amount
+                    } else {
+                        Decimal::ONE
+                    };
+                    let cost_for_fill = pos_entry_usd * fill_fraction;
+                    let pnl = usd_received - cost_for_fill;
                     let tier_str = format!(
                         "{:?}",
                         order
@@ -1171,8 +1226,10 @@ impl EdgeStrategy {
                     }
 
                     // Record sell trade in risk manager
-                    let exit_price = if order.amount > 0 {
-                        usd_received / Decimal::from(order.amount)
+                    let human_amount =
+                        Decimal::from(order.amount) / Decimal::from(10u64.pow(pos_decimals as u32));
+                    let exit_price = if human_amount > Decimal::ZERO {
+                        usd_received / human_amount
                     } else {
                         Decimal::ZERO
                     };
@@ -2036,7 +2093,7 @@ impl EdgeStrategy {
                 );
                 continue;
             }
-            // Safety gate (triple check)
+            // 4-layer safety gate: Shield + Audit + RugCheck + Bundler
             let safety = match self.safety.check(&candidate.mint, Some(candidate)).await {
                 Ok(s) => s,
                 Err(e) => {
@@ -2062,7 +2119,7 @@ impl EdgeStrategy {
                     warnings = ?safety.shield_warnings,
                     "safety rejected"
                 );
-                // Rate limit between Tokensafe calls
+                // Rate limit between safety checks
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             }
@@ -2765,6 +2822,29 @@ impl EdgeStrategy {
             return Ok(());
         }
 
+        // Risk gate: prevent entry if circuit breaker or limits are tripped
+        {
+            let portfolio = self.build_portfolio();
+            let check_order = NewOrder {
+                pair: TradePair::new(&mint, "USDC"),
+                side: OrderSide::Buy,
+                order_type: OrderType::Market,
+                price: None,
+                quantity: Decimal::ZERO,
+                client_order_id: format!("edge-scout-{}", uuid::Uuid::new_v4()),
+            };
+            let decision = self
+                .risk_gate
+                .read()
+                .await
+                .check_order(&check_order, &portfolio)
+                .await;
+            if matches!(decision, RiskDecision::Rejected { .. }) {
+                info!(mint = %mint, "scout_and_scale blocked by risk gate");
+                return Ok(());
+            }
+        }
+
         let is_fresh_grad = matches!(
             source,
             SignalSource::PumpFunGraduated | SignalSource::BondingCurveEntry
@@ -2861,7 +2941,21 @@ impl EdgeStrategy {
         let score = crate::scoring::score_pumpfun_candidate(&intel_result);
         info!(mint = %mint, score = score, "intel gathered and scored");
 
-        let mut token_amount_raw = swap_res.out_amount.parse::<u64>().unwrap_or(0);
+        let mut token_amount_raw = match swap_res.out_amount.parse::<u64>() {
+            Ok(v) if v > 0 => v,
+            Ok(_) => {
+                error!(out_amount = %swap_res.out_amount, "swap returned zero tokens");
+                return Err(anyhow::anyhow!("swap returned zero tokens"));
+            }
+            Err(e) => {
+                error!(out_amount = %swap_res.out_amount, error = %e, "failed to parse swap out_amount");
+                return Err(anyhow::anyhow!(
+                    "failed to parse out_amount '{}': {}",
+                    swap_res.out_amount,
+                    e
+                ));
+            }
+        };
         let min_score = self.config.min_signal_score;
         let mut total_invested_usd = scout_usd;
 
@@ -3076,7 +3170,7 @@ impl EdgeStrategy {
             if token_amount_raw > 0 {
                 let dump_order = SwapOrder {
                     input_mint: mint.clone(),
-                    output_mint: "So11111111111111111111111111111111111111112".to_string(), // WSOL
+                    output_mint: USDC_MINT.to_string(),
                     amount_lamports: token_amount_raw,
                     slippage_bps: Some(self.config.slippage_emergency_bps),
                     output_decimals: None,
@@ -3113,6 +3207,63 @@ impl Strategy for EdgeStrategy {
         self.positions
             .load()
             .map_err(|e| FlowpilotError::Config(format!("failed to load positions: {e}")))?;
+
+        // Reconcile trigger orders: detect orders that filled while we were offline
+        if !self.config.paper_mode {
+            match self.trigger.open_orders().await {
+                Ok(api_orders) => {
+                    let on_chain_ids: HashSet<String> =
+                        api_orders.iter().map(|o| o.order_id.clone()).collect();
+                    let mut reconciled = 0u32;
+                    // Collect fills first to avoid borrow conflict with positions
+                    let fills: Vec<(String, String, Decimal)> = self
+                        .positions
+                        .open_positions()
+                        .iter()
+                        .flat_map(|pos| {
+                            pos.trigger_orders
+                                .iter()
+                                .filter(|o| {
+                                    o.status == TriggerOrderStatus::Open
+                                        && !on_chain_ids.contains(&o.order_id)
+                                })
+                                .map(move |order| {
+                                    let human_tokens = Decimal::from(order.amount)
+                                        / Decimal::from(10u64.pow(pos.token_decimals as u32));
+                                    let usd_received = human_tokens * order.target_price;
+                                    (pos.id.clone(), order.order_id.clone(), usd_received)
+                                })
+                        })
+                        .collect();
+                    for (pos_id, order_id, usd_received) in &fills {
+                        info!(
+                            position = %pos_id,
+                            order = %order_id,
+                            "reconciliation: trigger order filled while offline"
+                        );
+                        self.positions.record_trigger_fill(
+                            pos_id,
+                            order_id,
+                            *usd_received,
+                            format!("reconcile-{}", order_id),
+                        );
+                        reconciled += 1;
+                    }
+                    if reconciled > 0 {
+                        info!(
+                            count = reconciled,
+                            "startup reconciliation: marked {} trigger fills", reconciled
+                        );
+                        if let Err(e) = self.positions.save() {
+                            error!(error = %e, "failed to save after startup reconciliation");
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!(error = %e, "failed to query trigger orders for startup reconciliation");
+                }
+            }
+        }
 
         let (_, open, closed, win_rate) = self.positions.summary();
         let effective = self.positions.effective_budget();

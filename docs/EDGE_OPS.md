@@ -78,9 +78,8 @@ helius_api_key = "${HELIUS_API_KEY}"   # required for copy trading
 | `min_liquidity_usd` | 10000 | Minimum pool liquidity |
 | `min_volume_24h` | 5000 | Minimum 24h volume |
 | `min_price_change_1h` | 2.0 | Minimum 1h price change % |
-| `max_risk_score` | 30 | Maximum TokenSafe risk score |
+| `max_risk_score` | 30 | Maximum risk score (RugCheck danger threshold) |
 | `min_token_age_hours` | 1.0 | Reject tokens younger than this |
-| `tokensafe_partial_tolerance` | 20 | Accept partial-data tokens with risk <= this |
 
 ### Exit Rules
 
@@ -118,7 +117,7 @@ helius_api_key = "${HELIUS_API_KEY}"   # required for copy trading
 ### Log Patterns to Watch
 
 - `scanning for entries` — slow tick running, shows candidate count + budget
-- `tokensafe returned partial data confidence` — Helius checks timing out (normal on free tier)
+- `safety gate rejected` — candidate failed one of the 4 safety layers (normal, most tokens fail)
 - `loss cooldown active: raising entry bar` — recently lost, temporarily stricter
 - `circuit breaker active` — portfolio drawdown hit threshold, entries halted
 - `gas top-up succeeded` — auto USDC->SOL swap for gas
@@ -126,7 +125,7 @@ helius_api_key = "${HELIUS_API_KEY}"   # required for copy trading
 ### Common Error Patterns
 
 - `jupiter shield request failed` — Jupiter API down, tokens treated as unsafe (conservative)
-- `tokensafe request failed` — TokenSafe API unreachable
+- `rugcheck request failed` — RugCheck API unreachable (tokens rejected, fail-closed)
 - `exit placement retry limit exceeded` — trigger order API failing repeatedly, force-selling
 - `force-sell also failed, position stuck` — both trigger and market sell failed
 
@@ -135,7 +134,7 @@ helius_api_key = "${HELIUS_API_KEY}"   # required for copy trading
 **No entries happening:**
 - Check `scanning for entries` log — are there candidates?
 - Check signal scores — may be below `min_signal_score`
-- Check safety gate — TokenSafe may be rejecting everything (look for partial confidence)
+- Check safety gate — RugCheck may be rejecting everything (check for API errors in logs)
 - Check gas balance — may be paused due to low SOL
 - Check circuit breaker — portfolio drawdown may have triggered
 
@@ -148,10 +147,11 @@ helius_api_key = "${HELIUS_API_KEY}"   # required for copy trading
 - Or let `gas_topup_enabled = true` handle it (auto USDC->SOL swap)
 - Check with `/edge gas`
 
-**TokenSafe always degraded:**
-- Normal on Helius free tier — some checks timeout
-- `tokensafe_partial_tolerance = 20` accepts low-risk partial results
-- Upgrade to Helius paid tier ($49/mo) for reliable checks
+**RugCheck always failing:**
+- RugCheck is a free API — no API key needed
+- If consistently failing, the RugCheck service may be down
+- Tokens are rejected when RugCheck is unavailable (fail-closed behavior)
+- Check service status: `curl -s "https://api.rugcheck.xyz/v1/tokens/JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN/report/summary" | jq .`
 
 **Trigger order failed:**
 - Jupiter Trigger API may be rate-limiting or down

@@ -69,7 +69,7 @@ impl CopyTrader {
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
                 .build()
-                .expect("failed to build reqwest client"),
+                .unwrap_or_else(|_| reqwest::Client::new()),
             shared_wallets: None,
             solana_tracker: None,
         }
@@ -113,7 +113,11 @@ impl CopyTrader {
         let mut candidates = Vec::new();
 
         for (i, wallet) in wallets.iter().enumerate() {
-            let label = format!("{}...{}", &wallet[..4], &wallet[wallet.len() - 4..]);
+            let label = if wallet.len() >= 8 {
+                format!("{}...{}", &wallet[..4], &wallet[wallet.len() - 4..])
+            } else {
+                wallet.to_string()
+            };
             // Try Solana Tracker first, fall back to Helius
             if let Some(ref st) = self.solana_tracker {
                 match st.wallet_trades(wallet).await {

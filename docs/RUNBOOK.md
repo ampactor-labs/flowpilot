@@ -55,17 +55,13 @@ If using a paid RPC (Helius, QuickNode), test that endpoint instead:
 grep 'rpc_url' config/default.toml
 ```
 
-### 1.4 Test Tokensafe Connectivity
+### 1.4 Test RugCheck Connectivity
 
 ```bash
-# For local Tokensafe
-curl -s "http://localhost:3000/v1/check/lite?mint=JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN" | jq .risk_score
-
-# For hosted Tokensafe
-curl -s "https://tokensafe-production.up.railway.app/v1/check/lite?mint=JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN" | jq .risk_score
+curl -s "https://api.rugcheck.xyz/v1/tokens/JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN/report/summary" | jq .
 ```
 
-If Tokensafe is down and you still want to run edge, set `tokensafe_enabled = false` in config (tokens will only be checked via Jupiter Shield + audit fields).
+RugCheck is a free API with no key required. If it returns errors, the service may be temporarily down. When RugCheck is unavailable, tokens are rejected (fail-closed).
 
 ### 1.5 Verify Config Loads
 
@@ -262,17 +258,17 @@ cargo run -p flowpilot -- metrics --strategy edge
 - **Rate limits:** Jupiter free tier is limited. Get an API key at `jup.ag` and set `jupiter_api_key` in config
 - **Network errors:** Check if `api.jup.ag` or `lite-api.jup.ag` is reachable
 - **Slippage failures:** Increase `max_slippage_bps` (default 300 = 3%). Very volatile tokens may need 500+
-- The scanner has a 6-second rate limit between Tokensafe calls (hardcoded in `EdgeSafetyGate`)
+- RugCheck has no rate limit; if failing, the service may be temporarily down
 
-### 4.4 Tokensafe Timeouts
+### 4.4 RugCheck Errors
 
-**Symptom:** `tokensafe request failed`, `tokensafe parse failed`
+**Symptom:** `rugcheck request failed`, safety gate rejecting all tokens
 
 **Resolution:**
-1. Check if the service is running: `curl -s https://tokensafe-production.up.railway.app/health`
-2. If hosting locally: `docker ps` or check the Tokensafe process
-3. Temporary workaround: set `tokensafe_enabled = false` in edge config (reduces safety but allows operation)
-4. The safety gate has a 10-second HTTP timeout and 30-minute cache TTL (see `crates/flowpilot-edge/src/safety.rs:56-62`)
+1. Check if the service is reachable: `curl -s "https://api.rugcheck.xyz/v1/tokens/JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN/report/summary" | jq .`
+2. RugCheck is free with no API key — no configuration to fix on your end
+3. When RugCheck is down, all tokens are rejected (fail-closed behavior). The strategy will sit idle until the service recovers.
+4. The safety gate caches results to reduce redundant API calls (see `crates/flowpilot-edge/src/safety.rs`)
 
 ### 4.5 Position Stuck in NeedsExitPlacement
 
@@ -470,6 +466,6 @@ pgrep -a flowpilot
 | `trailing_stop_pct` | `[edge]`/`[alpha]` | `"15.0"` | Trailing stop from peak |
 | `max_position_age_hours` | `[edge]`/`[alpha]` | `48` | Force-close age |
 | `circuit_breaker_pct` | `[edge]` | `"25.0"` | Edge-specific drawdown halt |
-| `tokensafe_url` | `[edge]`/`[alpha]` | varies | Safety gate API endpoint |
+| `tokensafe_url` | `[alpha]` | varies | Alpha safety gate API endpoint (Tokensafe) |
 | `rpc_url` | `[solana]` | mainnet beta | Solana RPC endpoint |
 | `keypair_path` | `[solana]` | env var | Wallet keypair file |

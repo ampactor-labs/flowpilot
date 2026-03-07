@@ -40,7 +40,7 @@ impl PaperExecutor {
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
                 .build()
-                .expect("failed to build reqwest client"),
+                .unwrap_or_else(|_| reqwest::Client::new()),
             balance_usdc: Mutex::new(balance),
         }
     }
@@ -195,7 +195,7 @@ impl PaperTriggerManager {
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
                 .build()
-                .expect("failed to build reqwest client"),
+                .unwrap_or_else(|_| reqwest::Client::new()),
             orders: Mutex::new(Vec::new()),
         }
     }

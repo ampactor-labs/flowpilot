@@ -322,10 +322,10 @@ Centralizing limits in one `RiskManager` instead of per-strategy checks ensures:
 ### Context
 
 Alpha and Edge strategies depend on three external services: a token scanner
-(Jupiter/DexScreener HTTP APIs), a safety gate (Tokensafe HTTP API), and a swap
-executor (Jupiter Ultra API / on-chain transactions). These services are
-expensive to call in tests and have rate limits that make repeated real calls
-impractical in CI.
+(Jupiter/DexScreener HTTP APIs), a safety gate (Tokensafe for alpha, RugCheck +
+bundler detection for edge), and a swap executor (Jupiter Ultra API / on-chain
+transactions). These services are expensive to call in tests and have rate limits
+that make repeated real calls impractical in CI.
 
 Without dependency injection, tests would either hit real APIs (slow, flaky,
 rate-limited) or require complex HTTP mocking.
@@ -355,8 +355,9 @@ in their constructors, following standard dependency injection.
 
 - Mockall mocks are generated at compile time and type-checked, giving confidence
   that tests exercise real code paths.
-- Live implementations (`AlphaScanner`, `TokensafeClient`, `JupiterUltraExecutor`,
-  `EdgeTriggerManager`) are in separate files, keeping strategy logic clean.
+- Live implementations (`AlphaScanner`, `TokensafeClient` (alpha), `EdgeSafetyGate`
+  (edge), `JupiterUltraExecutor`, `EdgeTriggerManager`) are in separate files,
+  keeping strategy logic clean.
 - `PaperExecutor` and `PaperTriggerManager` in `crates/flowpilot-edge/src/paper.rs`
   provide a paper-mode implementation that simulates execution without hitting
   the blockchain.
@@ -375,10 +376,10 @@ in their constructors, following standard dependency injection.
 
 ---
 
-## ADR-007: Triple Safety Gate for Edge Trading
+## ADR-007: 4-Layer Safety Gate for Edge Trading
 
-**Status:** Accepted
-**Date:** 2024-12-01
+**Status:** Accepted (revised from Triple Safety Gate)
+**Date:** 2024-12-01 (revised 2026-03-06)
 **Source:** `crates/flowpilot-edge/src/safety.rs`
 
 ### Context
@@ -390,16 +391,18 @@ tokens frequently exhibit:
 - **Mint authority active**: developer can mint unlimited new tokens, diluting
   existing holders
 - **Wash trading**: artificial volume from bots, making the token appear popular
+- **Bundled launches**: coordinated buys from the same deployer to simulate demand
 
 A single safety check is insufficient because each data source has blind spots.
-Jupiter Shield is fast but may miss novel attack vectors. Tokensafe has deep
-analysis but has rate limits and latency. On-chain audit fields (mint/freeze
-authority) are authoritative but only catch one attack vector.
+Jupiter Shield is fast but may miss novel attack vectors. RugCheck provides deep
+on-chain analysis but may be temporarily unavailable. On-chain audit fields
+(mint/freeze authority) are authoritative but only catch one attack vector.
+Bundler detection catches coordinated launches that other layers miss.
 
 ### Decision
 
-Three independent safety layers, all of which must pass before a trade is
-executed. Implementation in `crates/flowpilot-edge/src/safety.rs:210-248`:
+Four independent safety layers, all of which must pass before a trade is
+executed. Implementation in `crates/flowpilot-edge/src/safety.rs`:
 
 **Layer 1 — Jupiter Shield** (`check_jupiter_shield`):
 Fast HTTP check via `GET /ultra/v1/shield?mints={mint}`. Returns a list of
@@ -412,34 +415,44 @@ struct (populated during scanning from Jupiter Token API). Both must be `Some(tr
 for the gate to pass. Exception: if `organic_score > 80.0`, this gate is relaxed
 (high organic activity is a strong signal of a legitimate token).
 
-**Layer 3 — Tokensafe lite** (`check_tokensafe`):
-Deep risk analysis via `GET /v1/check/lite?mint={mint}`. Checks risk score,
-honeypot detection, liquidity, and authority renouncement. Gate passes if:
-- `risk_score <= max_risk_score` (config, default 30)
-- `can_sell != Some(false)` (not a honeypot)
-- `has_liquidity == true`
+**Layer 3 — RugCheck** (`check_rugcheck`):
+Free on-chain risk analysis via `GET https://api.rugcheck.xyz/v1/tokens/{mint}/report/summary`.
+Checks for danger-level risks: authority status, LP lock, holder concentration.
+No API key required, no rate limit. Gate passes if the token has no danger-level
+risks flagged. Fail-closed: API errors block the token (conservative).
 
-A 30-minute result cache prevents redundant API calls. A 6-second rate limiter
-prevents exceeding the Tokensafe free tier.
+**Layer 4 — Bundler detection** (`check_bundler`):
+Solana Tracker bundler concentration check. Detects tokens where a high
+percentage of early buys came from coordinated bundler wallets. Fail-open:
+API errors skip this check (bundler data is supplementary, not critical).
 
-Composite decision: `is_safe = shield_ok && audit_ok && tokensafe_ok`.
+Composite decision: `is_safe = shield_ok && audit_ok && rugcheck_ok && bundler_ok`.
 
 ### Rationale
 
-Defense in depth: an attacker who can fool one layer still fails the other two.
-The three layers have complementary coverage:
-- Shield: warnings from Jupiter's reputation system
+Defense in depth: an attacker who can fool one layer still fails the others.
+The four layers have complementary coverage:
+- Shield: warnings from Jupiter's reputation system (fast, broad)
 - Audit: on-chain state (most authoritative, no API dependency)
-- Tokensafe: behavioral analysis (honeypot simulation, liquidity depth)
+- RugCheck: deep on-chain risk analysis (free, no key required, checks
+  authorities, LP lock, holder distribution)
+- Bundler: catches coordinated launch patterns that on-chain state alone
+  cannot detect
+
+RugCheck replaced Tokensafe (used in the original 3-layer gate) because:
+- RugCheck is free with no API key requirement
+- No rate limiting, eliminating the 6-second throttle bottleneck
+- Provides comparable coverage for danger-level risks
 
 ### Consequences
 
-- Three API calls per candidate adds ~1-3 seconds latency per safety check.
+- Four checks per candidate adds latency but no rate-limit bottleneck
+  (RugCheck has no rate limit, unlike the former Tokensafe 6-second throttle).
   Acceptable given the scanner tick interval is minutes.
-- If Tokensafe is unavailable, all tokens are rejected (fail-safe). This may
-  cause the strategy to sit idle during Tokensafe outages.
-- The 6-second Tokensafe rate limit bounds how many candidates can be checked
-  per minute to ~10. With `max_positions = 4`, this is sufficient.
+- If RugCheck is unavailable, tokens are rejected (fail-closed). This may
+  cause the strategy to sit idle during RugCheck outages.
+- Bundler detection is fail-open: if Solana Tracker is unavailable, this
+  check is skipped. This is intentional — bundler data is supplementary.
 - The audit field exception for `organic_score > 80.0` is a judgment call:
   high organic activity is a proxy for legitimacy but is not a guarantee.
   Lower the threshold or remove the exception for stricter operation.
