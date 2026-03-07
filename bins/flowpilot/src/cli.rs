@@ -112,6 +112,17 @@ pub enum Command {
         db: String,
     },
 
+    /// Cancel all open trigger orders and sell token balances to recover USDC
+    Cleanup {
+        /// Path to TOML config file
+        #[arg(short, long, default_value = "config/edge.toml")]
+        config: String,
+
+        /// Sell recovered tokens for USDC (default: just cancel orders)
+        #[arg(long)]
+        sell: bool,
+    },
+
     /// Reset strategy state (clear positions and start fresh)
     Reset {
         /// Which strategy to reset

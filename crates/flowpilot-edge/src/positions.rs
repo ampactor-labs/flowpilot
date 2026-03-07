@@ -191,8 +191,21 @@ impl EdgePositionManager {
             amount_sold = Decimal::from(order.amount) / divisor;
         }
 
-        // Record partial exit
-        if let Some(tier) = tier {
+        // Record partial exit — default to TrailingStop if tier unknown
+        // (orders from on-chain verification via open_orders() have tier: None)
+        let tier = tier.unwrap_or(ExitTier::TrailingStop);
+        {
+            // Guard: skip zero-amount fills (orders from on-chain verification with amount=0)
+            if amount_sold <= Decimal::ZERO {
+                warn!(
+                    position = %pos.id,
+                    symbol = %pos.symbol,
+                    order = %order_id,
+                    "trigger fill skipped — zero amount (on-chain verification order with no amount data)"
+                );
+                return;
+            }
+
             // Guard: skip if position already fully exited
             if pos.remaining_tokens <= Decimal::ZERO {
                 warn!(

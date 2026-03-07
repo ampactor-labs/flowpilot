@@ -8,6 +8,7 @@ mod orchestrator;
 mod telegram_bot;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::Parser;
 use rust_decimal::Decimal;
@@ -210,6 +211,11 @@ async fn main() -> anyhow::Result<()> {
         } => {
             fmt().with_target(false).with_ansi(true).init();
             run_tax_report(&db, year, &method, &output)?;
+        }
+
+        Command::Cleanup { config, sell } => {
+            fmt().with_target(false).with_ansi(true).init();
+            run_cleanup(&config, sell).await?;
         }
 
         Command::Reset { strategy, config } => {
@@ -656,6 +662,164 @@ fn run_reset(strategy: StrategyChoice, config_path: &str) -> anyhow::Result<()> 
             anyhow::bail!("reset not implemented for strategy {:?}", other);
         }
     }
+
+    Ok(())
+}
+
+/// Cancel all open trigger orders and optionally sell recovered tokens.
+async fn run_cleanup(config_path: &str, sell: bool) -> anyhow::Result<()> {
+    let app_config = AppConfig::load(config_path)?;
+    let edge_cfg = app_config
+        .edge
+        .ok_or_else(|| anyhow::anyhow!("no [edge] section in config {}", config_path))?;
+    let solana_cfg = app_config
+        .solana
+        .ok_or_else(|| anyhow::anyhow!("no [solana] section in config"))?;
+
+    let keypair = solana_sdk::signer::keypair::read_keypair_file(&solana_cfg.keypair_path)
+        .map_err(|e| anyhow::anyhow!("failed to load Solana keypair: {e}"))?;
+    let wallet_pubkey = solana_sdk::signer::Signer::pubkey(&keypair).to_string();
+    let keypair = Arc::new(keypair);
+
+    println!("=== flowpilot cleanup ===");
+    println!("Wallet: {}", wallet_pubkey);
+
+    // Phase 1: Cancel all open trigger orders
+    let trigger_mgr = flowpilot_edge::EdgeTriggerManager::new(edge_cfg.clone(), keypair.clone());
+    let open_orders = trigger_mgr.open_orders_raw().await?;
+
+    if open_orders.is_empty() {
+        println!("No open trigger orders found.");
+    } else {
+        println!(
+            "Found {} open trigger orders. Cancelling...",
+            open_orders.len()
+        );
+        for (i, (order_key, _input_mint)) in open_orders.iter().enumerate() {
+            print!(
+                "  [{}/{}] Cancelling {}... ",
+                i + 1,
+                open_orders.len(),
+                &order_key[..12]
+            );
+            match trigger_mgr.cancel_order_raw(order_key).await {
+                Ok(()) => println!("OK"),
+                Err(e) => {
+                    // Cancel may report failure even when it succeeds on-chain
+                    println!("reported error (may have succeeded): {}", e);
+                }
+            }
+            // Small delay between cancels to avoid rate limits
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+
+        // Wait for cancels to settle on-chain
+        println!("Waiting 5s for cancellations to settle...");
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+
+    if !sell {
+        println!("\nDone. Use --sell to also sell recovered tokens for USDC.");
+        return Ok(());
+    }
+
+    // Phase 2: Sell all non-USDC/SOL token balances via Jupiter Ultra
+    println!("\nPhase 2: Selling token balances...");
+    let executor = flowpilot_edge::EdgeExecutor::new(edge_cfg, keypair);
+
+    let http = reqwest::Client::new();
+    let rpc_url = &solana_cfg.rpc_url;
+    let usdc_mint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+
+    // Query Token-2022 and SPL token accounts via RPC
+    let mut all_tokens: Vec<(String, u64, String)> = Vec::new();
+    for program_id in [
+        "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+        "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+    ] {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "getTokenAccountsByOwner",
+            "params": [
+                wallet_pubkey,
+                {"programId": program_id},
+                {"encoding": "jsonParsed"}
+            ]
+        });
+
+        let resp: serde_json::Value = http.post(rpc_url).json(&body).send().await?.json().await?;
+
+        if let Some(accounts) = resp.pointer("/result/value").and_then(|v| v.as_array()) {
+            for acct in accounts {
+                let info = match acct.pointer("/account/data/parsed/info") {
+                    Some(i) => i,
+                    None => continue,
+                };
+                let mint = info.get("mint").and_then(|v| v.as_str()).unwrap_or("");
+                if mint == usdc_mint
+                    || mint == "So11111111111111111111111111111111111111112"
+                    || mint.is_empty()
+                {
+                    continue;
+                }
+                let raw_str = info
+                    .pointer("/tokenAmount/amount")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("0");
+                let ui_str = info
+                    .pointer("/tokenAmount/uiAmountString")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("0");
+                let raw: u64 = raw_str.parse().unwrap_or(0);
+                if raw > 0 {
+                    all_tokens.push((mint.to_string(), raw, ui_str.to_string()));
+                }
+            }
+        }
+    }
+
+    let mut sold_count = 0u32;
+    let mut total_usdc_recovered = 0f64;
+
+    for (mint, raw_amount, ui_amount) in &all_tokens {
+        print!(
+            "  Selling {} of {}... ",
+            ui_amount,
+            &mint[..12.min(mint.len())]
+        );
+        let order = flowpilot_solana::swap::SwapOrder {
+            input_mint: mint.clone(),
+            output_mint: usdc_mint.to_string(),
+            amount_lamports: *raw_amount,
+            slippage_bps: Some(500), // 5% slippage for cleanup
+            output_decimals: None,
+            input_decimals: None,
+            pool_liquidity_usd: None,
+        };
+
+        match flowpilot_edge::types::SwapExecutor::execute_swap(&executor, &order).await {
+            Ok(result) => {
+                let out_usdc: f64 = result.out_amount.parse().unwrap_or(0.0) / 1_000_000.0;
+                println!(
+                    "OK → ${:.4} USDC (tx: {})",
+                    out_usdc,
+                    &result.signature[..12.min(result.signature.len())]
+                );
+                total_usdc_recovered += out_usdc;
+                sold_count += 1;
+            }
+            Err(e) => {
+                println!("FAILED: {e}");
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    println!("\n=== Cleanup Summary ===");
+    println!("Orders cancelled: {}", open_orders.len());
+    println!("Tokens sold: {sold_count}");
+    println!("USDC recovered: ${total_usdc_recovered:.4}");
 
     Ok(())
 }

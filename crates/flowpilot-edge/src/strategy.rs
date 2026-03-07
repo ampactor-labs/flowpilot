@@ -834,6 +834,26 @@ impl EdgeStrategy {
                     info!(symbol = %position.symbol, %exit_mode, "retry: exit orders placed");
                 }
                 Err(e) => {
+                    // Jupiter Trigger execute may report "Failed" even when the tx
+                    // succeeds on-chain. Verify via openOrders before declaring failure.
+                    if let Ok(open) = self.trigger.open_orders().await {
+                        let mint_orders: Vec<_> = open
+                            .into_iter()
+                            .filter(|o| o.mint == position.mint)
+                            .collect();
+                        if !mint_orders.is_empty() {
+                            info!(
+                                symbol = %position.symbol,
+                                order_count = mint_orders.len(),
+                                "exit placement API reported failure but orders exist on-chain — accepting"
+                            );
+                            self.positions
+                                .attach_trigger_orders(&position.id, mint_orders);
+                            self.positions
+                                .set_status(&position.id, PositionStatus::Open);
+                            continue;
+                        }
+                    }
                     warn!(
                         symbol = %position.symbol,
                         error = %e,
@@ -1466,11 +1486,28 @@ impl EdgeStrategy {
                         self.risk_gate.write().await.record_trade(&trade);
                     }
                     Err(e) => {
-                        error!(
-                            position = %id,
-                            error = %e,
-                            "failed to execute hard stop-loss, will retry next tick"
-                        );
+                        let err_str = e.to_string();
+                        if err_str.contains("Insufficient funds") {
+                            // Tokens are likely in trigger order escrow or already sold.
+                            // Force-close the position rather than retrying forever.
+                            warn!(
+                                position = %id,
+                                %symbol,
+                                "hard stop: Insufficient funds — tokens likely in escrow, force-closing"
+                            );
+                            self.positions
+                                .close_position(&id, CloseReason::HardStopLoss);
+                            self.last_loss_exit_at = Some(Utc::now().timestamp());
+                            if let Err(e) = self.positions.save() {
+                                error!(error = %e, "failed to save after hard stop force-close");
+                            }
+                        } else {
+                            error!(
+                                position = %id,
+                                error = %e,
+                                "failed to execute hard stop-loss, will retry next tick"
+                            );
+                        }
                     }
                 }
             } else {
@@ -2405,8 +2442,25 @@ impl EdgeStrategy {
             }
 
             if !exit_placement_ok && trigger_orders.is_empty() {
-                // No exit orders at all — attempt sell-back (skip for fresh tokens
-                // where exits are expected to fail; the 30s retry will handle them)
+                // Jupiter Trigger execute may report "Failed" even when the tx
+                // succeeds on-chain. Verify via openOrders before selling back.
+                if let Ok(open) = self.trigger.open_orders().await {
+                    let mint_orders: Vec<_> = open
+                        .into_iter()
+                        .filter(|o| o.mint == candidate.mint)
+                        .collect();
+                    if !mint_orders.is_empty() {
+                        info!(
+                            symbol = %candidate.symbol,
+                            order_count = mint_orders.len(),
+                            "exit API reported failure but orders exist on-chain — accepting"
+                        );
+                        trigger_orders = mint_orders;
+                        exit_placement_ok = true;
+                    }
+                }
+            }
+            if !exit_placement_ok && trigger_orders.is_empty() {
                 warn!(
                     symbol = %candidate.symbol,
                     "exit placement failed completely, attempting sell-back"
@@ -3135,6 +3189,22 @@ impl EdgeStrategy {
                     // Non-fatal if TP orders exist — hard stop-loss protects downside
                     if trigger_orders.is_empty() {
                         exit_placement_ok = false;
+                    }
+                }
+            }
+
+            // Verify on-chain if API reported failure but orders may have been placed
+            if !exit_placement_ok && trigger_orders.is_empty() {
+                if let Ok(open) = self.trigger.open_orders().await {
+                    let mint_orders: Vec<_> = open.into_iter().filter(|o| o.mint == mint).collect();
+                    if !mint_orders.is_empty() {
+                        info!(
+                            mint = %mint,
+                            order_count = mint_orders.len(),
+                            "exit API reported failure but orders exist on-chain — accepting"
+                        );
+                        trigger_orders = mint_orders;
+                        exit_placement_ok = true;
                     }
                 }
             }

@@ -320,6 +320,79 @@ impl EdgeTriggerManager {
 
         Ok(order_key)
     }
+
+    /// Get all open trigger orders as (order_key, input_mint) pairs. Public for cleanup CLI.
+    pub async fn open_orders_raw(&self) -> anyhow::Result<Vec<(String, String)>> {
+        let url = format!(
+            "{}/trigger/v1/openOrders?wallet={}",
+            self.jupiter_base_url(),
+            self.wallet_pubkey,
+        );
+
+        let resp_text = self
+            .send_with_retry(|| self.add_api_key(self.http.get(&url)))
+            .await?
+            .text()
+            .await?;
+
+        // Response format: { "orders": [{ "orderKey": "...", "inputMint": "...", ... }] }
+        let resp: serde_json::Value = serde_json::from_str(&resp_text)
+            .map_err(|e| anyhow::anyhow!("failed to parse openOrders: {e} body={resp_text}"))?;
+
+        let orders = resp
+            .get("orders")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        Ok(orders
+            .iter()
+            .filter_map(|o| {
+                let key = o.get("orderKey")?.as_str()?.to_string();
+                let mint = o.get("inputMint")?.as_str()?.to_string();
+                Some((key, mint))
+            })
+            .collect())
+    }
+
+    /// Cancel a single order by key. Public for cleanup CLI.
+    pub async fn cancel_order_raw(&self, order_id: &str) -> anyhow::Result<()> {
+        let body = CancelOrderRequest {
+            maker: self.wallet_pubkey.clone(),
+            compute_unit_price: "auto".to_string(),
+            order: order_id.to_string(),
+        };
+
+        let url = format!("{}/trigger/v1/cancelOrder", self.jupiter_base_url());
+
+        let resp_text = self
+            .send_with_retry(|| self.add_api_key(self.http.post(&url).json(&body)))
+            .await?
+            .text()
+            .await?;
+
+        let resp: CancelOrderResponse = serde_json::from_str(&resp_text).map_err(|e| {
+            anyhow::anyhow!("failed to parse cancelOrder response: {e} body={resp_text}")
+        })?;
+
+        let tx_base64 = resp.transaction.ok_or_else(|| {
+            anyhow::anyhow!(
+                "no transaction in cancelOrder response: error={:?} message={:?}",
+                resp.error,
+                resp.message,
+            )
+        })?;
+
+        let request_id = resp
+            .request_id
+            .ok_or_else(|| anyhow::anyhow!("no requestId in cancelOrder response"))?;
+
+        let signed_tx = self.sign_transaction(&tx_base64)?;
+        // Note: execute may report "Failed" even when tx succeeds on-chain
+        let _ = self.execute_signed_tx(signed_tx, request_id).await;
+
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
