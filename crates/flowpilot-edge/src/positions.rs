@@ -454,11 +454,14 @@ impl EdgePositionManager {
                 });
                 pos.remaining_tokens = Decimal::ZERO;
             }
-            // Accumulate PnL into cumulative total
-            let exit_proceeds: Decimal = pos.partial_exits.iter().map(|e| e.usd_received).sum();
-            let pnl = exit_proceeds - pos.entry_amount_usd;
-            self.cumulative_realized_pnl += pnl;
-            pos.pnl_accumulated = true;
+            // Accumulate PnL into cumulative total (guard against double-count)
+            if !pos.pnl_accumulated {
+                let exit_proceeds: Decimal =
+                    pos.partial_exits.iter().map(|e| e.usd_received).sum();
+                let pnl = exit_proceeds - pos.entry_amount_usd;
+                self.cumulative_realized_pnl += pnl;
+                pos.pnl_accumulated = true;
+            }
             pos.status = PositionStatus::Closed(reason);
         }
     }
