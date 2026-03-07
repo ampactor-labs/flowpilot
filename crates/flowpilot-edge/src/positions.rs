@@ -118,7 +118,16 @@ impl EdgePositionManager {
             }
         }
         for (id, _entry_usd) in reconciled {
-            self.close_position(&id, CloseReason::ManualClose);
+            // Phantom = tokens were sold on-chain but we missed the exit event.
+            // Record as market exit with $0 proceeds (conservative: logs as 100% loss).
+            // The actual USDC is already in the wallet — cached_usdc_balance will
+            // pick it up at next slow-tick query.
+            self.record_market_exit(
+                &id,
+                Decimal::ZERO,
+                "reconcile-phantom".to_string(),
+                CloseReason::ManualClose,
+            );
         }
     }
 

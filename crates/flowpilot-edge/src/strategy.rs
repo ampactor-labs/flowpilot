@@ -711,6 +711,11 @@ impl EdgeStrategy {
                         "RECOVERED stranded tokens"
                     );
                     self.executor.credit_balance(usd_received);
+                    if !self.config.paper_mode {
+                        if let Some(ref mut bal) = self.cached_usdc_balance {
+                            *bal = (*bal + usd_received).max(Decimal::ZERO);
+                        }
+                    }
                     self.positions.mark_stranded_recovered(&id);
                     if let Err(e) = self.positions.save() {
                         error!(error = %e, "failed to save after stranded recovery");
@@ -3289,42 +3294,47 @@ impl EdgeStrategy {
                 }
             }
 
-            // Place trailing stop (always, for all exit modes)
+            // Place trailing stop for non-simple exit modes.
+            // "simple" mode already escrows 100% in the TP — placing a stop would
+            // double-escrow tokens, causing Jupiter to reject or triggering sell-back.
+            // Software trailing stop provides downside protection for simple exits.
             // Use wider stop for PumpFunGraduated to survive post-graduation dumps
-            let trailing_pct = if candidate.source == SignalSource::PumpFunGraduated {
-                self.config.pumpfun_trailing_stop_pct
-            } else {
-                self.config.trailing_stop_pct
-            };
-            let stop_floor = entry_price * (Decimal::ONE - trailing_pct / dec!(100));
-            let raw_stop_amount = (token_amount
-                * Decimal::from(10u64.pow(candidate.decimals as u32)))
-            .to_u64()
-            .unwrap_or(0);
-            if raw_stop_amount == 0 {
-                warn!(symbol = %candidate.symbol, "computed zero raw_stop_amount, skipping stop placement");
-                exit_placement_ok = false;
-            }
-            if raw_stop_amount > 0 {
-                match self
-                    .trigger
-                    .place_stop_loss(
-                        &candidate.mint,
-                        raw_stop_amount,
-                        stop_floor,
-                        candidate.decimals,
-                    )
-                    .await
-                {
-                    Ok(stop_order) => {
-                        trigger_orders.push(stop_order);
-                    }
-                    Err(e) => {
-                        warn!(error = %e, "failed to place trailing stop");
-                        // Non-fatal if TP orders exist — hard stop-loss and stagnation exit
-                        // provide downside protection for positions without trigger stops
-                        if trigger_orders.is_empty() {
-                            exit_placement_ok = false;
+            if exit_mode != "simple" {
+                let trailing_pct = if candidate.source == SignalSource::PumpFunGraduated {
+                    self.config.pumpfun_trailing_stop_pct
+                } else {
+                    self.config.trailing_stop_pct
+                };
+                let stop_floor = entry_price * (Decimal::ONE - trailing_pct / dec!(100));
+                let raw_stop_amount = (token_amount
+                    * Decimal::from(10u64.pow(candidate.decimals as u32)))
+                .to_u64()
+                .unwrap_or(0);
+                if raw_stop_amount == 0 {
+                    warn!(symbol = %candidate.symbol, "computed zero raw_stop_amount, skipping stop placement");
+                    exit_placement_ok = false;
+                }
+                if raw_stop_amount > 0 {
+                    match self
+                        .trigger
+                        .place_stop_loss(
+                            &candidate.mint,
+                            raw_stop_amount,
+                            stop_floor,
+                            candidate.decimals,
+                        )
+                        .await
+                    {
+                        Ok(stop_order) => {
+                            trigger_orders.push(stop_order);
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "failed to place trailing stop");
+                            // Non-fatal if TP orders exist — hard stop-loss and stagnation exit
+                            // provide downside protection for positions without trigger stops
+                            if trigger_orders.is_empty() {
+                                exit_placement_ok = false;
+                            }
                         }
                     }
                 }
