@@ -391,6 +391,27 @@ impl EdgeExecutor {
 
         // Check for error response (code/error fields instead of status)
         if let Some(ref err) = exec_resp.error {
+            // If Jupiter returned a signature despite the error, verify on-chain.
+            // Slippage errors (code 6001) and other non-fatal errors can still land.
+            if let Some(ref sig) = exec_resp.signature {
+                warn!(
+                    signature = %sig,
+                    error = %err,
+                    code = ?exec_resp.code,
+                    "jupiter execute error WITH signature — verifying on-chain"
+                );
+                if self.verify_tx_onchain(sig).await.is_ok() {
+                    info!(signature = %sig, "error recovery: tx confirmed on-chain despite error");
+                    return Ok(SwapResult {
+                        signature: sig.clone(),
+                        input_mint: order.input_mint.clone(),
+                        output_mint: order.output_mint.clone(),
+                        in_amount: signed.in_amount.clone().unwrap_or_default(),
+                        out_amount: signed.out_amount.clone().unwrap_or_default(),
+                        price_impact: signed.price_impact,
+                    });
+                }
+            }
             return Err(anyhow::anyhow!(
                 "jupiter execute error (code={}): {}",
                 exec_resp.code.unwrap_or(-1),
@@ -400,6 +421,27 @@ impl EdgeExecutor {
 
         let status = exec_resp.status.as_deref().unwrap_or("Unknown");
         if status != "Success" {
+            // If Jupiter returned a signature despite "Failed" status, verify on-chain.
+            // Some transactions land despite Jupiter reporting failure (e.g. slippage exceeded
+            // error code 6001 but swap still executed).
+            if let Some(ref sig) = exec_resp.signature {
+                warn!(
+                    signature = %sig,
+                    status,
+                    "jupiter execute failed WITH signature — verifying on-chain"
+                );
+                if self.verify_tx_onchain(sig).await.is_ok() {
+                    info!(signature = %sig, "failure recovery: tx confirmed on-chain despite Failed status");
+                    return Ok(SwapResult {
+                        signature: sig.clone(),
+                        input_mint: order.input_mint.clone(),
+                        output_mint: order.output_mint.clone(),
+                        in_amount: signed.in_amount.clone().unwrap_or_default(),
+                        out_amount: signed.out_amount.clone().unwrap_or_default(),
+                        price_impact: signed.price_impact,
+                    });
+                }
+            }
             return Err(anyhow::anyhow!(
                 "jupiter execute failed: status={} body={}",
                 status, resp_text

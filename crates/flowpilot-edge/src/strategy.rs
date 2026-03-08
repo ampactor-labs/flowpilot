@@ -294,6 +294,17 @@ impl EdgeStrategy {
         match cmd {
             EdgeCommand::Status(reply) => {
                 let (_, _open, closed, win_rate) = self.positions.summary();
+                // In live mode, report wallet-anchored budget (wallet_usdc + invested)
+                // to avoid showing phantom budget that doesn't match reality.
+                let effective = if !self.config.paper_mode {
+                    if let Some(wallet) = self.cached_usdc_balance {
+                        wallet + self.positions.total_invested()
+                    } else {
+                        self.positions.effective_budget()
+                    }
+                } else {
+                    self.positions.effective_budget()
+                };
                 let snapshot = EdgeStatusSnapshot {
                     positions: self
                         .positions
@@ -302,7 +313,7 @@ impl EdgeStrategy {
                         .map(|p| (p.symbol.clone(), p.entry_amount_usd, p.pnl_pct))
                         .collect(),
                     realized_pnl: self.positions.realized_pnl(),
-                    effective_budget: self.positions.effective_budget(),
+                    effective_budget: effective,
                     total_invested: self.positions.total_invested(),
                     paused: self.paused,
                     closed_count: closed,
@@ -723,6 +734,8 @@ impl EdgeStrategy {
     }
 
     /// Attempt to sell tokens from stranded positions (closed but tokens still on-chain).
+    /// Queries on-chain balance when RPC is available, otherwise falls back to tracked
+    /// remaining_tokens amount. Actively sells via Jupiter Ultra on every attempt.
     async fn recover_stranded_tokens(&mut self) {
         let stranded: Vec<(String, String, String, Decimal, u8)> = self
             .positions
@@ -743,17 +756,23 @@ impl EdgeStrategy {
             return;
         }
 
-        let (client, pubkey) = match (&self.sol_client, &self.wallet_pubkey) {
-            (Some(c), Some(p)) => (c, p),
-            _ => return,
-        };
+        let has_rpc = self.sol_client.is_some() && self.wallet_pubkey.is_some();
 
-        for (id, mint_str, symbol, _remaining, decimals) in stranded {
-            // Check if tokens are still on-chain
-            let on_chain_raw = if let Ok(mint_pk) = mint_str.parse::<Pubkey>() {
-                client.token_balance(pubkey, &mint_pk).await.unwrap_or(0)
+        for (id, mint_str, symbol, remaining, decimals) in stranded {
+            // Determine sell amount: prefer on-chain query, fall back to tracked amount
+            let on_chain_raw = if has_rpc {
+                let client = self.sol_client.as_ref().unwrap();
+                let pubkey = self.wallet_pubkey.as_ref().unwrap();
+                if let Ok(mint_pk) = mint_str.parse::<Pubkey>() {
+                    client.token_balance(pubkey, &mint_pk).await.unwrap_or(0)
+                } else {
+                    continue;
+                }
             } else {
-                continue;
+                // No RPC: use tracked remaining_tokens converted to raw units
+                (remaining * Decimal::from(10u64.pow(decimals as u32)))
+                    .to_u64()
+                    .unwrap_or(0)
             };
 
             if on_chain_raw == 0 {
@@ -762,7 +781,7 @@ impl EdgeStrategy {
                 continue;
             }
 
-            // Try to sell
+            // Actively try to sell via Jupiter Ultra
             let order = SwapOrder {
                 input_mint: mint_str.clone(),
                 output_mint: USDC_MINT.to_string(),
@@ -783,7 +802,7 @@ impl EdgeStrategy {
                         symbol = %symbol,
                         sig = %r.signature,
                         usd = %usd_received,
-                        "RECOVERED stranded tokens"
+                        "RECOVERED stranded tokens via sell"
                     );
                     self.executor.credit_balance(usd_received);
                     if !self.config.paper_mode {
@@ -1493,7 +1512,17 @@ impl EdgeStrategy {
         let open = self.positions.open_positions();
         let now_ts = Utc::now().timestamp();
         let invested = self.positions.total_invested();
-        let available = self.positions.effective_budget() - invested;
+        // In live mode, use cached wallet balance as truth for "available" display.
+        // Budget tracker can diverge from wallet due to untracked gas, scout dumps, etc.
+        let available = if !self.config.paper_mode {
+            if let Some(wallet) = self.cached_usdc_balance {
+                wallet
+            } else {
+                (self.positions.effective_budget() - invested).max(Decimal::ZERO)
+            }
+        } else {
+            (self.positions.effective_budget() - invested).max(Decimal::ZERO)
+        };
         let realized = self.positions.realized_pnl();
 
         let pos_summary: String = open
@@ -2195,6 +2224,26 @@ impl EdgeStrategy {
                     .unwrap_or(0);
                 if raw_amount == 0 {
                     warn!(position = %id, "computed zero raw_amount for trailing stop update, skipping");
+                    continue;
+                }
+
+                // Check if the stop order USD value meets Jupiter's minimum ($5).
+                // If too small, cancel the old on-chain stop and let the software
+                // trailing stop fallback handle it (runs every fast tick, any size).
+                let stop_usd_value = new_floor * remaining;
+                if stop_usd_value < self.config.min_exit_order_usd {
+                    info!(
+                        %symbol,
+                        position = %id,
+                        stop_usd = %stop_usd_value,
+                        min = %self.config.min_exit_order_usd,
+                        "trailing stop update skipped (below Jupiter minimum) — cancelling old, software fallback active"
+                    );
+                    // Cancel the old on-chain stop so software_trailing_stop_check activates
+                    if let Err(e) = self.trigger.cancel_order(&old_order_id).await {
+                        warn!(%symbol, position = %id, error = %e, "failed to cancel old trailing stop for software fallback");
+                    }
+                    self.positions.mark_trigger_order_cancelled(id, &old_order_id);
                     continue;
                 }
 
@@ -3054,13 +3103,14 @@ impl EdgeStrategy {
                 s == "PumpFunGraduated" || s == "BondingCurveEntry" || s.starts_with("CopyTrade")
             })
         });
-        let scanner_max = if has_realtime {
+        let scanner_max = if has_realtime || dynamic_max <= 1 {
             dynamic_max
         } else {
             dynamic_max.saturating_sub(1)
         };
         let available_slots = scanner_max.saturating_sub(open_count);
         if available_slots == 0 {
+            debug!(dynamic_max, open_count, scanner_max, "no scanner slots available");
             return;
         }
 
@@ -4456,8 +4506,8 @@ impl EdgeStrategy {
             && !intel_result.has_telegram
         {
             warn!(mint = %mint, score = score, "scout aborted: all intel sources returned empty data");
-            // Wait for on-chain settlement before dumping
-            tokio::time::sleep(Duration::from_secs(3)).await;
+            // Wait for on-chain settlement before dumping (5s to let tx propagate)
+            tokio::time::sleep(Duration::from_secs(5)).await;
             let sell_order = SwapOrder {
                 input_mint: mint.clone(),
                 output_mint: crate::types::USDC_MINT.to_string(),
@@ -4481,7 +4531,10 @@ impl EdgeStrategy {
                         }
                     }
                     if self.config.paper_mode { self.wallet_depleted = false; }
-                    info!(mint = %mint, usd_received = %usd_received, "scout dump on intel abort successful");
+                    // Track scout dump PnL
+                    let dump_pnl = usd_received - scout_usd;
+                    self.positions.add_realized_pnl(dump_pnl);
+                    info!(mint = %mint, usd_received = %usd_received, pnl = %dump_pnl, "scout dump on intel abort successful");
                 }
                 Err(e) => {
                     warn!(mint = %mint, error = %e, "intel-abort dump failed — creating stranded position for recovery");
@@ -4687,7 +4740,13 @@ impl EdgeStrategy {
                 } else {
                     token_amount_raw
                 };
-                if stop_raw > 0 {
+                // Check if trailing stop USD value meets Jupiter minimum ($5).
+                // If too small, skip on-chain stop — software trailing stop runs
+                // every fast tick and handles any size.
+                let stop_usd_value = stop_floor
+                    * Decimal::from(stop_raw)
+                    / Decimal::from(10u64.pow(token_decimals as u32));
+                if stop_raw > 0 && stop_usd_value >= self.config.min_exit_order_usd {
                     match self
                         .trigger
                         .place_stop_loss(&mint, stop_raw, stop_floor, token_decimals)
@@ -4702,6 +4761,13 @@ impl EdgeStrategy {
                             }
                         }
                     }
+                } else if stop_raw > 0 {
+                    info!(
+                        mint = %mint,
+                        stop_usd_value = %stop_usd_value,
+                        min = %self.config.min_exit_order_usd,
+                        "on-chain trailing stop skipped (below Jupiter minimum) — software fallback active"
+                    );
                 }
             }
 
@@ -4752,8 +4818,8 @@ impl EdgeStrategy {
             // DUMP
             info!(mint = %mint, score = score, "scout rejected. DUMPING");
             if token_amount_raw > 0 {
-                // Wait for on-chain settlement before dumping
-                tokio::time::sleep(Duration::from_secs(3)).await;
+                // Wait for on-chain settlement before dumping (5s to let tx propagate)
+                tokio::time::sleep(Duration::from_secs(5)).await;
                 let dump_order = SwapOrder {
                     input_mint: mint.clone(),
                     output_mint: USDC_MINT.to_string(),
@@ -4777,7 +4843,10 @@ impl EdgeStrategy {
                                 *bal = (*bal + usd_received).max(Decimal::ZERO);
                             }
                         }
-                        info!(mint = %mint, usd_received = %usd_received, "scout dump successful");
+                        // Track scout dump PnL
+                        let dump_pnl = usd_received - total_invested_usd;
+                        self.positions.add_realized_pnl(dump_pnl);
+                        info!(mint = %mint, usd_received = %usd_received, pnl = %dump_pnl, "scout dump successful");
                     }
                     Err(e) => {
                         warn!(mint = %mint, error = %e, "scout dump failed — creating stranded position for recovery");

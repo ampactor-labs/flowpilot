@@ -154,12 +154,16 @@ pub struct TopTrader {
 #[serde(rename_all = "camelCase")]
 pub struct TraderSummary {
     /// Win rate as a percentage (0–100).
+    #[serde(default, deserialize_with = "deserialize_f64_or_null")]
     pub win_percentage: f64,
     /// Total P&L in SOL.
+    #[serde(default, deserialize_with = "deserialize_f64_or_null")]
     pub total: f64,
     /// Number of winning trades.
+    #[serde(default)]
     pub total_wins: u64,
     /// Total SOL invested across all trades.
+    #[serde(default, deserialize_with = "deserialize_f64_or_null")]
     pub total_invested: f64,
 }
 
@@ -200,7 +204,7 @@ struct WalletTradeRaw {
 struct TradeToken {
     #[serde(default)]
     address: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_f64_or_null")]
     amount: f64,
     #[serde(default)]
     token: TradeTokenMeta,
@@ -316,7 +320,7 @@ struct TokenDetailPool {
 
 #[derive(Debug, Default, Deserialize)]
 struct PoolPrice {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_f64_or_null")]
     usd: f64,
 }
 
@@ -333,6 +337,17 @@ fn default_zero() -> f64 {
     0.0
 }
 
+/// Deserialize an f64 that may be null (returns 0.0 for null).
+///
+/// The ST API returns null for many numeric fields on freshly graduated tokens.
+/// `#[serde(default)]` only handles *missing* keys, not keys present with a null value.
+fn deserialize_f64_or_null<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<f64>::deserialize(deserializer).map(|opt| opt.unwrap_or(0.0))
+}
+
 /// Deserialize a USD value that can be either `{"usd": f64}` or a bare `f64`/`i64`.
 fn deserialize_flexible_usd<'de, D>(deserializer: D) -> Result<f64, D::Error>
 where
@@ -346,7 +361,7 @@ where
         type Value = f64;
 
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("a number or {\"usd\": number}")
+            f.write_str("a number, null, or {\"usd\": number}")
         }
 
         fn visit_i64<E: de::Error>(self, v: i64) -> Result<f64, E> {
@@ -362,6 +377,10 @@ where
         }
 
         fn visit_unit<E: de::Error>(self) -> Result<f64, E> {
+            Ok(0.0)
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<f64, E> {
             Ok(0.0)
         }
 
@@ -433,9 +452,9 @@ pub struct BundlerInfo {
     #[serde(default)]
     pub total: u32,
     /// Current percentage of supply held by bundlers.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_f64_or_null")]
     pub percentage: f64,
     /// Initial percentage of supply held by bundlers at launch.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_f64_or_null")]
     pub initial_percentage: f64,
 }

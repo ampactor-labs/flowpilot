@@ -716,6 +716,12 @@ impl EdgePositionManager {
             .sum()
     }
 
+    /// Add a realized PnL amount directly (e.g., scout dump profit/loss).
+    /// Used when a position is never formally opened but capital was deployed and recovered.
+    pub fn add_realized_pnl(&mut self, amount: Decimal) {
+        self.cumulative_realized_pnl += amount;
+    }
+
     /// Realized P&L from all closed positions (partial exits minus entry costs).
     pub fn realized_pnl(&self) -> Decimal {
         let exit_proceeds: Decimal = self
