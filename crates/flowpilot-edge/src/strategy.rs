@@ -1048,6 +1048,7 @@ impl EdgeStrategy {
                                     *bal = (*bal + usd_received).max(Decimal::ZERO);
                                 }
                             }
+                            self.recently_closed.insert(position.mint.clone(), chrono::Utc::now().timestamp());
                         }
                         Err(e) => {
                             // Don't close as total loss — tokens are likely still in wallet.
@@ -1063,6 +1064,7 @@ impl EdgeStrategy {
                                     &position.id,
                                     CloseReason::ExitPlacementRollbackFailed,
                                 );
+                                self.recently_closed.insert(position.mint.clone(), chrono::Utc::now().timestamp());
                             } else {
                                 warn!(
                                     symbol = %position.symbol,
@@ -1076,6 +1078,7 @@ impl EdgeStrategy {
                 } else {
                     self.positions
                         .close_position(&position.id, CloseReason::ExitPlacementRollbackFailed);
+                    self.recently_closed.insert(position.mint.clone(), chrono::Utc::now().timestamp());
                 }
                 if let Err(e) = self.positions.save() {
                     error!(error = %e, "failed to save after force-sell");
@@ -1139,7 +1142,10 @@ impl EdgeStrategy {
                     }
                 }
                 "simple" => {
-                    // Single TP at tier1 price — full position
+                    // Single TP at tier1 price — full position.
+                    // No on-chain trailing stop: TP escrows 100% of tokens, placing
+                    // a stop would double-escrow and get rejected or cause sell-back.
+                    // Software trailing stop provides downside protection.
                     let tp_price = position.entry_price
                         * (Decimal::ONE + self.config.take_profit_tier1_pct / dec!(100));
                     let raw_amount = (position.remaining_tokens
@@ -1159,22 +1165,7 @@ impl EdgeStrategy {
                         {
                             Ok(mut order) => {
                                 order.tier = Some(crate::types::ExitTier::TakeProfit1);
-                                // Also place trailing stop
-                                let stop_price = position.entry_price
-                                    * (Decimal::ONE - self.config.trailing_stop_pct / dec!(100));
-                                match self
-                                    .trigger
-                                    .place_stop_loss(
-                                        &position.mint,
-                                        raw_amount,
-                                        stop_price,
-                                        position.token_decimals,
-                                    )
-                                    .await
-                                {
-                                    Ok(stop) => Ok(vec![order, stop]),
-                                    Err(_) => Ok(vec![order]), // TP placed, stop failed — acceptable
-                                }
+                                Ok(vec![order])
                             }
                             Err(e) => Err(e),
                         }
@@ -2198,6 +2189,7 @@ impl EdgeStrategy {
                     warn!(position = %id, "computed zero raw_amount for hard stop close");
                     self.positions
                         .close_position(&id, CloseReason::HardStopLoss);
+                    self.recently_closed.insert(mint.clone(), chrono::Utc::now().timestamp());
                     if let Err(e) = self.positions.save() {
                         error!(error = %e, "failed to save after hard stop close");
                     }
@@ -2311,6 +2303,7 @@ impl EdgeStrategy {
             } else {
                 self.positions
                     .close_position(&id, CloseReason::HardStopLoss);
+                self.recently_closed.insert(mint.clone(), chrono::Utc::now().timestamp());
                 if let Err(e) = self.positions.save() {
                     error!(error = %e, "failed to save after hard stop close");
                 }
@@ -2405,6 +2398,7 @@ impl EdgeStrategy {
                 if raw_amount == 0 {
                     warn!(position = %id, "zero raw_amount for stagnation exit");
                     self.positions.close_position(&id, CloseReason::Stagnation);
+                    self.recently_closed.insert(mint.clone(), chrono::Utc::now().timestamp());
                     if let Err(e) = self.positions.save() {
                         error!(error = %e, "failed to save after stagnation close");
                     }
@@ -2509,6 +2503,7 @@ impl EdgeStrategy {
                 }
             } else {
                 self.positions.close_position(&id, CloseReason::Stagnation);
+                self.recently_closed.insert(mint.clone(), chrono::Utc::now().timestamp());
                 if let Err(e) = self.positions.save() {
                     error!(error = %e, "failed to save after stagnation close");
                 }
@@ -2559,6 +2554,7 @@ impl EdgeStrategy {
                 if raw_amount == 0 {
                     warn!(position = %id, "computed zero raw_amount for age-expired close, closing without sell");
                     self.positions.close_position(&id, CloseReason::AgeExpired);
+                    self.recently_closed.insert(mint.clone(), chrono::Utc::now().timestamp());
                     if let Err(e) = self.positions.save() {
                         error!(error = %e, "failed to save after age-expired close");
                     }
@@ -2663,6 +2659,7 @@ impl EdgeStrategy {
             } else {
                 // No remaining tokens, just close
                 self.positions.close_position(&id, CloseReason::AgeExpired);
+                self.recently_closed.insert(mint.clone(), chrono::Utc::now().timestamp());
                 if let Err(e) = self.positions.save() {
                     error!(error = %e, "failed to save after age-expired close");
                 }
@@ -4009,6 +4006,7 @@ impl EdgeStrategy {
                     });
                     self.positions.mark_stranded(&pos.id);
                     self.positions.close_position(&pos.id, CloseReason::ScoutDumpFailed);
+                    self.recently_closed.insert(mint.clone(), chrono::Utc::now().timestamp());
                     if let Err(e) = self.positions.save() {
                         error!(error = %e, "failed to save stranded intel-abort position");
                     }
@@ -4279,6 +4277,7 @@ impl EdgeStrategy {
                         });
                         self.positions.mark_stranded(&pos.id);
                         self.positions.close_position(&pos.id, CloseReason::ScoutDumpFailed);
+                        self.recently_closed.insert(mint.clone(), chrono::Utc::now().timestamp());
                         if let Err(e) = self.positions.save() {
                             error!(error = %e, "failed to save stranded dump position");
                         }
