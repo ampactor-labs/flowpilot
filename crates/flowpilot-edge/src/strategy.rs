@@ -4248,8 +4248,9 @@ impl EdgeStrategy {
         // Budget guard: when remaining budget barely covers one position,
         // defer to the scanner path (which scores before buying) to avoid
         // fee-burning buy-then-dump cycles on constrained budgets.
+        // 1.05x buffer = just enough for the scout buy + minimal fees.
         let remaining = self.positions.effective_budget() - self.positions.total_invested();
-        if remaining < self.config.scout_buy_usd * dec!(1.2) {
+        if remaining < self.config.scout_buy_usd * dec!(1.05) {
             debug!(
                 remaining = %remaining,
                 scout_buy = %self.config.scout_buy_usd,
