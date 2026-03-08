@@ -34,15 +34,16 @@ const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 // ── Request / Response structs ──
 
 /// Params for creating a trigger order.
+/// NOTE: Jupiter Trigger API requires expiredAt and slippageBps as strings.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct OrderParams {
     making_amount: String,
     taking_amount: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    expired_at: Option<u64>,
+    expired_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    slippage_bps: Option<u16>,
+    slippage_bps: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -291,17 +292,18 @@ impl EdgeTriggerManager {
                 taking_amount: taking_amount.to_string(),
                 expired_at: if self.config.trigger_order_expiry_hours > 0 {
                     Some(
-                        (chrono::Utc::now()
+                        ((chrono::Utc::now()
                             + chrono::Duration::hours(
                                 self.config.trigger_order_expiry_hours as i64,
                             ))
-                        .timestamp() as u64,
+                        .timestamp() as u64)
+                            .to_string(),
                     )
                 } else {
                     None
                 },
                 slippage_bps: if self.config.trigger_slippage_bps > 0 {
-                    Some(self.config.trigger_slippage_bps)
+                    Some(self.config.trigger_slippage_bps.to_string())
                 } else {
                     None
                 },
@@ -967,12 +969,12 @@ mod tests {
             making_amount: "1000".to_string(),
             taking_amount: "500".to_string(),
             expired_at: None,
-            slippage_bps: Some(200),
+            slippage_bps: Some("200".to_string()),
         };
         let json = serde_json::to_string(&params).unwrap();
         assert!(
-            json.contains("\"slippageBps\":200"),
-            "expected slippageBps in JSON, got: {json}"
+            json.contains("\"slippageBps\":\"200\""),
+            "expected slippageBps as string in JSON, got: {json}"
         );
         assert!(
             !json.contains("expiredAt"),
@@ -1001,13 +1003,13 @@ mod tests {
         let params = OrderParams {
             making_amount: "1000".to_string(),
             taking_amount: "500".to_string(),
-            expired_at: Some(future_ts),
+            expired_at: Some(future_ts.to_string()),
             slippage_bps: None,
         };
         let json = serde_json::to_string(&params).unwrap();
         assert!(
-            json.contains(&format!("\"expiredAt\":{future_ts}")),
-            "expected expiredAt in JSON, got: {json}"
+            json.contains(&format!("\"expiredAt\":\"{future_ts}\"")),
+            "expected expiredAt as string in JSON, got: {json}"
         );
     }
 }
