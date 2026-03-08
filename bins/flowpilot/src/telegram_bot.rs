@@ -7,7 +7,7 @@ use std::sync::Arc;
 use rust_decimal::Decimal;
 use teloxide::prelude::*;
 use tokio::sync::{mpsc, oneshot};
-use tracing::{error, info};
+use tracing::{debug, error, info};
 
 use flowpilot_core::config::AppConfig;
 use flowpilot_edge::{EdgeCommand, EdgeStatusSnapshot};
@@ -247,15 +247,28 @@ async fn handle_edge_message(
     command_tx: Arc<mpsc::UnboundedSender<EdgeCommand>>,
     expected_chat_id: ChatId,
 ) -> ResponseResult<()> {
-    // Only respond in the configured chat
-    if msg.chat.id != expected_chat_id {
-        return Ok(());
-    }
-
     let text = match msg.text() {
         Some(t) => t,
         None => return Ok(()),
     };
+
+    // Log ALL incoming messages for debugging (at debug level)
+    debug!(
+        chat_id = msg.chat.id.0,
+        expected_chat_id = expected_chat_id.0,
+        text = %text,
+        "telegram message received"
+    );
+
+    // Only respond in the configured chat
+    if msg.chat.id != expected_chat_id {
+        debug!(
+            got = msg.chat.id.0,
+            expected = expected_chat_id.0,
+            "ignoring message from wrong chat"
+        );
+        return Ok(());
+    }
 
     if !text.starts_with("/edge") {
         return Ok(());
@@ -264,6 +277,8 @@ async fn handle_edge_message(
     let args = text.strip_prefix("/edge").unwrap_or("").trim();
     let parts: Vec<&str> = args.split_whitespace().collect();
     let subcommand = parts.first().copied().unwrap_or("status");
+
+    info!(subcommand = %subcommand, "processing /edge command");
 
     let response = match subcommand {
         "status" | "" => handle_edge_status(&command_tx).await,
