@@ -620,7 +620,9 @@ impl EdgeStrategy {
         }
     }
 
-    /// Query on-chain USDC balance. Returns None in paper mode or on RPC failure.
+    /// Query on-chain USDC balance. Returns None in paper mode or when no RPC
+    /// client available. "Could not find account" = ATA doesn't exist = zero balance
+    /// (not an error). On other RPC failures, returns previous cached value.
     async fn query_usdc_balance(&self) -> Option<Decimal> {
         if self.config.paper_mode {
             return None;
@@ -633,22 +635,39 @@ impl EdgeStrategy {
         match client.token_balance(pubkey, &usdc_mint).await {
             Ok(raw) => Some(Decimal::from(raw) / Decimal::from(1_000_000u64)),
             Err(e) => {
-                debug!(error = %e, "failed to query USDC balance");
-                None
+                let err_str = e.to_string();
+                // "could not find account" means the USDC ATA doesn't exist => zero balance
+                if err_str.contains("could not find account")
+                    || err_str.contains("AccountNotFound")
+                    || err_str.contains("account data too short")
+                {
+                    debug!("USDC ATA not found, treating as zero balance");
+                    return Some(Decimal::ZERO);
+                }
+                warn!(error = %e, "failed to query USDC balance, preserving cached value");
+                // Preserve previous cached value on transient RPC errors
+                self.cached_usdc_balance
             }
         }
     }
 
     /// Check if the wallet has sufficient USDC for an entry of the given amount.
     /// In live mode, uses cached on-chain balance. In paper mode, falls back to
-    /// the wallet_depleted flag.
+    /// the wallet_depleted flag. When cache is None (no successful RPC yet), falls
+    /// back to budget tracker rather than blocking entries forever.
     fn has_sufficient_balance(&self, required: Decimal) -> bool {
         if self.config.paper_mode {
             return !self.wallet_depleted;
         }
         match self.cached_usdc_balance {
             Some(balance) => balance >= required,
-            None => false, // No balance data yet — block entries until first successful query
+            None => {
+                // Budget tracker fallback — prevents infinite entry blockage when RPC is flaky
+                warn!("cached_usdc_balance is None, falling back to budget tracker");
+                let budget_available =
+                    self.positions.effective_budget() - self.positions.total_invested();
+                budget_available >= required
+            }
         }
     }
 
