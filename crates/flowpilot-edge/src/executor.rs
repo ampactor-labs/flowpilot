@@ -60,8 +60,16 @@ struct OrderResponse {
 /// Jupiter Ultra execute response.
 #[derive(Debug, Deserialize)]
 struct ExecuteResponse {
-    status: String,
+    /// "Success" or "Failed" — absent in error responses (which use code/error instead).
+    #[serde(default)]
+    status: Option<String>,
     signature: Option<String>,
+    /// Jupiter error code (present in error responses instead of status).
+    #[serde(default)]
+    code: Option<i32>,
+    /// Jupiter error message (present in error responses).
+    #[serde(default)]
+    error: Option<String>,
 }
 
 /// Body for the execute POST request.
@@ -381,10 +389,20 @@ impl EdgeExecutor {
             Err(e) => return Err(e.into()),
         };
 
-        if exec_resp.status != "Success" {
+        // Check for error response (code/error fields instead of status)
+        if let Some(ref err) = exec_resp.error {
+            return Err(anyhow::anyhow!(
+                "jupiter execute error (code={}): {}",
+                exec_resp.code.unwrap_or(-1),
+                err
+            ));
+        }
+
+        let status = exec_resp.status.as_deref().unwrap_or("Unknown");
+        if status != "Success" {
             return Err(anyhow::anyhow!(
                 "jupiter execute failed: status={} body={}",
-                exec_resp.status, resp_text
+                status, resp_text
             ));
         }
 
