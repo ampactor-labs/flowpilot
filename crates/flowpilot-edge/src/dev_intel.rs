@@ -67,15 +67,16 @@ pub async fn check_creator(rpc_url: &str, mint: &str, http: &reqwest::Client) ->
     // We use getAccountInfo on the mint to find the mint authority (before it's renounced).
     // If renounced, we fall back to checking token creation transaction.
 
-    // For now, use getSignaturesForAddress on the mint itself to find the first transaction
-    // (which is the creation tx) and extract the signer.
+    // Fetch recent signatures for the mint, then take the LAST entry (oldest).
+    // getSignaturesForAddress returns newest-first, so limit:1 gives the most recent
+    // tx — NOT the creation tx. We fetch more and take the last.
     let body = serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "getSignaturesForAddress",
         "params": [
             mint,
-            { "limit": 1 }  // just the oldest (creation) tx
+            { "limit": 50 }
         ]
     });
 
@@ -101,9 +102,9 @@ pub async fn check_creator(rpc_url: &str, mint: &str, http: &reqwest::Client) ->
         return Ok(report);
     }
 
-    // The first signature is the creation transaction.
-    // We need to get the transaction details to find the signer (creator).
-    let creation_sig = &sigs[0].signature;
+    // The LAST signature in the response is the oldest (closest to creation).
+    // getSignaturesForAddress returns newest-first order.
+    let creation_sig = &sigs.last().expect("checked non-empty above").signature;
 
     // Get the transaction to find the fee payer (creator).
     let tx_body = serde_json::json!({

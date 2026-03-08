@@ -121,17 +121,25 @@ pub async fn check_holders(
     // Sort descending (largest holders first).
     amounts.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
 
-    let total: f64 = amounts.iter().sum();
-    if total <= 0.0 {
+    if amounts.is_empty() {
         return Ok(HolderReport::default());
     }
 
-    let top1_pct = if !amounts.is_empty() {
-        amounts[0] / total * 100.0
-    } else {
-        0.0
+    // Get total supply via getTokenSupply for accurate percentages.
+    // Falls back to sum of top-20 if the RPC call fails.
+    let total: f64 = match get_token_supply(rpc_url, mint, http).await {
+        Ok(supply) if supply > 0.0 => supply,
+        _ => {
+            // Fallback: sum of top-20 (overestimates percentages but better than nothing)
+            let sum: f64 = amounts.iter().sum();
+            if sum <= 0.0 {
+                return Ok(HolderReport::default());
+            }
+            sum
+        }
     };
 
+    let top1_pct = amounts[0] / total * 100.0;
     let top5_pct = amounts.iter().take(5).sum::<f64>() / total * 100.0;
     let top10_pct = amounts.iter().take(10).sum::<f64>() / total * 100.0;
 
@@ -141,4 +149,37 @@ pub async fn check_holders(
         top10_pct,
         holder_count: accounts.len() as u32,
     })
+}
+
+/// Fetch total token supply via getTokenSupply RPC.
+async fn get_token_supply(rpc_url: &str, mint: &str, http: &reqwest::Client) -> Result<f64> {
+    #[derive(Deserialize)]
+    struct SupplyResponse {
+        result: Option<SupplyResult>,
+    }
+    #[derive(Deserialize)]
+    struct SupplyResult {
+        value: SupplyValue,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SupplyValue {
+        ui_amount_string: Option<String>,
+    }
+
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getTokenSupply",
+        "params": [mint]
+    });
+
+    let resp: SupplyResponse = http.post(rpc_url).json(&body).send().await?.json().await?;
+    let supply = resp
+        .result
+        .and_then(|r| r.value.ui_amount_string)
+        .and_then(|s| s.parse::<f64>().ok())
+        .unwrap_or(0.0);
+
+    Ok(supply)
 }

@@ -254,7 +254,7 @@ impl TriggerManager for PaperTriggerManager {
             amount,
             target_price,
             status: TriggerOrderStatus::Open,
-            tier: Some(ExitTier::TakeProfit1), // Caller should set tier via place_graduated_exits
+            tier: None, // Caller must set the correct tier after placement
             created_at: chrono::Utc::now().timestamp(),
         };
 
@@ -328,11 +328,12 @@ impl TriggerManager for PaperTriggerManager {
         let tp1_amount = (raw_total * Decimal::new(33, 2)).to_u64().unwrap_or(0);
         let tp1_price = entry * (Decimal::ONE + self.config.take_profit_tier1_pct / hundred);
 
-        // TP2: sell 33% at entry * (1 + tp2_pct/100)
-        let tp2_amount = (raw_total * Decimal::new(33, 2)).to_u64().unwrap_or(0);
+        // TP2: sell 50% of remainder at entry * (1 + tp2_pct/100)
+        let after_tp1 = raw_total - Decimal::from(tp1_amount);
+        let tp2_amount = (after_tp1 / rust_decimal_macros::dec!(2)).to_u64().unwrap_or(0);
         let tp2_price = entry * (Decimal::ONE + self.config.take_profit_tier2_pct / hundred);
 
-        // TP3: sell remaining at entry * (1 + tp3_pct/100)
+        // TP3: sell all remaining at entry * (1 + tp3_pct/100)
         let tp3_amount = raw_total
             .to_u64()
             .unwrap_or(0)
@@ -660,6 +661,7 @@ mod tests {
             opened_at: 0,
             status: PositionStatus::Open,
             exit_retry_count: 0,
+            market_sell_retry_count: 0,
             pnl_accumulated: false,
             source_tag: None,
             stranded_tokens: false,
@@ -702,9 +704,9 @@ mod tests {
 
         // TP1 amount = floor(1000 * 10^9 * 0.33) = 330_000_000_000
         assert_eq!(tp1.amount, 330_000_000_000);
-        // TP2 amount = floor(1000 * 10^9 * 0.33) = 330_000_000_000
-        assert_eq!(tp2.amount, 330_000_000_000);
-        // TP3 amount = 1000 * 10^9 - 330_000_000_000 - 330_000_000_000 = 340_000_000_000
-        assert_eq!(tp3.amount, 340_000_000_000);
+        // TP2 amount = 50% of remainder (670B / 2 = 335B)
+        assert_eq!(tp2.amount, 335_000_000_000);
+        // TP3 amount = total - tp1 - tp2 = 335B
+        assert_eq!(tp3.amount, 335_000_000_000);
     }
 }

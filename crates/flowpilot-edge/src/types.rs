@@ -250,6 +250,9 @@ pub struct Position {
     /// Number of failed exit placement retries (for NeedsExitPlacement).
     #[serde(default)]
     pub exit_retry_count: u32,
+    /// Number of failed market sell retries (for hard stop / stagnation / trailing stop).
+    #[serde(default)]
+    pub market_sell_retry_count: u32,
     /// Whether this position's PnL has been accumulated into cumulative_realized_pnl.
     #[serde(default)]
     pub pnl_accumulated: bool,
@@ -388,6 +391,10 @@ pub trait SafetyGate: Send + Sync {
     async fn check_shield_only(&self, mint: &str) -> anyhow::Result<SafetyResult> {
         self.check(mint, None).await
     }
+
+    /// Invalidate a cached safety result for a mint (e.g., after a loss exit).
+    /// Default is no-op for implementations without caching.
+    fn invalidate_cache(&self, _mint: &str) {}
 }
 
 /// Executes swaps on-chain via Jupiter Ultra.
@@ -568,6 +575,7 @@ mod tests {
             opened_at: 1_700_000_000,
             status: PositionStatus::PartiallyExited,
             exit_retry_count: 0,
+            market_sell_retry_count: 0,
             pnl_accumulated: false,
             source_tag: None,
             stranded_tokens: false,

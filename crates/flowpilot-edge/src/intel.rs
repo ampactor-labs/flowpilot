@@ -68,7 +68,7 @@ impl Default for IntelReport {
             creator: None,
             creator_deploy_count_24h: 0,
             creator_prev_rug_count: 0,
-            creator_wallet_age_hours: 0.0,
+            creator_wallet_age_hours: f64::MAX, // unknown = old (safe default, matches DevReport)
             top1_holder_pct: 0.0,
             top5_holder_pct: 0.0,
             top10_holder_pct: 0.0,

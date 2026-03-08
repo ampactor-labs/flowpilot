@@ -57,6 +57,7 @@ impl EdgeSafetyGate {
         self.solana_tracker = Some(client);
     }
 
+
     /// Jupiter base URL: api.jup.ag with key, lite-api.jup.ag without.
     fn jupiter_base_url(&self) -> &str {
         if self.config.jupiter_api_key.is_some() {
@@ -84,14 +85,23 @@ impl EdgeSafetyGate {
         let response = match req.send().await {
             Ok(r) => r,
             Err(e) => {
-                warn!(mint, error = %e, "jupiter shield request failed, treating as unsafe");
-                return (false, vec![format!("shield request failed: {e}")]);
+                // Transient network errors (timeout, DNS, connection) → fail-open.
+                // Shield being unreachable shouldn't block all entries; RugCheck
+                // provides secondary authority checking on-chain.
+                warn!(mint, error = %e, "jupiter shield request failed, PASSING (fail-open on transient)");
+                return (true, vec![format!("[transient] shield request failed: {e}")]);
             }
         };
 
         if !response.status().is_success() {
             let status = response.status();
-            warn!(mint, %status, "jupiter shield returned non-200, treating as unsafe");
+            // 429 (rate-limited) and 5xx (server errors) are transient → fail-open.
+            // 4xx client errors (except 429) indicate a bad request → fail-closed.
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+                warn!(mint, %status, "jupiter shield transient error, PASSING (fail-open)");
+                return (true, vec![format!("[transient] shield HTTP {status}")]);
+            }
+            warn!(mint, %status, "jupiter shield client error, treating as unsafe");
             return (false, vec![format!("shield HTTP {status}")]);
         }
 
@@ -158,11 +168,26 @@ impl EdgeSafetyGate {
             return true;
         }
 
-        // Exception: high organic score overrides incomplete audit data.
-        if candidate.organic_score > Some(80.0) {
+        // If authorities are confirmed ACTIVE, never override — this is a rug signal.
+        let mint_active = candidate.audit_mint_disabled == Some(false);
+        let freeze_active = candidate.audit_freeze_disabled == Some(false);
+        if mint_active || freeze_active {
+            return false;
+        }
+
+        // When audit metadata is missing (API didn't return it), defer to RugCheck
+        // (Layer 3) which checks authority status on-chain — the authoritative source.
+        // This prevents false rejections when ST/DexScreener intel is incomplete.
+        let both_unknown = candidate.audit_mint_disabled.is_none()
+            && candidate.audit_freeze_disabled.is_none();
+        let one_confirmed_good = candidate.audit_mint_disabled == Some(true)
+            || candidate.audit_freeze_disabled == Some(true);
+        if both_unknown || one_confirmed_good {
             return true;
         }
 
+        // Remaining case: one field is None, other is not Some(true) and not Some(false)
+        // (shouldn't happen with bool Options, but be safe)
         false
     }
 
@@ -392,7 +417,21 @@ impl SafetyGate for EdgeSafetyGate {
         // Layer 4: Bundler detection (Solana Tracker, fail-open).
         let bundler_ok = self.check_bundlers(mint).await;
 
-        let is_safe = shield_ok && audit_ok && rugcheck_ok && bundler_ok;
+        // Token age enforcement: reject tokens younger than min_token_age_hours.
+        // High-conviction sources (graduates, curve entries, copy trades) are exempt
+        // since they intentionally enter at 0 age.
+        let token_age_hours = candidate
+            .and_then(|c| c.creation_timestamp)
+            .map(|ts| (now - ts) as f64 / 3600.0);
+        let age_ok = if is_high_conviction {
+            true
+        } else if let Some(age) = token_age_hours {
+            age >= self.config.min_token_age_hours as f64
+        } else {
+            true // unknown age — let other layers decide
+        };
+
+        let is_safe = shield_ok && audit_ok && rugcheck_ok && bundler_ok && age_ok;
 
         let result = SafetyResult {
             mint: mint.to_string(),
@@ -403,16 +442,25 @@ impl SafetyGate for EdgeSafetyGate {
             authorities_renounced: audit_ok,
             is_safe,
             data_confidence: None,
-            token_age_hours: None,
+            token_age_hours,
             checked_at: now,
         };
 
-        // Update cache.
-        if let Ok(mut cache) = self.cache.lock() {
-            cache.insert(mint.to_string(), (result.clone(), now));
+        // Update cache — but NOT for high-conviction results that skipped RugCheck.
+        // A subsequent scanner call for the same mint must run the full 4-layer gate.
+        if !is_high_conviction {
+            if let Ok(mut cache) = self.cache.lock() {
+                cache.insert(mint.to_string(), (result.clone(), now));
+            }
         }
 
         Ok(result)
+    }
+
+    fn invalidate_cache(&self, mint: &str) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.remove(mint);
+        }
     }
 }
 
@@ -568,13 +616,35 @@ mod tests {
     }
 
     #[test]
-    fn check_audit_fields_high_organic_overrides() {
+    fn check_audit_fields_both_none_defers_to_rugcheck() {
         let gate = make_gate();
-        // Both active (would fail) but organic > 80 -> override passes
-        let candidate = make_candidate(Some(false), Some(false), Some(85.0));
+        // Both None (data missing) → pass audit, let RugCheck decide on-chain
+        let candidate = make_candidate(None, None, None);
         assert!(
             gate.check_audit_fields(Some(&candidate)),
-            "organic > 80 should override incomplete audit"
+            "missing audit data should defer to RugCheck (pass audit layer)"
+        );
+    }
+
+    #[test]
+    fn check_audit_fields_one_good_one_none_passes() {
+        let gate = make_gate();
+        // mint disabled (good), freeze unknown → pass
+        let c1 = make_candidate(Some(true), None, None);
+        assert!(gate.check_audit_fields(Some(&c1)));
+        // mint unknown, freeze disabled (good) → pass
+        let c2 = make_candidate(None, Some(true), None);
+        assert!(gate.check_audit_fields(Some(&c2)));
+    }
+
+    #[test]
+    fn check_audit_fields_high_organic_blocked_by_active_authority() {
+        let gate = make_gate();
+        // Both active (known dangerous) + organic > 80 -> should NOT override
+        let candidate = make_candidate(Some(false), Some(false), Some(85.0));
+        assert!(
+            !gate.check_audit_fields(Some(&candidate)),
+            "organic score must NOT override known-active mint/freeze authority"
         );
     }
 

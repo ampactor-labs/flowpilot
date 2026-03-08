@@ -222,7 +222,7 @@ impl EdgeTriggerManager {
                 Err(e) => return Err(e),
             }
         }
-        Err(last_err.unwrap())
+        Err(last_err.expect("send_with_retry: loop ran at least once with transient error"))
     }
 
     /// Sign a base64-encoded transaction and return the signed base64.
@@ -549,7 +549,7 @@ impl TriggerManager for EdgeTriggerManager {
             amount,
             target_price,
             status: TriggerOrderStatus::Open,
-            tier: Some(ExitTier::TakeProfit1),
+            tier: None, // Caller must set the correct tier after placement
             created_at: chrono::Utc::now().timestamp(),
         })
     }
@@ -672,8 +672,15 @@ impl TriggerManager for EdgeTriggerManager {
             .map(|o| {
                 let amount = o.making_amount.parse::<u64>().unwrap_or(0);
                 let taking = o.taking_amount.parse::<u64>().unwrap_or(0);
+                // Convert lamport ratio to human price:
+                // price = (USDC lamports / 10^6) / (token lamports / 10^decimals)
+                //       = (taking / amount) * 10^decimals / 10^6
+                // Detect token decimals via pump.fun address heuristic.
+                let token_decimals: u32 = if o.input_mint.ends_with("pump") { 6 } else { 9 };
                 let target_price = if amount > 0 {
-                    Decimal::from(taking) / Decimal::from(amount)
+                    let raw_ratio = Decimal::from(taking) / Decimal::from(amount);
+                    // Scale: multiply by 10^(decimals - 6). For 6-decimal tokens this is 1x.
+                    raw_ratio * Decimal::from(10u64.pow(token_decimals.saturating_sub(6)))
                 } else {
                     Decimal::ZERO
                 };
@@ -714,7 +721,10 @@ impl TriggerManager for EdgeTriggerManager {
         let decimals = position.token_decimals;
         let raw_total = position.remaining_tokens * Decimal::from(10u64.pow(decimals as u32));
         let tier1_amount = (raw_total * dec!(33) / dec!(100)).to_u64().unwrap_or(0);
-        let tier2_amount = (raw_total * dec!(33) / dec!(100)).to_u64().unwrap_or(0);
+        // TP2: 50% of remainder after TP1 (documented: "TP2=+100% 50% of rem")
+        let after_tp1 = raw_total - Decimal::from(tier1_amount);
+        let tier2_amount = (after_tp1 / dec!(2)).to_u64().unwrap_or(0);
+        // TP3: everything left
         let tier3_amount = (raw_total - Decimal::from(tier1_amount) - Decimal::from(tier2_amount))
             .to_u64()
             .unwrap_or(0);
@@ -880,7 +890,9 @@ mod tests {
         let raw_total = remaining_tokens * Decimal::from(10u64.pow(token_decimals as u32));
 
         let tier1_amount = (raw_total * dec!(33) / dec!(100)).to_u64().unwrap_or(0);
-        let tier2_amount = (raw_total * dec!(33) / dec!(100)).to_u64().unwrap_or(0);
+        // TP2: 50% of remainder after TP1
+        let after_tp1 = raw_total - Decimal::from(tier1_amount);
+        let tier2_amount = (after_tp1 / dec!(2)).to_u64().unwrap_or(0);
         let tier3_amount = (raw_total - Decimal::from(tier1_amount) - Decimal::from(tier2_amount))
             .to_u64()
             .unwrap_or(0);
@@ -890,11 +902,12 @@ mod tests {
             tier1_amount + tier2_amount + tier3_amount,
             raw_total.to_u64().unwrap()
         );
-        // Tier1 and Tier2 are each 33%
+        // Tier1 = 33% of total
         assert_eq!(tier1_amount, 330_000_000_000);
-        assert_eq!(tier2_amount, 330_000_000_000);
-        // Tier3 gets the remainder (34%)
-        assert_eq!(tier3_amount, 340_000_000_000);
+        // Tier2 = 50% of remainder (67% / 2 = 33.5%)
+        assert_eq!(tier2_amount, 335_000_000_000);
+        // Tier3 = remainder (33.5%)
+        assert_eq!(tier3_amount, 335_000_000_000);
     }
 
     #[test]

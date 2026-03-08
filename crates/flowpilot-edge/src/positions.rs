@@ -81,6 +81,7 @@ impl EdgePositionManager {
     /// Closes phantom positions (tracked but zero on-chain) and credits budget.
     pub fn reconcile_token_balances(&mut self, balances: &HashMap<String, u64>) {
         let mut reconciled = Vec::new();
+        let mut mismatches: Vec<(String, Decimal)> = Vec::new();
         for pos in &self.positions {
             if matches!(pos.status, PositionStatus::Closed(_)) {
                 continue;
@@ -111,8 +112,12 @@ impl EdgePositionManager {
                             mint = %pos.mint,
                             tracked = %pos.remaining_tokens,
                             onchain = %onchain_decimal,
-                            "BALANCE_MISMATCH: on-chain much less than tracked"
+                            "BALANCE_MISMATCH: adjusting tracked to on-chain balance"
                         );
+                        // Adjust tracked tokens to match on-chain reality.
+                        // Without this, sell orders try to sell more tokens than
+                        // we hold, causing "Insufficient funds" failures.
+                        mismatches.push((pos.id.clone(), onchain_decimal));
                     }
                 }
             }
@@ -128,6 +133,13 @@ impl EdgePositionManager {
                 "reconcile-phantom".to_string(),
                 CloseReason::ManualClose,
             );
+        }
+        // Adjust remaining_tokens for mismatched positions so sell orders
+        // use the actual on-chain balance rather than the stale tracked amount.
+        for (id, onchain_tokens) in mismatches {
+            if let Some(pos) = self.positions.iter_mut().find(|p| p.id == id) {
+                pos.remaining_tokens = onchain_tokens;
+            }
         }
     }
 
@@ -160,6 +172,7 @@ impl EdgePositionManager {
             opened_at: chrono::Utc::now().timestamp(),
             status: PositionStatus::Open,
             exit_retry_count: 0,
+            market_sell_retry_count: 0,
             pnl_accumulated: false,
             source_tag: entry.source_tag,
             stranded_tokens: false,
@@ -201,11 +214,20 @@ impl EdgePositionManager {
         highest_price: Decimal,
         is_pumpfun: bool,
     ) -> Decimal {
-        // Velocity override: sharp reversal from peak
+        // Velocity override: sharp reversal from peak.
+        // Only tighten to 3% when already in solid profit (>50% PnL).
+        // For early-profit positions (0-50%), use a wider 8% trail to avoid
+        // getting shaken out by normal pump volatility.
+        // Threshold at 8% — pump tokens have 5-10% intra-minute swings normally.
         if highest_price > Decimal::ZERO {
             let drop_pct = (highest_price - current_price) / highest_price * dec!(100);
-            if drop_pct > dec!(5) {
-                return dec!(3);
+            if drop_pct > dec!(8) {
+                if pnl_pct > dec!(50) {
+                    return dec!(3);
+                } else if pnl_pct > Decimal::ZERO {
+                    return dec!(8);
+                }
+                // Negative PnL: don't override — let the normal tiers handle it
             }
         }
 
@@ -285,6 +307,14 @@ impl EdgePositionManager {
 
         // Need a valid highest_price to trail from
         if pos.highest_price <= Decimal::ZERO || pos.current_price <= Decimal::ZERO {
+            return false;
+        }
+
+        // Minimum age guard: don't fire on the first tick after entry.
+        // Brief slippage/sandwich events can cause a single-tick price dip
+        // that would trigger an immediate stop (18% round-trip fee loss).
+        let age_secs = chrono::Utc::now().timestamp() - pos.opened_at;
+        if age_secs < 60 {
             return false;
         }
 
@@ -517,10 +547,33 @@ impl EdgePositionManager {
     }
 
     /// Mark stranded tokens as recovered (sold or confirmed gone on-chain).
-    pub fn mark_stranded_recovered(&mut self, id: &str) {
+    /// Records the recovery proceeds so PnL isn't permanently counted as 100% loss.
+    pub fn mark_stranded_recovered(&mut self, id: &str, usd_received: Decimal, signature: String) {
         if let Some(pos) = self.positions.iter_mut().find(|p| p.id == id) {
+            let recovered_tokens = pos.remaining_tokens;
             pos.stranded_tokens = false;
             pos.remaining_tokens = Decimal::ZERO;
+            pos.partial_exits.push(crate::types::PartialExit {
+                tier: crate::types::ExitTier::MarketSell,
+                amount_sold: recovered_tokens,
+                usd_received,
+                signature,
+                timestamp: chrono::Utc::now().timestamp(),
+            });
+            // Record PnL for this recovery:
+            // - If pnl_accumulated (rare: only if record_market_exit was called with $0 before
+            //   stranding), credit back the recovery amount.
+            // - If NOT accumulated (normal stranded path: mark_stranded + close_position),
+            //   calculate full PnL from all exit proceeds.
+            if pos.pnl_accumulated {
+                self.cumulative_realized_pnl += usd_received;
+            } else {
+                let exit_proceeds: Decimal =
+                    pos.partial_exits.iter().map(|e| e.usd_received).sum();
+                let pnl = exit_proceeds - pos.entry_amount_usd;
+                self.cumulative_realized_pnl += pnl;
+                pos.pnl_accumulated = true;
+            }
         }
     }
 
@@ -568,6 +621,17 @@ impl EdgePositionManager {
         if let Some(pos) = self.positions.iter_mut().find(|p| p.id == id) {
             pos.exit_retry_count += 1;
             pos.exit_retry_count
+        } else {
+            0
+        }
+    }
+
+    /// Increment market sell retry count (separate from exit placement retries).
+    /// Used by hard stop, stagnation exit, and software trailing stop.
+    pub fn increment_market_sell_retry(&mut self, id: &str) -> u32 {
+        if let Some(pos) = self.positions.iter_mut().find(|p| p.id == id) {
+            pos.market_sell_retry_count += 1;
+            pos.market_sell_retry_count
         } else {
             0
         }
@@ -868,6 +932,10 @@ impl EdgePositionManager {
                 if self.is_open(&p.status) {
                     return true; // always keep open
                 }
+                // Never prune stranded positions — tokens still on-chain
+                if p.stranded_tokens {
+                    return true;
+                }
                 // Closed: keep if within 30 days, otherwise accumulate P&L
                 if p.opened_at > cutoff_ts {
                     true
@@ -914,6 +982,24 @@ impl EdgePositionManager {
     /// and legacy format (bare `Vec<Position>`).
     pub fn load(&mut self) -> anyhow::Result<()> {
         let path = Path::new(&self.config.data_dir).join("edge_positions.json");
+        let tmp_path = path.with_extension("json.tmp");
+
+        // Crash recovery: if a .tmp file exists, the previous save was interrupted.
+        // Only trust .tmp if it's valid JSON (crash during write = partial file).
+        if tmp_path.exists() {
+            let tmp_data = std::fs::read_to_string(&tmp_path).unwrap_or_default();
+            let tmp_valid = serde_json::from_str::<PositionFileData>(&tmp_data).is_ok()
+                || serde_json::from_str::<Vec<Position>>(&tmp_data).is_ok();
+
+            if tmp_valid {
+                std::fs::rename(&tmp_path, &path)?;
+                tracing::warn!("recovered state from interrupted save (.tmp file)");
+            } else {
+                tracing::warn!("corrupt .tmp state file found, discarding");
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+        }
+
         if path.exists() {
             let data = std::fs::read_to_string(&path)?;
             // Try new format first, fall back to legacy bare array
@@ -951,18 +1037,17 @@ impl EdgePositionManager {
             .collect();
         let closed_count = closed.len();
 
-        // Total realized P&L from partial exits
-        let total_pnl: Decimal = self
-            .positions
-            .iter()
-            .flat_map(|p| &p.partial_exits)
-            .map(|e| e.usd_received)
-            .sum::<Decimal>()
-            - self
+        // Total realized P&L: only count partial exits for CLOSED positions
+        // (open positions with partial exits haven't fully resolved yet)
+        let total_pnl: Decimal = self.cumulative_realized_pnl
+            + self
                 .positions
                 .iter()
-                .filter(|p| matches!(p.status, PositionStatus::Closed(_)))
-                .map(|p| p.entry_amount_usd)
+                .filter(|p| matches!(p.status, PositionStatus::Closed(_)) && !p.pnl_accumulated)
+                .map(|p| {
+                    let exit_value: Decimal = p.partial_exits.iter().map(|e| e.usd_received).sum();
+                    exit_value - p.entry_amount_usd
+                })
                 .sum::<Decimal>();
 
         let win_rate = if closed_count > 0 {
@@ -1330,7 +1415,7 @@ mod tests {
         let id = pos.id.clone();
 
         // Price went DOWN slightly (4% drop) — no new high, floor stays same.
-        // Drop must be <=5% to avoid velocity override (which tightens trail to 3%).
+        // Drop must be <=8% to avoid velocity override (which tightens trail to 3%).
         mgr.update_price("MINT-F", dec!(0.96));
 
         let result = mgr.should_update_trailing_stop(&id);
@@ -1745,6 +1830,7 @@ mod tests {
             opened_at: 1000,
             status: PositionStatus::Open,
             exit_retry_count: 0,
+            market_sell_retry_count: 0,
             pnl_accumulated: false,
             source_tag: None,
             stranded_tokens: false,
@@ -1767,6 +1853,7 @@ mod tests {
             opened_at: 1000,
             status: PositionStatus::NeedsExitPlacement,
             exit_retry_count: 0,
+            market_sell_retry_count: 0,
             pnl_accumulated: false,
             source_tag: None,
             stranded_tokens: false,

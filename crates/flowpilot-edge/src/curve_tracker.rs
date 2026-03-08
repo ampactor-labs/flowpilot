@@ -188,10 +188,13 @@ impl BondingCurveTracker {
         );
 
         // Subscribe to trades on this mint
-        let _ = self
+        if let Err(e) = self
             .token_subscribe_tx
             .send(TokenSubscription::Subscribe(vec![token.mint.clone()]))
-            .await;
+            .await
+        {
+            warn!(mint = &token.mint[..8.min(token.mint.len())], error = %e, "subscribe channel closed, cannot track token trades");
+        }
 
         info!(
             mint = &token.mint[..8.min(token.mint.len())],
@@ -364,7 +367,9 @@ impl BondingCurveTracker {
             "CURVE ENTRY SIGNAL"
         );
 
-        let _ = self.signal_tx.send(signal).await;
+        if let Err(e) = self.signal_tx.send(signal).await {
+            warn!(mint = &trade.mint[..8.min(trade.mint.len())], error = %e, "curve signal channel full/closed, DROPPING signal");
+        }
     }
 
     /// Remove tokens that have been tracked too long or already signaled.
@@ -388,10 +393,13 @@ impl BondingCurveTracker {
         }
 
         // Unsubscribe from stale tokens
-        let _ = self
+        if let Err(e) = self
             .token_subscribe_tx
             .send(TokenSubscription::Unsubscribe(stale_mints.clone()))
-            .await;
+            .await
+        {
+            warn!(error = %e, "unsubscribe channel closed during cleanup");
+        }
 
         for mint in &stale_mints {
             self.tracked.remove(mint);
@@ -438,10 +446,11 @@ fn compute_metrics_from_trades(trades: &VecDeque<TradeRecord>, now: i64) -> Velo
         0.0
     };
 
+    // Acceleration requires meaningful prior data — without a baseline in the 30-60s
+    // window, we can't know if velocity is increasing. Defaulting to 5.0 would trigger
+    // the acceleration override for any token with buys in its first 30s of tracking.
     let acceleration = if prev_buy_vol > 0.001 {
-        recent_buy_vol / prev_buy_vol
-    } else if recent_buy_vol > 0.0 {
-        5.0 // Cap acceleration if no prior data
+        (recent_buy_vol / prev_buy_vol).min(10.0)
     } else {
         0.0
     };

@@ -1918,6 +1918,23 @@ impl AppConfig {
                     "edge min_token_age_hours must be >= 0".into(),
                 ));
             }
+            if edge.deploy_reserve_pct < Decimal::ZERO
+                || edge.deploy_reserve_pct > Decimal::ONE_HUNDRED
+            {
+                return Err(FlowpilotError::Config(
+                    "edge deploy_reserve_pct must be between 0 and 100".into(),
+                ));
+            }
+            if edge.max_position_age_hours == 0 {
+                return Err(FlowpilotError::Config(
+                    "edge max_position_age_hours must be >= 1".into(),
+                ));
+            }
+            if edge.max_position_liquidity_pct <= 0.0 {
+                return Err(FlowpilotError::Config(
+                    "edge max_position_liquidity_pct must be positive".into(),
+                ));
+            }
         }
 
         if self.risk.max_drawdown_pct <= Decimal::ZERO

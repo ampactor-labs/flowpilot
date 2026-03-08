@@ -68,7 +68,9 @@ pub fn score_candidate(candidate: &EdgeCandidate) -> f64 {
             score *= 0.2;
         }
     }
-    if candidate.price_change_24h > 500.0 {
+    // 24h anti-chase: age-aware like 1h penalty. Fresh graduates can legitimately show
+    // >500% 24h change because the "24h" window IS the token's entire lifetime.
+    if candidate.price_change_24h > 500.0 && effective_age_mins >= 30.0 {
         score *= 0.1;
     }
     if candidate.organic_score.is_none() && candidate.source == SignalSource::JupiterRecent {
@@ -84,7 +86,7 @@ fn source_quality_score(source: &SignalSource) -> f64 {
         SignalSource::CopyTrade { .. } => 1.0,
         SignalSource::PumpFunGraduated => 0.95,
         SignalSource::JupiterOrganicScore => 0.9,
-        SignalSource::DexScreenerNewListing => 0.85,
+        SignalSource::DexScreenerNewListing => 0.65,
         SignalSource::JupiterTrending => 0.0, // Deprecated: no longer fetched by scanner
         SignalSource::DexScreenerBoosted => 0.7,
         SignalSource::JupiterTopTraded => 0.6,
@@ -99,9 +101,16 @@ fn source_quality_score(source: &SignalSource) -> f64 {
 /// Multi-timeframe bonus: +0.1 when both 5m and 1h positive.
 fn momentum_score(candidate: &EdgeCandidate) -> f64 {
     let change_1h = candidate.price_change_1h;
+    if !change_1h.is_finite() {
+        return 0.3; // NaN/Inf → unknown momentum, neutral
+    }
 
-    let base = if change_1h < 2.0 {
-        0.3
+    let base = if change_1h < -10.0 {
+        0.05 // actively crashing
+    } else if change_1h < 0.0 {
+        0.15 // declining
+    } else if change_1h < 2.0 {
+        0.3  // flat/barely moving
     } else if change_1h < 5.0 {
         // Linear: 0.4 at 2% to 0.7 at 5% — early mover bonus
         0.4 + (change_1h - 2.0) / 3.0 * 0.3
@@ -133,7 +142,8 @@ fn momentum_score(candidate: &EdgeCandidate) -> f64 {
 /// DexScreener-sourced tokens always have None — safety gate handles scam detection.
 fn organic_score_factor(organic_score: Option<f64>) -> f64 {
     match organic_score {
-        Some(s) => (s / 100.0).clamp(0.0, 1.0),
+        Some(s) if s.is_finite() => (s / 100.0).clamp(0.0, 1.0),
+        Some(_) => 0.3, // NaN/Inf → treat as unknown
         None => 0.3,
     }
 }
@@ -170,10 +180,13 @@ fn vol_liq_ratio_score(volume_24h: f64, liquidity_usd: f64) -> f64 {
         // 3.5–5x: decay 1.0→0.8
         1.0 - (ratio - 3.5) / 1.5 * 0.2
     } else if ratio <= 15.0 {
-        // 5–15x: decay 0.8→0.4
-        0.8 - (ratio - 5.0) / 10.0 * 0.4
+        // 5–15x: decay 0.8→0.3
+        0.8 - (ratio - 5.0) / 10.0 * 0.5
+    } else if ratio <= 30.0 {
+        // 15–30x: wash trading likely
+        0.15
     } else {
-        0.3 // >15x: wash trading signal
+        0.05 // >30x: near-certain wash trading / bot farming
     }
 }
 
@@ -187,9 +200,11 @@ fn liquidity_depth_score(liquidity_usd: f64) -> f64 {
     } else if liquidity_usd >= 10_000.0 {
         // Linear interpolation from 0.3 at $10k to 0.7 at $50k
         0.3 + (liquidity_usd - 10_000.0) / 40_000.0 * 0.4
-    } else {
+    } else if liquidity_usd > 0.0 {
         // Below $10k: linear from 0.0 to 0.3
         (liquidity_usd / 10_000.0) * 0.3
+    } else {
+        0.0
     }
 }
 
@@ -204,13 +219,17 @@ fn holder_count_score(holder_count: Option<u64>) -> f64 {
     }
 }
 
-/// Audit cleanliness: both disabled = 1.0, one true = 0.7, both active = 0.3, unknown = 0.3.
+/// Audit cleanliness: both disabled = 1.0, one disabled + unknown = 0.7,
+/// any active authority = 0.1, both unknown = 0.3.
 fn audit_score(mint_disabled: Option<bool>, freeze_disabled: Option<bool>) -> f64 {
     match (mint_disabled, freeze_disabled) {
         (Some(true), Some(true)) => 1.0,
-        (Some(true), _) | (_, Some(true)) => 0.7,
-        (Some(false), Some(false)) => 0.3,
-        _ => 0.3, // Unknown / None treated as suspicious
+        // One confirmed disabled, other unknown — decent
+        (Some(true), None) | (None, Some(true)) => 0.7,
+        // Any authority confirmed ACTIVE — rug lever, heavily penalize
+        (Some(false), _) | (_, Some(false)) => 0.1,
+        // Both unknown
+        _ => 0.3,
     }
 }
 
@@ -281,7 +300,10 @@ fn dev_quality_score(report: &IntelReport) -> f64 {
 
     // Wallet age scoring.
     // f64::MAX means dev_intel couldn't determine wallet age — treat as neutral.
-    let age_score = if report.creator_wallet_age_hours > 1e18 {
+    // NaN guard: NaN fails all comparisons, would fall through to else (1.0). Catch it early.
+    let age_score = if !report.creator_wallet_age_hours.is_finite()
+        || report.creator_wallet_age_hours > 1e18
+    {
         0.5 // unknown — neutral
     } else if report.creator_wallet_age_hours < 1.0 {
         0.2 // brand new wallet — very suspicious
@@ -614,18 +636,18 @@ mod tests {
             "2.0x should be 0.7, got {at_2x}"
         );
 
-        // At 10x (5–15x decay zone): 0.8 - (10-5)/10*0.4 = 0.6
+        // At 10x (5–15x decay zone): 0.8 - (10-5)/10*0.5 = 0.55
         let at_10x = vol_liq_ratio_score(1000.0, 100.0);
         assert!(
-            (at_10x - 0.6).abs() < 1e-9,
-            "10x should be 0.6, got {at_10x}"
+            (at_10x - 0.55).abs() < 1e-9,
+            "10x should be 0.55, got {at_10x}"
         );
 
         // < 0.5x: 0.2
         assert_eq!(vol_liq_ratio_score(40.0, 100.0), 0.2); // ratio = 0.4
 
-        // > 15x: 0.3 (wash trading)
-        assert_eq!(vol_liq_ratio_score(2100.0, 100.0), 0.3); // ratio = 21
+        // 15–30x: 0.15 (wash trading likely)
+        assert_eq!(vol_liq_ratio_score(2100.0, 100.0), 0.15); // ratio = 21
     }
 
     #[test]
@@ -683,12 +705,15 @@ mod tests {
     #[test]
     fn audit_both_disabled_max_score() {
         assert_eq!(audit_score(Some(true), Some(true)), 1.0);
-        assert_eq!(audit_score(Some(false), Some(false)), 0.3); // was 0.1
-        // Unknown / None -> 0.3
+        // Any active authority → heavily penalized
+        assert_eq!(audit_score(Some(false), Some(false)), 0.1);
+        assert_eq!(audit_score(Some(true), Some(false)), 0.1);
+        assert_eq!(audit_score(Some(false), Some(true)), 0.1);
+        // One disabled + unknown → decent
+        assert_eq!(audit_score(Some(true), None), 0.7);
+        assert_eq!(audit_score(None, Some(true)), 0.7);
+        // Both unknown → suspicious
         assert_eq!(audit_score(None, None), 0.3);
-        // One true -> 0.7 (was 0.5)
-        assert_eq!(audit_score(Some(true), Some(false)), 0.7);
-        assert_eq!(audit_score(Some(false), Some(true)), 0.7);
     }
 
     // ─── Anti-chase multipliers (age-aware) ───

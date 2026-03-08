@@ -158,14 +158,14 @@ impl CopyTrader {
                     }
                     Err(e) if e.to_string().contains("429") => {
                         warn!(
-                            wallet = &wallet[..8],
+                            wallet = %label,
                             remaining = wallets.len() - (i + 1),
                             "ST rate limited, falling back to Helius for remaining wallets"
                         );
                         // Don't break — fall through to Helius fallback below
                     }
                     Err(e) => {
-                        warn!(wallet = &wallet[..8], error = %e, "solana tracker wallet_trades failed, trying helius");
+                        warn!(wallet = %label, error = %e, "solana tracker wallet_trades failed, trying helius");
                     }
                 }
             }
@@ -213,7 +213,7 @@ impl CopyTrader {
                     }
                 }
                 Err(e) => {
-                    warn!(wallet = &wallet[..8], error = %e, "failed to fetch wallet activity");
+                    warn!(wallet = %label, error = %e, "failed to fetch wallet activity");
                 }
             }
         }

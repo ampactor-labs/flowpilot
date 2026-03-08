@@ -134,7 +134,9 @@ pub enum DumpReason {
 pub struct DumpDetectConfig {
     /// Whether dump detection is enabled.
     pub enabled: bool,
-    /// Single sell > this % of pool liquidity triggers alert (as fraction, e.g. 5.0 = 5%).
+    /// Single sell > this SOL amount triggers a dump alert.
+    /// Named `_pct` for config compat but compared against raw SOL amount
+    /// (pool liquidity % is unavailable from the WS event).
     pub sell_threshold_pct: f64,
     /// Window in seconds for repeated sell pattern detection.
     pub pattern_window_secs: u64,
@@ -184,7 +186,7 @@ pub fn spawn_unified_stream(
     held_mints: SharedMintSet,
     dump_config: Option<DumpDetectConfig>,
 ) -> PumpPortalStreams {
-    let (grad_tx, grad_rx) = mpsc::channel::<GraduatedToken>(100);
+    let (grad_tx, grad_rx) = mpsc::channel::<GraduatedToken>(1000);
     let (trade_tx, trade_rx) = mpsc::channel::<WalletTrade>(500);
     let (token_tx, token_rx) = mpsc::channel::<NewToken>(200);
     let (token_trade_tx, token_trade_rx) = mpsc::channel::<TokenTrade>(500);
@@ -434,22 +436,8 @@ async fn connect_and_stream(
 
         // Try parsing as different event types.
         // PumpPortal sends flat JSON — we detect the type by which fields are present.
-
-        // Check for migration event (has mint/tokenMint, no traderPublicKey)
-        if let Ok(event) = serde_json::from_str::<MigrationEvent>(&text)
-            && let Some(mint) = event.get_mint()
-            && seen_set.insert(mint.to_string())
-        {
-            seen_mints.push((mint.to_string(), ts));
-            info!(mint, "GRADUATED from bonding curve");
-            let token = GraduatedToken {
-                mint: mint.to_string(),
-                symbol: event.symbol.clone().unwrap_or_default(),
-                received_at: ts,
-            };
-            let _ = grad_tx.try_send(token);
-            continue;
-        }
+        // IMPORTANT: Check for trade events FIRST (they have traderPublicKey).
+        // MigrationEvent has all-optional fields and will match trade events too.
 
         // Check for account trade event (has traderPublicKey)
         if let Ok(event) = serde_json::from_str::<AccountTradeEvent>(&text)
@@ -482,7 +470,9 @@ async fn connect_and_stream(
                 );
             }
 
-            let _ = trade_tx.try_send(trade);
+            if trade_tx.try_send(trade).is_err() {
+                warn!("pumpportal: wallet trade channel full, dropping event");
+            }
 
             // Also check dump detection if this is a sell on a held mint
             if tx_type == "sell"
@@ -507,6 +497,9 @@ async fn connect_and_stream(
             let token_amt = event.token_amount.unwrap_or(0.0);
 
             // Forward as TokenTrade
+            if token_trade_tx.capacity() == 0 {
+                warn!("pumpportal: token trade channel full, dropping event");
+            }
             let _ = token_trade_tx.try_send(TokenTrade {
                 mint: mint.clone(),
                 wallet: trader.clone(),
@@ -525,6 +518,26 @@ async fn connect_and_stream(
                 check_dump(mint, trader, sol, ts, cfg, &mut sell_history, dump_tx);
             }
 
+            continue;
+        }
+
+        // Check for migration event (has mint/tokenMint, no traderPublicKey).
+        // MUST come after AccountTradeEvent checks — MigrationEvent's all-optional
+        // fields would match trade events that happen to have a mint field.
+        if let Ok(event) = serde_json::from_str::<MigrationEvent>(&text)
+            && let Some(mint) = event.get_mint()
+            && seen_set.insert(mint.to_string())
+        {
+            seen_mints.push((mint.to_string(), ts));
+            info!(mint, "GRADUATED from bonding curve");
+            let token = GraduatedToken {
+                mint: mint.to_string(),
+                symbol: event.symbol.clone().unwrap_or_default(),
+                received_at: ts,
+            };
+            if grad_tx.try_send(token).is_err() {
+                warn!(mint, "pumpportal: graduation channel full, DROPPING graduation event");
+            }
             continue;
         }
 
@@ -547,7 +560,9 @@ async fn connect_and_stream(
                 symbol = %token.symbol,
                 "new token created"
             );
-            let _ = token_tx.try_send(token);
+            if token_tx.try_send(token).is_err() {
+                warn!("pumpportal: new token channel full, dropping event");
+            }
             continue;
         }
 

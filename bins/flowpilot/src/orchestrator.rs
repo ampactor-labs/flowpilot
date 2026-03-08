@@ -581,6 +581,7 @@ impl Orchestrator {
             dump_alert_rx: Some(dump_alert_rx),
             solana_tracker: st_client.clone(),
             curve_signal_rx,
+            held_mints: Some(held_mints),
         };
         let strategy = flowpilot_edge::EdgeStrategy::new(config, positions, deps);
         Ok(Box::new(strategy))

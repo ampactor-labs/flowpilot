@@ -74,6 +74,8 @@ pub struct EdgeDeps {
     /// Bonding curve entry signal receiver (from BondingCurveTracker).
     pub curve_signal_rx:
         Option<tokio::sync::mpsc::Receiver<crate::curve_tracker::CurveEntrySignal>>,
+    /// Shared set of held mints for PumpPortal dump detection subscriptions.
+    pub held_mints: Option<crate::pumpfun_stream::SharedMintSet>,
 }
 
 /// Edge trading strategy with on-chain exits and multi-source scoring.
@@ -129,6 +131,14 @@ pub struct EdgeStrategy {
     last_balance_refresh: i64,
     /// Slow tick counter for throttling periodic reconciliation.
     slow_tick_count: u64,
+    /// Circuit breaker state from previous tick — gates fast-tick entries.
+    cb_active: bool,
+    /// Prevents spamming CB Telegram alert every tick.
+    cb_alert_sent: bool,
+    /// Mints with in-flight entry swaps — prevents TOCTOU duplicate entries.
+    pending_entries: HashSet<String>,
+    /// Shared set of held mints — updated for PumpPortal dump detection subscriptions.
+    held_mints_shared: Option<crate::pumpfun_stream::SharedMintSet>,
     /// SQLite connection for trade logging (None if db init failed).
     db: Option<Mutex<rusqlite::Connection>>,
 }
@@ -188,6 +198,10 @@ impl EdgeStrategy {
             cached_usdc_balance: None,
             last_balance_refresh: 0,
             slow_tick_count: 0,
+            cb_active: false,
+            cb_alert_sent: false,
+            pending_entries: HashSet::new(),
+            held_mints_shared: deps.held_mints,
             db,
         }
     }
@@ -500,10 +514,14 @@ impl EdgeStrategy {
         .unwrap_or(0);
 
         if raw_amount == 0 {
-            // No tokens left — safe to close tracking
-            self.positions.close_position(&pos.id, reason.clone());
-            self.recently_closed
-                .insert(pos.mint.clone(), chrono::Utc::now().timestamp());
+            // No tokens left — use record_market_exit to properly accumulate PnL
+            self.positions.record_market_exit(
+                &pos.id,
+                Decimal::ZERO,
+                String::new(),
+                reason.clone(),
+            );
+            self.mark_recently_closed(&pos.mint.clone());
             if let Err(e) = self.positions.save() {
                 error!(error = %e, "failed to save after force-close");
             }
@@ -524,7 +542,7 @@ impl EdgeStrategy {
         let slippage_levels = [
             self.config.slippage_exit_bps,
             self.config.slippage_emergency_bps,
-            self.config.slippage_emergency_bps * 2,
+            (self.config.slippage_emergency_bps * 2).min(1000),
         ];
         for (attempt, &slippage) in slippage_levels.iter().enumerate() {
             let mut retry_order = order.clone();
@@ -545,8 +563,25 @@ impl EdgeStrategy {
                             *bal = (*bal + usd_received).max(Decimal::ZERO);
                         }
                     }
-                    self.recently_closed
-                        .insert(pos.mint.clone(), chrono::Utc::now().timestamp());
+                    // Inform risk gate about the exit
+                    let trade = Trade {
+                        id: r.signature.clone(),
+                        order_id: format!("edge-force-close-{}", pos.id),
+                        pair: TradePair::new(&pos.symbol, "USDC"),
+                        side: OrderSide::Sell,
+                        price: if pos.remaining_tokens > Decimal::ZERO {
+                            usd_received / pos.remaining_tokens
+                        } else {
+                            Decimal::ZERO
+                        },
+                        quantity: pos.remaining_tokens,
+                        fee: Decimal::ZERO,
+                        fee_asset: "USDC".into(),
+                        timestamp: Utc::now(),
+                        strategy: "edge".into(),
+                    };
+                    self.risk_gate.write().await.record_trade(&trade);
+                    self.mark_recently_closed(&pos.mint.clone());
                     if let Err(e) = self.positions.save() {
                         error!(error = %e, "failed to save after force-close");
                     }
@@ -568,9 +603,11 @@ impl EdgeStrategy {
                             pos.symbol, pos.mint, estimated_usd
                         );
                         self.positions.mark_stranded(&pos.id);
+                        // Use close_position (not record_market_exit) to preserve
+                        // remaining_tokens so stranded_positions() can find this
+                        // for recovery. PnL is handled by mark_stranded_recovered.
                         self.positions.close_position(&pos.id, reason.clone());
-                        self.recently_closed
-                            .insert(pos.mint.clone(), chrono::Utc::now().timestamp());
+                        self.mark_recently_closed(&pos.mint.clone());
                         if let Err(e) = self.positions.save() {
                             error!(error = %e, "failed to save after stranded close");
                         }
@@ -643,7 +680,26 @@ impl EdgeStrategy {
             }
         }
         if !balances.is_empty() {
+            // Snapshot open mints before reconciliation to detect phantom closes
+            let before: HashSet<String> = self
+                .positions
+                .open_positions()
+                .iter()
+                .map(|p| p.mint.clone())
+                .collect();
+
             self.positions.reconcile_token_balances(&balances);
+
+            // Add newly-closed phantoms to recently_closed to prevent re-entry
+            let after: HashSet<String> = self
+                .positions
+                .open_positions()
+                .iter()
+                .map(|p| p.mint.clone())
+                .collect();
+            for mint in before.difference(&after) {
+                self.mark_recently_closed(mint);
+            }
         }
     }
 
@@ -683,7 +739,7 @@ impl EdgeStrategy {
 
             if on_chain_raw == 0 {
                 info!(symbol = %symbol, "RECOVERED: stranded tokens already gone (manual cleanup or airdrop)");
-                self.positions.mark_stranded_recovered(&id);
+                self.positions.mark_stranded_recovered(&id, Decimal::ZERO, String::new());
                 continue;
             }
 
@@ -716,7 +772,7 @@ impl EdgeStrategy {
                             *bal = (*bal + usd_received).max(Decimal::ZERO);
                         }
                     }
-                    self.positions.mark_stranded_recovered(&id);
+                    self.positions.mark_stranded_recovered(&id, usd_received, r.signature.clone());
                     if let Err(e) = self.positions.save() {
                         error!(error = %e, "failed to save after stranded recovery");
                     }
@@ -878,6 +934,30 @@ impl EdgeStrategy {
         false
     }
 
+    /// Mark a mint as recently closed — prevents re-entry and invalidates safety cache.
+    fn mark_recently_closed(&mut self, mint: &str) {
+        self.recently_closed
+            .insert(mint.to_string(), chrono::Utc::now().timestamp());
+        self.safety.invalidate_cache(mint);
+    }
+
+    /// Sync the shared held-mints set so PumpPortal subscribes to dump detection
+    /// for currently open positions.
+    async fn sync_held_mints(&self) {
+        if let Some(ref shared) = self.held_mints_shared {
+            let current: HashSet<String> = self
+                .positions
+                .open_positions()
+                .iter()
+                .map(|p| p.mint.clone())
+                .collect();
+            let mut guard = shared.write().await;
+            if *guard != current {
+                *guard = current;
+            }
+        }
+    }
+
     /// Build a minimal portfolio snapshot for risk gate checks.
     fn build_portfolio(&self) -> Portfolio {
         let portfolio_value = self.positions.estimate_portfolio_value();
@@ -909,12 +989,12 @@ impl EdgeStrategy {
         self.check_trigger_fills().await;
 
         // NEW: process pump.fun graduated tokens IMMEDIATELY
-        if !self.paused {
+        if !self.paused && !self.cb_active {
             self.process_pumpfun_graduates().await;
         }
 
         // Process bonding curve velocity signals (auto-skip if fee gate would reject)
-        if !self.paused && self.config.curve_trading_enabled {
+        if !self.paused && !self.cb_active && self.config.curve_trading_enabled {
             let curve_usd = Decimal::try_from(self.config.curve_scout_buy_sol)
                 .unwrap_or(Decimal::ZERO)
                 * dec!(150); // rough SOL price estimate
@@ -929,7 +1009,7 @@ impl EdgeStrategy {
 
         // NEW: drain real-time wallet trade signals and trigger immediate entries
         let new_smart_money = self.drain_wallet_trades();
-        if !self.paused {
+        if !self.paused && !self.cb_active {
             for signal in new_smart_money {
                 let dynamic_max = self.positions.dynamic_max_positions();
                 if self.positions.open_count() >= dynamic_max {
@@ -1048,7 +1128,25 @@ impl EdgeStrategy {
                                     *bal = (*bal + usd_received).max(Decimal::ZERO);
                                 }
                             }
-                            self.recently_closed.insert(position.mint.clone(), chrono::Utc::now().timestamp());
+                            // Inform risk gate about the exit
+                            let trade = Trade {
+                                id: r.signature.clone(),
+                                order_id: format!("edge-exit-retry-{}", position.id),
+                                pair: TradePair::new(&position.symbol, "USDC"),
+                                side: OrderSide::Sell,
+                                price: if position.remaining_tokens > Decimal::ZERO {
+                                    usd_received / position.remaining_tokens
+                                } else {
+                                    Decimal::ZERO
+                                },
+                                quantity: position.remaining_tokens,
+                                fee: Decimal::ZERO,
+                                fee_asset: "USDC".into(),
+                                timestamp: Utc::now(),
+                                strategy: "edge".into(),
+                            };
+                            self.risk_gate.write().await.record_trade(&trade);
+                            self.mark_recently_closed(&position.mint.clone());
                         }
                         Err(e) => {
                             // Don't close as total loss — tokens are likely still in wallet.
@@ -1064,7 +1162,7 @@ impl EdgeStrategy {
                                     &position.id,
                                     CloseReason::ExitPlacementRollbackFailed,
                                 );
-                                self.recently_closed.insert(position.mint.clone(), chrono::Utc::now().timestamp());
+                                self.mark_recently_closed(&position.mint.clone());
                             } else {
                                 warn!(
                                     symbol = %position.symbol,
@@ -1076,9 +1174,13 @@ impl EdgeStrategy {
                         }
                     }
                 } else {
-                    self.positions
-                        .close_position(&position.id, CloseReason::ExitPlacementRollbackFailed);
-                    self.recently_closed.insert(position.mint.clone(), chrono::Utc::now().timestamp());
+                    self.positions.record_market_exit(
+                        &position.id,
+                        Decimal::ZERO,
+                        String::new(),
+                        CloseReason::ExitPlacementRollbackFailed,
+                    );
+                    self.mark_recently_closed(&position.mint.clone());
                 }
                 if let Err(e) = self.positions.save() {
                     error!(error = %e, "failed to save after force-sell");
@@ -1294,8 +1396,7 @@ impl EdgeStrategy {
                     if self.positions.is_position_closed(&pos_id)
                         && let Some(mint) = self.positions.get_mint(&pos_id)
                     {
-                        self.recently_closed
-                            .insert(mint, chrono::Utc::now().timestamp());
+                        self.mark_recently_closed(&mint);
                     }
                 }
             }
@@ -1312,8 +1413,19 @@ impl EdgeStrategy {
 
         // 4. CIRCUIT BREAKER: halt if portfolio drawdown too large
         let circuit_breaker_active = self.check_circuit_breaker().await;
+        self.cb_active = circuit_breaker_active;
 
-        // PERSIST
+        // Prune recently_closed entries older than 30 minutes (matches scan_and_enter cooldown).
+        let now_ts = Utc::now().timestamp();
+        self.recently_closed
+            .retain(|_, &mut ts| now_ts - ts < 1800);
+
+        // Sync held mints so PumpPortal subscribes to dump detection for open positions
+        self.sync_held_mints().await;
+
+        // PERSIST — sync recently_closed to position manager so it's included in JSON
+        self.positions
+            .set_recently_closed(self.recently_closed.clone());
         if let Err(e) = self.positions.save() {
             error!("failed to save positions: {e}");
         }
@@ -1347,6 +1459,9 @@ impl EdgeStrategy {
         self.reconcile_trigger_orders().await;
         self.scan_and_enter().await;
 
+        // Sync recently_closed before persisting
+        self.positions
+            .set_recently_closed(self.recently_closed.clone());
         if let Err(e) = self.positions.save() {
             error!("failed to save positions: {e}");
         }
@@ -1552,7 +1667,8 @@ impl EdgeStrategy {
         let open_order_ids: std::collections::HashSet<String> =
             api_orders.iter().map(|o| o.order_id.clone()).collect();
 
-        // Staleness guard: if API returns zero orders but we track open ones, treat as API error
+        // Staleness guard: if API returns zero orders but we track many open ones,
+        // likely an API error. But if only 1-2 tracked, could be genuine simultaneous fills.
         let tracked_open_count: usize = self
             .positions
             .open_positions()
@@ -1560,7 +1676,7 @@ impl EdgeStrategy {
             .flat_map(|p| p.trigger_orders.iter())
             .filter(|o| o.status == TriggerOrderStatus::Open)
             .count();
-        if api_orders.is_empty() && tracked_open_count > 0 {
+        if api_orders.is_empty() && tracked_open_count > 3 {
             warn!(
                 tracked = tracked_open_count,
                 "trigger API returned zero orders but we track {} — treating as API error",
@@ -1607,34 +1723,64 @@ impl EdgeStrategy {
 
                 // If our tracked order is no longer in the open set, it was filled.
                 if !open_order_ids.contains(&order.order_id) {
-                    // False-positive guard (live mode): verify on-chain balance decreased
+                    // False-positive guard (live mode): verify on-chain balance decreased.
+                    // Fail closed: if we can't verify, skip fill detection (wait for next tick).
                     if !self.config.paper_mode {
-                        if let (Some(client), Some(pubkey)) = (&self.sol_client, &self.wallet_pubkey)
-                        {
-                            if let Ok(mint_pk) = pos_mint.parse::<Pubkey>() {
-                                if let Ok(on_chain_raw) =
-                                    client.token_balance(pubkey, &mint_pk).await
-                                {
-                                    let on_chain = Decimal::from(on_chain_raw)
-                                        / Decimal::from(10u64.pow(pos_decimals as u32));
-                                    if on_chain >= pos_remaining_tokens * dec!(0.95) {
-                                        warn!(
-                                            symbol = %pos_symbol,
-                                            order = %order.order_id,
-                                            on_chain = %on_chain,
-                                            tracked = %pos_remaining_tokens,
-                                            "FALSE_POSITIVE_FILL: balance unchanged, skipping"
-                                        );
-                                        continue;
+                        let balance_check: Option<Decimal> =
+                            if let (Some(client), Some(pubkey)) = (&self.sol_client, &self.wallet_pubkey) {
+                                if let Ok(mint_pk) = pos_mint.parse::<Pubkey>() {
+                                    match client.token_balance(pubkey, &mint_pk).await {
+                                        Ok(raw) => Some(
+                                            Decimal::from(raw) / Decimal::from(10u64.pow(pos_decimals as u32)),
+                                        ),
+                                        Err(e) => {
+                                            debug!(
+                                                symbol = %pos_symbol,
+                                                order = %order.order_id,
+                                                error = %e,
+                                                "balance check failed, deferring fill detection"
+                                            );
+                                            None
+                                        }
                                     }
+                                } else {
+                                    None
                                 }
+                            } else {
+                                None
+                            };
+
+                        match balance_check {
+                            Some(on_chain) if on_chain >= pos_remaining_tokens * dec!(0.95) => {
+                                warn!(
+                                    symbol = %pos_symbol,
+                                    order = %order.order_id,
+                                    on_chain = %on_chain,
+                                    tracked = %pos_remaining_tokens,
+                                    "FALSE_POSITIVE_FILL: balance unchanged, skipping"
+                                );
+                                continue;
                             }
+                            None => {
+                                // RPC failed — don't treat as fill, wait for next tick
+                                continue;
+                            }
+                            _ => {} // balance decreased, proceed as genuine fill
                         }
                     }
 
                     let human_tokens =
                         Decimal::from(order.amount) / Decimal::from(10u64.pow(pos_decimals as u32));
-                    let usd_received = human_tokens * order.target_price;
+                    // For trailing stops, target_price is the floor (trigger level),
+                    // not the fill price. Use position's current_price as a better estimate.
+                    let fill_price = if matches!(order.tier, Some(crate::types::ExitTier::TrailingStop) | None) {
+                        self.positions.get_position(&pos_id)
+                            .map(|p| p.current_price)
+                            .unwrap_or(order.target_price)
+                    } else {
+                        order.target_price
+                    };
+                    let usd_received = human_tokens * fill_price;
                     let raw_total_amount: Decimal =
                         trigger_orders.iter().map(|o| Decimal::from(o.amount)).sum();
                     let fill_fraction = if raw_total_amount > Decimal::ZERO {
@@ -1694,7 +1840,9 @@ impl EdgeStrategy {
                     );
                     self.executor.credit_balance(usd_received);
                     if self.config.paper_mode { self.wallet_depleted = false; }
-                    // Update cached balance with proceeds
+                    // Update cached balance with estimated proceeds.
+                    // For trailing stops, usd_received is estimated from current_price
+                    // (may be imprecise). Next slow tick reconcile will correct it.
                     if !self.config.paper_mode {
                         if let Some(ref mut bal) = self.cached_usdc_balance {
                             *bal = (*bal + usd_received).max(Decimal::ZERO);
@@ -1724,8 +1872,7 @@ impl EdgeStrategy {
                     if self.positions.is_position_closed(&pos_id)
                         && let Some(mint) = self.positions.get_mint(&pos_id)
                     {
-                        self.recently_closed
-                            .insert(mint, chrono::Utc::now().timestamp());
+                        self.mark_recently_closed(&mint);
                     }
 
                     // Eager save after trigger fill
@@ -1831,7 +1978,92 @@ impl EdgeStrategy {
 
             let exit_mode = self.positions.exit_mode(position.entry_amount_usd);
             let result = match exit_mode {
-                "graduated" => self.trigger.place_graduated_exits(&position).await,
+                "graduated" => {
+                    // Determine which tiers already filled to avoid re-placing them.
+                    use crate::types::ExitTier;
+                    let filled_tiers: std::collections::HashSet<String> = position
+                        .partial_exits
+                        .iter()
+                        .map(|pe| format!("{:?}", pe.tier))
+                        .collect();
+
+                    let tp1_filled = filled_tiers.contains("TakeProfit1");
+                    let tp2_filled = filled_tiers.contains("TakeProfit2");
+                    let tp3_filled = filled_tiers.contains("TakeProfit3");
+
+                    let decimals = position.token_decimals;
+                    let raw_remaining = (position.remaining_tokens
+                        * Decimal::from(10u64.pow(decimals as u32)))
+                    .to_u64()
+                    .unwrap_or(0);
+
+                    let mut new_orders = Vec::new();
+
+                    // Count unfilled tiers to distribute tokens correctly
+                    let unfilled: Vec<(ExitTier, Decimal)> = {
+                        let mut tiers = Vec::new();
+                        if !tp1_filled {
+                            tiers.push((ExitTier::TakeProfit1, self.config.take_profit_tier1_pct));
+                        }
+                        if !tp2_filled {
+                            tiers.push((ExitTier::TakeProfit2, self.config.take_profit_tier2_pct));
+                        }
+                        if !tp3_filled {
+                            tiers.push((ExitTier::TakeProfit3, self.config.take_profit_tier3_pct));
+                        }
+                        tiers
+                    };
+
+                    if unfilled.is_empty() || raw_remaining == 0 {
+                        // All tiers filled or no tokens left — no orders needed
+                        Ok(Vec::new())
+                    } else if unfilled.len() == 1 {
+                        // Only one tier left — all remaining tokens go to it
+                        let (tier, pct) = &unfilled[0];
+                        let tp_price = position.entry_price * (Decimal::ONE + pct / dec!(100));
+                        match self.trigger.place_take_profit(
+                            &position.mint, raw_remaining, tp_price, decimals,
+                        ).await {
+                            Ok(mut order) => {
+                                order.tier = Some(tier.clone());
+                                new_orders.push(order);
+                                Ok(new_orders)
+                            }
+                            Err(e) => Err(e),
+                        }
+                    } else {
+                        // Multiple unfilled tiers — split remaining proportionally
+                        // Use same 33/50-of-remainder/rest split relative to unfilled set
+                        let mut remaining = raw_remaining;
+                        let mut err = None;
+                        for (i, (tier, pct)) in unfilled.iter().enumerate() {
+                            let amount = if i == unfilled.len() - 1 {
+                                remaining // last tier gets everything left
+                            } else if i == 0 && unfilled.len() == 3 {
+                                raw_remaining * 33 / 100 // first of 3: 33%
+                            } else {
+                                remaining / 2 // split remaining evenly
+                            };
+                            if amount == 0 { continue; }
+                            remaining = remaining.saturating_sub(amount);
+                            let tp_price = position.entry_price * (Decimal::ONE + pct / dec!(100));
+                            match self.trigger.place_take_profit(
+                                &position.mint, amount, tp_price, decimals,
+                            ).await {
+                                Ok(mut order) => {
+                                    order.tier = Some(tier.clone());
+                                    new_orders.push(order);
+                                }
+                                Err(e) => { err = Some(e); break; }
+                            }
+                        }
+                        if let Some(e) = err {
+                            if new_orders.is_empty() { Err(e) } else { Ok(new_orders) }
+                        } else {
+                            Ok(new_orders)
+                        }
+                    }
+                }
                 _ => {
                     // For 2-tier and simple, just place a single TP + stop
                     let tp_price = position.entry_price
@@ -2005,7 +2237,10 @@ impl EdgeStrategy {
 
             // Cancel any existing trigger orders for this position
             let orders = self.positions.open_trigger_order_ids(&id);
-            self.cancel_and_settle(&orders, "software trailing stop").await;
+            let cancelled = self.cancel_and_settle(&orders, "software trailing stop").await;
+            for oid in &cancelled {
+                self.positions.mark_trigger_order_cancelled(&id, oid);
+            }
 
             // Market sell remaining tokens
             let remaining = self
@@ -2049,7 +2284,12 @@ impl EdgeStrategy {
                             usd_received = %usd_received,
                             "SOFTWARE trailing stop executed"
                         );
-                        let pnl_usd = usd_received - entry_usd;
+                        // Compute P&L accounting for prior partial exits
+                        let prior_exits: Decimal = self.positions.get_position(&id)
+                            .map(|p| p.partial_exits.iter().map(|e| e.usd_received).sum())
+                            .unwrap_or(Decimal::ZERO);
+                        let total_out = prior_exits + usd_received;
+                        let total_pnl = total_out - entry_usd;
                         self.notify(Alert::warning(
                             "EDGE TRAIL STOP",
                             format!(
@@ -2058,8 +2298,8 @@ impl EdgeStrategy {
                                 symbol = symbol,
                                 pnl_pct = pnl_pct,
                                 invested = entry_usd,
-                                out = usd_received,
-                                pnl = pnl_usd,
+                                out = total_out,
+                                pnl = total_pnl,
                             ),
                         ))
                         .await;
@@ -2073,8 +2313,7 @@ impl EdgeStrategy {
                                 *bal = (*bal + usd_received).max(Decimal::ZERO);
                             }
                         }
-                        self.recently_closed
-                            .insert(mint.clone(), Utc::now().timestamp());
+                        self.mark_recently_closed(&mint);
                         if pnl_pct < Decimal::ZERO {
                             self.last_loss_exit_at = Some(Utc::now().timestamp());
                         }
@@ -2111,7 +2350,7 @@ impl EdgeStrategy {
                         );
                     }
                     Err(e) => {
-                        let retries = self.positions.increment_exit_retry(&id);
+                        let retries = self.positions.increment_market_sell_retry(&id);
                         if retries > 5 {
                             warn!(position = %id, %symbol, retries, "software trailing stop sell failed 5x — escalating to force_close");
                             if let Some(pos) = self.positions.get_position(&id).cloned() {
@@ -2170,7 +2409,10 @@ impl EdgeStrategy {
 
             // Cancel all open trigger orders for this position
             let orders = self.positions.open_trigger_order_ids(&id);
-            self.cancel_and_settle(&orders, "hard stop").await;
+            let cancelled = self.cancel_and_settle(&orders, "hard stop").await;
+            for oid in &cancelled {
+                self.positions.mark_trigger_order_cancelled(&id, oid);
+            }
 
             // Market sell remaining tokens
             let remaining = self
@@ -2187,9 +2429,13 @@ impl EdgeStrategy {
                     .unwrap_or(0);
                 if raw_amount == 0 {
                     warn!(position = %id, "computed zero raw_amount for hard stop close");
-                    self.positions
-                        .close_position(&id, CloseReason::HardStopLoss);
-                    self.recently_closed.insert(mint.clone(), chrono::Utc::now().timestamp());
+                    self.positions.record_market_exit(
+                        &id,
+                        Decimal::ZERO,
+                        String::new(),
+                        CloseReason::HardStopLoss,
+                    );
+                    self.mark_recently_closed(&mint);
                     if let Err(e) = self.positions.save() {
                         error!(error = %e, "failed to save after hard stop close");
                     }
@@ -2221,7 +2467,12 @@ impl EdgeStrategy {
                             usd_received = %usd_received,
                             "hard stop-loss executed"
                         );
-                        let pnl_usd = usd_received - entry_usd;
+                        // Compute P&L accounting for prior partial exits
+                        let prior_exits: Decimal = self.positions.get_position(&id)
+                            .map(|p| p.partial_exits.iter().map(|e| e.usd_received).sum())
+                            .unwrap_or(Decimal::ZERO);
+                        let total_out = prior_exits + usd_received;
+                        let total_pnl = total_out - entry_usd;
                         self.notify(Alert::warning(
                             "EDGE HARD STOP",
                             format!(
@@ -2230,8 +2481,8 @@ impl EdgeStrategy {
                                 symbol = symbol,
                                 pnl_pct = pnl_pct,
                                 invested = entry_usd,
-                                out = usd_received,
-                                pnl = pnl_usd,
+                                out = total_out,
+                                pnl = total_pnl,
                             ),
                         ))
                         .await;
@@ -2247,8 +2498,7 @@ impl EdgeStrategy {
                             }
                         }
                         // Track mint for re-entry cooldown
-                        self.recently_closed
-                            .insert(mint.clone(), Utc::now().timestamp());
+                        self.mark_recently_closed(&mint);
                         // Hard stop is always a loss — update cooldown timestamp
                         self.last_loss_exit_at = Some(Utc::now().timestamp());
 
@@ -2284,7 +2534,7 @@ impl EdgeStrategy {
                         );
                     }
                     Err(e) => {
-                        let retries = self.positions.increment_exit_retry(&id);
+                        let retries = self.positions.increment_market_sell_retry(&id);
                         if retries > 5 {
                             warn!(position = %id, %symbol, retries, "hard stop sell failed 5x — escalating to force_close");
                             if let Some(pos) = self.positions.get_position(&id).cloned() {
@@ -2301,9 +2551,13 @@ impl EdgeStrategy {
                     }
                 }
             } else {
-                self.positions
-                    .close_position(&id, CloseReason::HardStopLoss);
-                self.recently_closed.insert(mint.clone(), chrono::Utc::now().timestamp());
+                self.positions.record_market_exit(
+                    &id,
+                    Decimal::ZERO,
+                    String::new(),
+                    CloseReason::HardStopLoss,
+                );
+                self.mark_recently_closed(&mint);
                 if let Err(e) = self.positions.save() {
                     error!(error = %e, "failed to save after hard stop close");
                 }
@@ -2339,12 +2593,17 @@ impl EdgeStrategy {
                 if age_secs < min_position_age_secs {
                     return None;
                 }
-                // Skip positions with partial exits (already working)
-                if !p.partial_exits.is_empty() {
-                    return None;
-                }
+                // Partially-exited positions: use 2x the default stagnation window.
+                // They've started working but may have reversed — don't lock capital forever.
+                let has_partial_exits = !p.partial_exits.is_empty();
                 // Adaptive: profitable positions get longer window, tighter threshold
-                let (min_age, threshold) = if p.pnl_pct > Decimal::ZERO {
+                let (min_age, threshold) = if has_partial_exits {
+                    // 2x window for partially-exited, only if price has dropped below entry
+                    if p.pnl_pct >= Decimal::ZERO {
+                        return None; // Still above entry, trailing stop will handle it
+                    }
+                    (default_age_secs * 2, default_threshold)
+                } else if p.pnl_pct > Decimal::ZERO {
                     (profitable_age_secs, profitable_threshold)
                 } else {
                     (default_age_secs, default_threshold)
@@ -2380,7 +2639,10 @@ impl EdgeStrategy {
 
             // Cancel all open trigger orders
             let orders = self.positions.open_trigger_order_ids(&id);
-            self.cancel_and_settle(&orders, "stagnation exit").await;
+            let cancelled = self.cancel_and_settle(&orders, "stagnation exit").await;
+            for oid in &cancelled {
+                self.positions.mark_trigger_order_cancelled(&id, oid);
+            }
 
             // Market sell remaining tokens
             let remaining = self
@@ -2397,8 +2659,13 @@ impl EdgeStrategy {
                     .unwrap_or(0);
                 if raw_amount == 0 {
                     warn!(position = %id, "zero raw_amount for stagnation exit");
-                    self.positions.close_position(&id, CloseReason::Stagnation);
-                    self.recently_closed.insert(mint.clone(), chrono::Utc::now().timestamp());
+                    self.positions.record_market_exit(
+                        &id,
+                        Decimal::ZERO,
+                        String::new(),
+                        CloseReason::Stagnation,
+                    );
+                    self.mark_recently_closed(&mint);
                     if let Err(e) = self.positions.save() {
                         error!(error = %e, "failed to save after stagnation close");
                     }
@@ -2429,15 +2696,16 @@ impl EdgeStrategy {
                             usd_received = %usd_received,
                             "stagnation exit executed"
                         );
-                        // Look up position_size before closing
-                        let pos_size = self
+                        // Look up position_size and prior exits before closing
+                        let (pos_size, prior_exits) = self
                             .positions
                             .open_positions()
                             .iter()
                             .find(|p| p.id == id)
-                            .map(|p| p.entry_amount_usd)
-                            .unwrap_or(Decimal::ZERO);
-                        let pnl_usd = usd_received - pos_size;
+                            .map(|p| (p.entry_amount_usd, p.partial_exits.iter().map(|e| e.usd_received).sum::<Decimal>()))
+                            .unwrap_or((Decimal::ZERO, Decimal::ZERO));
+                        let total_out = prior_exits + usd_received;
+                        let pnl_usd = total_out - pos_size;
                         self.notify(Alert::warning(
                             "EDGE STAGNATION",
                             format!(
@@ -2447,7 +2715,7 @@ impl EdgeStrategy {
                                 symbol = symbol,
                                 mins = self.config.stagnation_exit_after_mins,
                                 invested = pos_size,
-                                recovered = usd_received,
+                                recovered = total_out,
                                 pnl = pnl_usd,
                             ),
                         ))
@@ -2461,8 +2729,7 @@ impl EdgeStrategy {
                             }
                         }
                         // Track mint for re-entry cooldown
-                        self.recently_closed
-                            .insert(mint.clone(), Utc::now().timestamp());
+                        self.mark_recently_closed(&mint);
                         // Track loss timestamp for cooldown (only if actually at a loss)
                         if pnl_pct < Decimal::ZERO {
                             self.last_loss_exit_at = Some(Utc::now().timestamp());
@@ -2475,6 +2742,19 @@ impl EdgeStrategy {
                         } else {
                             Decimal::ZERO
                         };
+                        let trade = Trade {
+                            id: result.signature,
+                            order_id: format!("edge-stagnation-{}", id),
+                            pair: TradePair::new("TOKEN", "USDC"),
+                            side: OrderSide::Sell,
+                            price: exit_price,
+                            quantity: remaining,
+                            fee: Decimal::ZERO,
+                            fee_asset: "USDC".into(),
+                            timestamp: Utc::now(),
+                            strategy: "edge".into(),
+                        };
+                        self.risk_gate.write().await.record_trade(&trade);
                         self.record_trade(
                             &symbol,
                             "USDC",
@@ -2485,7 +2765,7 @@ impl EdgeStrategy {
                         );
                     }
                     Err(e) => {
-                        let retries = self.positions.increment_exit_retry(&id);
+                        let retries = self.positions.increment_market_sell_retry(&id);
                         if retries > 5 {
                             warn!(position = %id, %symbol, retries, "stagnation sell failed 5x — escalating to force_close");
                             if let Some(pos) = self.positions.get_position(&id).cloned() {
@@ -2502,8 +2782,13 @@ impl EdgeStrategy {
                     }
                 }
             } else {
-                self.positions.close_position(&id, CloseReason::Stagnation);
-                self.recently_closed.insert(mint.clone(), chrono::Utc::now().timestamp());
+                self.positions.record_market_exit(
+                    &id,
+                    Decimal::ZERO,
+                    String::new(),
+                    CloseReason::Stagnation,
+                );
+                self.mark_recently_closed(&mint);
                 if let Err(e) = self.positions.save() {
                     error!(error = %e, "failed to save after stagnation close");
                 }
@@ -2536,7 +2821,10 @@ impl EdgeStrategy {
             }
             // Cancel all open trigger orders for this position
             let orders = self.positions.open_trigger_order_ids(&id);
-            self.cancel_and_settle(&orders, "age expiry").await;
+            let cancelled = self.cancel_and_settle(&orders, "age expiry").await;
+            for oid in &cancelled {
+                self.positions.mark_trigger_order_cancelled(&id, oid);
+            }
 
             // Market sell remaining tokens
             let remaining = self
@@ -2553,8 +2841,13 @@ impl EdgeStrategy {
                     .unwrap_or(0);
                 if raw_amount == 0 {
                     warn!(position = %id, "computed zero raw_amount for age-expired close, closing without sell");
-                    self.positions.close_position(&id, CloseReason::AgeExpired);
-                    self.recently_closed.insert(mint.clone(), chrono::Utc::now().timestamp());
+                    self.positions.record_market_exit(
+                        &id,
+                        Decimal::ZERO,
+                        String::new(),
+                        CloseReason::AgeExpired,
+                    );
+                    self.mark_recently_closed(&mint);
                     if let Err(e) = self.positions.save() {
                         error!(error = %e, "failed to save after age-expired close");
                     }
@@ -2578,21 +2871,35 @@ impl EdgeStrategy {
                             sig = %result.signature,
                             "age-expired position force-closed"
                         );
-                        self.notify(Alert::warning(
-                            "EDGE EXPIRED",
-                            format!(
-                                "{} force-closed after {}h",
-                                mint, self.config.max_position_age_hours
-                            ),
-                        ))
-                        .await;
-
                         // out_amount is USDC raw (6 decimals) — convert to USD
                         let usd_received: Decimal = result
                             .out_amount
                             .parse::<Decimal>()
                             .unwrap_or(Decimal::ZERO)
                             / dec!(1_000_000);
+
+                        let (entry_usd, prior_exits) = self
+                            .positions
+                            .open_positions()
+                            .iter()
+                            .find(|p| p.id == id)
+                            .map(|p| (p.entry_amount_usd, p.partial_exits.iter().map(|e| e.usd_received).sum::<Decimal>()))
+                            .unwrap_or((Decimal::ZERO, Decimal::ZERO));
+                        let total_out = prior_exits + usd_received;
+                        let pnl = total_out - entry_usd;
+                        self.notify(Alert::warning(
+                            "EDGE EXPIRED",
+                            format!(
+                                "{symbol} force-closed after {hours}h\n\
+                                 ${invested:.2} in → ${recovered:.2} out ({pnl:+.2})",
+                                symbol = symbol,
+                                hours = self.config.max_position_age_hours,
+                                invested = entry_usd,
+                                recovered = total_out,
+                                pnl = pnl,
+                            ),
+                        ))
+                        .await;
 
                         // Only close after successful force-sell
                         self.positions.record_market_exit(&id, usd_received, result.signature.clone(), CloseReason::AgeExpired);
@@ -2604,8 +2911,7 @@ impl EdgeStrategy {
                             }
                         }
                         // Track mint for re-entry cooldown
-                        self.recently_closed
-                            .insert(mint.clone(), Utc::now().timestamp());
+                        self.mark_recently_closed(&mint);
 
                         if let Err(e) = self.positions.save() {
                             error!(error = %e, "failed to save after age-expired close");
@@ -2640,7 +2946,7 @@ impl EdgeStrategy {
                         );
                     }
                     Err(e) => {
-                        let retries = self.positions.increment_exit_retry(&id);
+                        let retries = self.positions.increment_market_sell_retry(&id);
                         if retries > 5 {
                             warn!(position = %id, retries, "age-expired sell failed 5x — escalating to force_close");
                             if let Some(pos) = self.positions.get_position(&id).cloned() {
@@ -2657,9 +2963,14 @@ impl EdgeStrategy {
                     }
                 }
             } else {
-                // No remaining tokens, just close
-                self.positions.close_position(&id, CloseReason::AgeExpired);
-                self.recently_closed.insert(mint.clone(), chrono::Utc::now().timestamp());
+                // No remaining tokens — accumulate PnL from partial exits
+                self.positions.record_market_exit(
+                    &id,
+                    Decimal::ZERO,
+                    String::new(),
+                    CloseReason::AgeExpired,
+                );
+                self.mark_recently_closed(&mint);
                 if let Err(e) = self.positions.save() {
                     error!(error = %e, "failed to save after age-expired close");
                 }
@@ -2668,7 +2979,7 @@ impl EdgeStrategy {
     }
 
     /// Step 4: Check portfolio circuit breaker.
-    async fn check_circuit_breaker(&self) -> bool {
+    async fn check_circuit_breaker(&mut self) -> bool {
         let portfolio_value = self.positions.estimate_portfolio_value();
         let invested = self.positions.total_invested();
 
@@ -2683,17 +2994,23 @@ impl EdgeStrategy {
                 threshold = %self.config.circuit_breaker_pct,
                 "circuit breaker active — skipping new entries"
             );
-            self.notify(Alert::warning(
-                "EDGE HALTED",
-                format!(
-                    "drawdown {:.1}% >= {:.1}% threshold",
-                    drawdown_pct, self.config.circuit_breaker_pct
-                ),
-            ))
-            .await;
+            // Only send Telegram alert once per CB activation
+            if !self.cb_alert_sent {
+                self.notify(Alert::warning(
+                    "EDGE HALTED",
+                    format!(
+                        "drawdown {:.1}% >= {:.1}% threshold",
+                        drawdown_pct, self.config.circuit_breaker_pct
+                    ),
+                ))
+                .await;
+                self.cb_alert_sent = true;
+            }
             return true;
         }
 
+        // CB cleared — reset alert flag for next activation
+        self.cb_alert_sent = false;
         false
     }
 
@@ -2818,16 +3135,20 @@ impl EdgeStrategy {
             Ok(copy_signals) => {
                 if !copy_signals.is_empty() {
                     let mints: Vec<String> = copy_signals.iter().map(|s| s.mint.clone()).collect();
-                    let sources: Vec<_> = copy_signals.iter().map(|s| s.source.clone()).collect();
+                    // Build mint→source map so enrichment drops don't misalign
+                    let source_map: HashMap<String, SignalSource> = copy_signals
+                        .iter()
+                        .map(|s| (s.mint.clone(), s.source.clone()))
+                        .collect();
                     // Enrich via DexScreener to populate symbol, price, liquidity
                     let enriched = self
                         .scanner
                         .enrich_mints(mints, SignalSource::JupiterRecent)
                         .await;
-                    // Re-attach the original CopyTrade source to each enriched candidate
-                    for (idx, mut candidate) in enriched.into_iter().enumerate() {
-                        if idx < sources.len() {
-                            candidate.source = sources[idx].clone();
+                    // Re-attach the original CopyTrade source by mint (not index)
+                    for mut candidate in enriched.into_iter() {
+                        if let Some(source) = source_map.get(&candidate.mint) {
+                            candidate.source = source.clone();
                         }
                         candidate.signal_score = scoring::score_candidate(&candidate);
                         candidates.push(candidate);
@@ -2872,15 +3193,19 @@ impl EdgeStrategy {
                         },
                     )
                     .await;
-                for (idx, mut c) in enriched.into_iter().enumerate() {
-                    if idx < sigs.len() {
-                        c.source = SignalSource::CopyTrade {
-                            wallet: sigs[idx].wallet.clone(),
-                            wallet_label: format!(
-                                "pumpportal:{}",
-                                &sigs[idx].wallet[..8.min(sigs[idx].wallet.len())]
-                            ),
-                        };
+                let sm_source_map: HashMap<String, SignalSource> = sigs
+                    .iter()
+                    .map(|s| (s.mint.clone(), SignalSource::CopyTrade {
+                        wallet: s.wallet.clone(),
+                        wallet_label: format!(
+                            "pumpportal:{}",
+                            &s.wallet[..8.min(s.wallet.len())]
+                        ),
+                    }))
+                    .collect();
+                for mut c in enriched.into_iter() {
+                    if let Some(source) = sm_source_map.get(&c.mint) {
+                        c.source = source.clone();
                     }
                     c.signal_score = scoring::score_candidate(&c);
                     candidates.push(c);
@@ -2924,6 +3249,13 @@ impl EdgeStrategy {
         } else {
             self.config.min_signal_score
         };
+        // High-conviction sources bypass the cooldown score penalty —
+        // these are time-sensitive signals that shouldn't be filtered by recent losses
+        let cooldown_exempt_sources = [
+            "CopyTrade",
+            "PumpFunGraduated",
+            "BondingCurveEntry",
+        ];
         if in_cooldown {
             debug!(
                 effective_min_score,
@@ -2934,23 +3266,29 @@ impl EdgeStrategy {
 
         // Prune recently_closed entries older than 30 minutes
         let now_ts = Utc::now().timestamp();
-        const REENTRY_COOLDOWN_SECS: i64 = 60; // 1 minute
+        const REENTRY_COOLDOWN_SECS: i64 = 1800; // 30 minutes
         self.recently_closed
             .retain(|_, closed_at| now_ts - *closed_at < REENTRY_COOLDOWN_SECS);
 
         // Filter: min score, not already held, not recently closed
         candidates.retain(|c| {
-            if c.signal_score < effective_min_score {
+            // High-conviction sources bypass cooldown penalty
+            let min_score = if in_cooldown && cooldown_exempt_sources.iter().any(|s| format!("{:?}", c.source).starts_with(s)) {
+                self.config.min_signal_score // use base score, not raised
+            } else {
+                effective_min_score
+            };
+            if c.signal_score < min_score {
                 debug!(
                     mint = %c.mint,
                     symbol = %c.symbol,
                     score = c.signal_score,
-                    min = effective_min_score,
+                    min = min_score,
                     "candidate below min score"
                 );
                 return false;
             }
-            if held_mints.contains(&c.mint) {
+            if held_mints.contains(&c.mint) || self.pending_entries.contains(&c.mint) {
                 return false;
             }
             if self.recently_closed.contains_key(&c.mint) {
@@ -2961,9 +3299,22 @@ impl EdgeStrategy {
                 );
                 return false;
             }
+            // Enforce min momentum — skip flat/declining tokens
+            if c.price_change_1h < self.config.min_price_change_1h
+                && !matches!(c.source, SignalSource::CopyTrade { .. } | SignalSource::PumpFunGraduated | SignalSource::BondingCurveEntry)
+            {
+                debug!(
+                    mint = %c.mint,
+                    symbol = %c.symbol,
+                    change = c.price_change_1h,
+                    min = self.config.min_price_change_1h,
+                    "candidate below min price change"
+                );
+                return false;
+            }
             // Skip pump.fun / new listing candidates with insufficient liquidity
             if c.liquidity_usd < self.config.min_liquidity_usd
-                && !matches!(c.source, SignalSource::CopyTrade { .. })
+                && !matches!(c.source, SignalSource::CopyTrade { .. } | SignalSource::PumpFunGraduated | SignalSource::BondingCurveEntry)
             {
                 debug!(
                     mint = %c.mint,
@@ -2991,6 +3342,11 @@ impl EdgeStrategy {
         for candidate in candidates.iter() {
             if entries_made >= self.config.max_entries_per_scan || projected_open >= dynamic_max {
                 break;
+            }
+
+            // Guard: skip if we opened or are mid-entry for this mint
+            if self.positions.has_position(&candidate.mint) || self.pending_entries.contains(&candidate.mint) {
+                continue;
             }
 
             // Reserve the last slot exclusively for top-tier signals (Copy Trade & Pump Fun).
@@ -3059,6 +3415,10 @@ impl EdgeStrategy {
                 position_size = (position_size * mult)
                     .min(remaining_usdc)
                     .min(self.config.max_position_usd);
+                // Re-apply copy trade cap — multiplier must not exceed rug exposure limit
+                if matches!(candidate.source, SignalSource::CopyTrade { .. }) {
+                    position_size = position_size.min(self.config.copy_fixed_amount_usd);
+                }
             }
 
             if position_size == Decimal::ZERO {
@@ -3072,9 +3432,9 @@ impl EdgeStrategy {
                 continue;
             }
 
-            // Fee gate: skip entries where fees are > 40% of position size
+            // Fee gate: skip entries where fees are > 15% of position size
             let fee_pct = self.config.est_round_trip_fee_usd / position_size;
-            if fee_pct > dec!(0.40) {
+            if fee_pct > dec!(0.15) {
                 debug!(symbol = %candidate.symbol, size = %position_size,
                        "skipping: fees {:.0}% of position", fee_pct * dec!(100));
                 continue;
@@ -3107,19 +3467,35 @@ impl EdgeStrategy {
                     continue;
                 }
                 RiskDecision::ReduceSize { max_quantity } => {
-                    warn!(
-                        symbol = %candidate.symbol,
-                        %max_quantity,
-                        "risk gate wants size reduction, skipping"
-                    );
-                    continue;
+                    let reduced = position_size.min(max_quantity);
+                    if reduced >= self.config.min_position_usd {
+                        info!(
+                            symbol = %candidate.symbol,
+                            original = %position_size,
+                            reduced = %reduced,
+                            "risk gate reduced size, proceeding"
+                        );
+                        position_size = reduced;
+                    } else {
+                        warn!(
+                            symbol = %candidate.symbol,
+                            %max_quantity,
+                            min = %self.config.min_position_usd,
+                            "risk gate reduced size below minimum, skipping"
+                        );
+                        continue;
+                    }
                 }
             }
+
+            // Mark mint as in-flight to prevent TOCTOU duplicate entries
+            self.pending_entries.insert(candidate.mint.clone());
 
             // Execute buy: USDC -> token
             let amount_lamports = (position_size * dec!(1_000_000)).to_u64().unwrap_or(0);
             if amount_lamports == 0 {
                 warn!(symbol = %candidate.symbol, "computed zero amount_lamports for entry, skipping");
+                self.pending_entries.remove(&candidate.mint);
                 continue;
             }
             let order = SwapOrder {
@@ -3146,7 +3522,11 @@ impl EdgeStrategy {
                     let err_str = e.to_string();
                     if err_str.contains("Insufficient funds") {
                         warn!(symbol = %candidate.symbol, "entry swap: Insufficient funds");
-                        if self.config.paper_mode { self.wallet_depleted = true; }
+                        self.wallet_depleted = true;
+                        if !self.config.paper_mode {
+                            self.cached_usdc_balance = Some(Decimal::ZERO);
+                        }
+                        self.pending_entries.remove(&candidate.mint);
                         return; // stop trying more entries
                     }
                     error!(
@@ -3154,6 +3534,7 @@ impl EdgeStrategy {
                         error = %e,
                         "swap execution failed"
                     );
+                    self.pending_entries.remove(&candidate.mint);
                     continue;
                 }
             };
@@ -3165,8 +3546,25 @@ impl EdgeStrategy {
                     error!(
                         symbol = %candidate.symbol,
                         out_amount = %swap_result.out_amount,
-                        "swap returned zero tokens"
+                        "swap returned zero tokens — creating stranded position for recovery"
                     );
+                    // USDC was spent on-chain but we got 0 tokens. Create stranded position
+                    // so recover_stranded_tokens can attempt cleanup.
+                    let pos = self.positions.open_position(NewPosition {
+                        mint: candidate.mint.clone(),
+                        symbol: format!("ORPHAN-{}", &candidate.mint[..8.min(candidate.mint.len())]),
+                        entry_price: Decimal::ZERO,
+                        invested_usd: position_size,
+                        token_amount: Decimal::ZERO,
+                        trigger_orders: vec![],
+                        token_decimals: candidate.decimals,
+                        source_tag: Some("orphan-zero-tokens".to_string()),
+                    });
+                    self.positions.mark_stranded(&pos.id);
+                    self.positions.close_position(&pos.id, CloseReason::ExitPlacementRollbackFailed);
+                    self.mark_recently_closed(&candidate.mint);
+                    let _ = self.positions.save();
+                    self.pending_entries.remove(&candidate.mint);
                     continue;
                 }
                 Err(e) => {
@@ -3174,14 +3572,53 @@ impl EdgeStrategy {
                         symbol = %candidate.symbol,
                         out_amount = %swap_result.out_amount,
                         error = %e,
-                        "failed to parse swap out_amount"
+                        "failed to parse swap out_amount — creating stranded position for recovery"
                     );
+                    let pos = self.positions.open_position(NewPosition {
+                        mint: candidate.mint.clone(),
+                        symbol: format!("ORPHAN-{}", &candidate.mint[..8.min(candidate.mint.len())]),
+                        entry_price: Decimal::ZERO,
+                        invested_usd: position_size,
+                        token_amount: Decimal::ZERO,
+                        trigger_orders: vec![],
+                        token_decimals: candidate.decimals,
+                        source_tag: Some("orphan-parse-fail".to_string()),
+                    });
+                    self.positions.mark_stranded(&pos.id);
+                    self.positions.close_position(&pos.id, CloseReason::ExitPlacementRollbackFailed);
+                    self.mark_recently_closed(&candidate.mint);
+                    let _ = self.positions.save();
+                    self.pending_entries.remove(&candidate.mint);
                     continue;
                 }
             };
             let divisor = Decimal::from(10u64.pow(candidate.decimals as u32));
             // Use raw lamports directly — avoids recording fractional tokens beyond wallet precision
             let token_amount = Decimal::from(raw_amount.to_u64().unwrap_or(0)) / divisor;
+            if token_amount <= Decimal::ZERO {
+                error!(
+                    symbol = %candidate.symbol,
+                    raw = %raw_amount,
+                    decimals = candidate.decimals,
+                    "token_amount resolved to zero after scaling — creating stranded position"
+                );
+                let pos = self.positions.open_position(NewPosition {
+                    mint: candidate.mint.clone(),
+                    symbol: format!("ORPHAN-{}", &candidate.mint[..8.min(candidate.mint.len())]),
+                    entry_price: Decimal::ZERO,
+                    invested_usd: position_size,
+                    token_amount: Decimal::ZERO,
+                    trigger_orders: vec![],
+                    token_decimals: candidate.decimals,
+                    source_tag: Some("orphan-zero-scaled".to_string()),
+                });
+                self.positions.mark_stranded(&pos.id);
+                self.positions.close_position(&pos.id, CloseReason::ExitPlacementRollbackFailed);
+                self.mark_recently_closed(&candidate.mint);
+                let _ = self.positions.save();
+                self.pending_entries.remove(&candidate.mint);
+                continue;
+            }
             let entry_price = position_size / token_amount; // Now USD/token
 
             // ── Adaptive exit strategy ──
@@ -3209,6 +3646,7 @@ impl EdgeStrategy {
                 opened_at: Utc::now().timestamp(),
                 status: crate::types::PositionStatus::Open,
                 exit_retry_count: 0,
+                market_sell_retry_count: 0,
                 pnl_accumulated: false,
                 source_tag: Some(format!("{:?}", candidate.source)),
                 stranded_tokens: false,
@@ -3291,19 +3729,25 @@ impl EdgeStrategy {
                 }
             }
 
-            // Place trailing stop for non-simple exit modes.
-            // "simple" mode already escrows 100% in the TP — placing a stop would
-            // double-escrow tokens, causing Jupiter to reject or triggering sell-back.
-            // Software trailing stop provides downside protection for simple exits.
-            // Use wider stop for PumpFunGraduated to survive post-graduation dumps
-            if exit_mode != "simple" {
-                let trailing_pct = if candidate.source == SignalSource::PumpFunGraduated {
+            // Place trailing stop only for exit modes with un-escrowed tokens.
+            // "simple" escrows 100% in TP, "graduated" escrows 100% across 3 TPs —
+            // placing a stop would double-escrow and get rejected by Jupiter.
+            // "graduated_2tier" escrows 50% in TP1, so stop covers the other 50%.
+            // Software trailing stop provides downside protection for modes without on-chain stop.
+            if exit_mode != "simple" && exit_mode != "graduated" {
+                let trailing_pct = if matches!(candidate.source, SignalSource::PumpFunGraduated | SignalSource::BondingCurveEntry) {
                     self.config.pumpfun_trailing_stop_pct
                 } else {
                     self.config.trailing_stop_pct
                 };
                 let stop_floor = entry_price * (Decimal::ONE - trailing_pct / dec!(100));
-                let raw_stop_amount = (token_amount
+                // For graduated_2tier: only stop the un-escrowed tokens (50%)
+                let stop_token_amount = if exit_mode == "graduated_2tier" {
+                    token_amount / dec!(2)
+                } else {
+                    token_amount
+                };
+                let raw_stop_amount = (stop_token_amount
                     * Decimal::from(10u64.pow(candidate.decimals as u32)))
                 .to_u64()
                 .unwrap_or(0);
@@ -3385,6 +3829,7 @@ impl EdgeStrategy {
                     if let Err(e) = self.positions.save() {
                         error!(error = %e, "failed to save positions after needs-exit");
                     }
+                    self.pending_entries.remove(&candidate.mint);
                     continue;
                 }
                 let sellback = SwapOrder {
@@ -3398,7 +3843,17 @@ impl EdgeStrategy {
                 };
                 match self.executor.execute_swap(&sellback).await {
                     Ok(r) => {
-                        warn!(sig = %r.signature, "sell-back succeeded, no position recorded");
+                        let usd_received = r.out_amount.parse::<Decimal>()
+                            .unwrap_or(Decimal::ZERO) / dec!(1_000_000);
+                        self.executor.credit_balance(usd_received);
+                        if self.config.paper_mode { self.wallet_depleted = false; }
+                        if !self.config.paper_mode {
+                            if let Some(ref mut bal) = self.cached_usdc_balance {
+                                *bal = (*bal + usd_received).max(Decimal::ZERO);
+                            }
+                        }
+                        warn!(sig = %r.signature, %usd_received, "sell-back succeeded, no position recorded");
+                        self.pending_entries.remove(&candidate.mint);
                         continue;
                     }
                     Err(e) => {
@@ -3423,6 +3878,7 @@ impl EdgeStrategy {
                         if let Err(e) = self.positions.save() {
                             error!(error = %e, "failed to save positions after needs-exit");
                         }
+                        self.pending_entries.remove(&candidate.mint);
                         continue;
                     }
                 }
@@ -3439,6 +3895,7 @@ impl EdgeStrategy {
                 token_decimals: candidate.decimals,
                 source_tag: Some(format!("{:?}", candidate.source)),
             });
+            self.pending_entries.remove(&candidate.mint);
 
             // Eager save after opening position
             if let Err(e) = self.positions.save() {
@@ -3577,7 +4034,7 @@ impl EdgeStrategy {
                 .open_positions()
                 .iter()
                 .any(|p| p.mint == *mint);
-            if is_held || self.recently_closed.contains_key(mint.as_str()) {
+            if is_held || self.recently_closed.contains_key(mint.as_str()) || self.pending_entries.contains(mint.as_str()) {
                 to_remove.push(*idx);
                 continue;
             }
@@ -3708,7 +4165,7 @@ impl EdgeStrategy {
         }
 
         if !self.smart_money_cache.is_empty() {
-            info!(
+            debug!(
                 cache_size = self.smart_money_cache.len(),
                 "smart money cache active"
             );
@@ -3756,6 +4213,12 @@ impl EdgeStrategy {
         source: SignalSource,
     ) -> anyhow::Result<()> {
         info!(mint = %mint, source = ?source, "scout-and-scale flow starting");
+
+        // Guard: prevent duplicate entry for same mint
+        if self.positions.has_position(&mint) || self.pending_entries.contains(&mint) {
+            debug!(mint = %mint, "already held or pending, skipping scout");
+            return Ok(());
+        }
 
         // Wallet balance guard: check actual USDC availability before entry.
         if !self.has_sufficient_balance(self.config.scout_buy_usd) {
@@ -3870,7 +4333,7 @@ impl EdgeStrategy {
 
         // Fee gate: skip if fees would dominate the position
         let fee_pct = self.config.est_round_trip_fee_usd / scout_usd;
-        if fee_pct > dec!(0.40) {
+        if fee_pct > dec!(0.15) {
             debug!(scout_usd = %scout_usd, fee_pct = %fee_pct, "scout: fees too high vs position size, skipping");
             return Ok(());
         }
@@ -3882,18 +4345,28 @@ impl EdgeStrategy {
             return Ok(());
         }
 
+        // Detect pump.fun tokens (6 decimals) vs standard SPL tokens (9 decimals)
+        let token_decimals: u8 = if mint.ends_with("pump") { 6 } else { 9 };
+
         let swap_order = SwapOrder {
             input_mint: crate::types::USDC_MINT.to_string(),
             output_mint: mint.clone(),
             amount_lamports: scout_lamports,
             slippage_bps: Some(self.config.slippage_entry_bps),
-            output_decimals: Some(6), // pump.fun tokens use 6 decimals
-            input_decimals: None,     // USDC buy side
+            output_decimals: Some(token_decimals),
+            input_decimals: None, // USDC buy side
             pool_liquidity_usd: None,
         };
 
+        // Mark mint as in-flight before swap to prevent TOCTOU duplicate entries
+        self.pending_entries.insert(mint.clone());
+
         // 2. Concurrently execute Jito Scout Buy && Gather Intel
-        let rpc_url = "https://api.mainnet-beta.solana.com";
+        let rpc_url = self.config.helius_api_key
+            .as_ref()
+            .map(|k| format!("https://mainnet.helius-rpc.com/?api-key={k}"))
+            .unwrap_or_else(|| "https://api.mainnet-beta.solana.com".to_string());
+        let rpc_url = rpc_url.as_str();
         let http_client = reqwest::Client::new();
         let st_ref = self.solana_tracker.as_deref();
         let intel_fut = crate::intel::gather_intel(rpc_url, &mint, &http_client, st_ref);
@@ -3907,10 +4380,14 @@ impl EdgeStrategy {
                 let err_str = e.to_string();
                 if err_str.contains("Insufficient funds") {
                     warn!(mint = %mint, "scout buy: Insufficient funds");
-                    if self.config.paper_mode { self.wallet_depleted = true; }
+                    self.wallet_depleted = true;
+                    if !self.config.paper_mode {
+                        self.cached_usdc_balance = Some(Decimal::ZERO);
+                    }
                 } else {
                     warn!(mint = %mint, error = %e, "scout buy failed, aborting flow");
                 }
+                self.pending_entries.remove(&mint);
                 return Ok(());
             }
         };
@@ -3932,10 +4409,12 @@ impl EdgeStrategy {
             Ok(v) if v > 0 => v,
             Ok(_) => {
                 error!(out_amount = %swap_res.out_amount, "swap returned zero tokens");
+                self.pending_entries.remove(&mint);
                 return Err(anyhow::anyhow!("swap returned zero tokens"));
             }
             Err(e) => {
                 error!(out_amount = %swap_res.out_amount, error = %e, "failed to parse swap out_amount");
+                self.pending_entries.remove(&mint);
                 return Err(anyhow::anyhow!(
                     "failed to parse out_amount '{}': {}",
                     swap_res.out_amount,
@@ -3965,7 +4444,7 @@ impl EdgeStrategy {
                 amount_lamports: token_amount_raw,
                 slippage_bps: Some(self.config.slippage_exit_bps),
                 output_decimals: None,
-                input_decimals: Some(6),
+                input_decimals: Some(token_decimals),
                 pool_liquidity_usd: None,
             };
             match self.executor.execute_swap(&sell_order).await {
@@ -3986,7 +4465,6 @@ impl EdgeStrategy {
                 }
                 Err(e) => {
                     warn!(mint = %mint, error = %e, "intel-abort dump failed — creating stranded position for recovery");
-                    let token_decimals: u8 = 6;
                     let divisor = Decimal::from(10u64.pow(token_decimals as u32));
                     let token_amount = Decimal::from(token_amount_raw) / divisor;
                     let entry_price = if token_amount > Decimal::ZERO {
@@ -4005,13 +4483,17 @@ impl EdgeStrategy {
                         source_tag: Some("stranded-intel-abort".to_string()),
                     });
                     self.positions.mark_stranded(&pos.id);
+                    // Use close_position (not record_market_exit) to preserve
+                    // remaining_tokens so stranded_positions() can find this
+                    // for recovery. PnL is handled by mark_stranded_recovered.
                     self.positions.close_position(&pos.id, CloseReason::ScoutDumpFailed);
-                    self.recently_closed.insert(mint.clone(), chrono::Utc::now().timestamp());
+                    self.mark_recently_closed(&mint);
                     if let Err(e) = self.positions.save() {
                         error!(error = %e, "failed to save stranded intel-abort position");
                     }
                 }
             }
+            self.pending_entries.remove(&mint);
             return Ok(());
         }
 
@@ -4033,7 +4515,7 @@ impl EdgeStrategy {
             } else {
                 self.config.max_position_usd.min(per_slot)
             };
-            let scale_in_usd = max_for_source - scout_usd;
+            let scale_in_usd = (max_for_source - scout_usd).max(Decimal::ZERO);
 
             if scale_in_usd > Decimal::ZERO {
                 let scale_lamports = (scale_in_usd * dec!(1_000_000)).to_u64().unwrap_or(0);
@@ -4044,8 +4526,8 @@ impl EdgeStrategy {
                         output_mint: mint.clone(),
                         amount_lamports: scale_lamports,
                         slippage_bps: Some(self.config.slippage_entry_bps),
-                        output_decimals: Some(6), // pump.fun tokens use 6 decimals
-                        input_decimals: None,     // USDC buy side
+                        output_decimals: Some(token_decimals),
+                        input_decimals: None, // USDC buy side
                         pool_liquidity_usd: None,
                     };
 
@@ -4068,12 +4550,12 @@ impl EdgeStrategy {
                 }
             }
 
-            // Convert to human units (assume 6 decimals for pump.fun tokens)
-            let token_decimals = 6;
+            // Convert to human units using detected decimals
             let divisor = Decimal::from(10u64.pow(token_decimals as u32));
             let token_amount = Decimal::from(token_amount_raw) / divisor;
             if token_amount == Decimal::ZERO {
                 warn!(mint = %mint, "zero tokens received, aborting position creation");
+                self.pending_entries.remove(&mint);
                 return Ok(());
             }
             let entry_price = total_invested_usd / token_amount;
@@ -4107,6 +4589,7 @@ impl EdgeStrategy {
                 opened_at: chrono::Utc::now().timestamp(),
                 status: crate::types::PositionStatus::Open,
                 exit_retry_count: 0,
+                market_sell_retry_count: 0,
                 pnl_accumulated: false,
                 source_tag: Some(format!("{:?}", source)),
                 stranded_tokens: false,
@@ -4163,20 +4646,41 @@ impl EdgeStrategy {
                 _ => {}
             }
 
-            // Wider trailing stop for PumpFunGraduated
-            let trailing_pct = self.config.pumpfun_trailing_stop_pct;
-            let stop_floor = entry_price * (Decimal::ONE - trailing_pct / dec!(100));
-            match self
-                .trigger
-                .place_stop_loss(&mint, token_amount_raw, stop_floor, token_decimals)
-                .await
-            {
-                Ok(stop_order) => trigger_orders.push(stop_order),
-                Err(e) => {
-                    warn!(mint = %mint, error = %e, "failed to place trailing stop");
-                    // Non-fatal if TP orders exist — hard stop-loss protects downside
-                    if trigger_orders.is_empty() {
-                        exit_placement_ok = false;
+            // Place trailing stop only for exit modes that have un-escrowed tokens.
+            // "simple" escrows 100% in TP, "graduated" escrows 100% across 3 TPs —
+            // placing a stop would double-escrow and get rejected by Jupiter.
+            // "graduated_2tier" escrows 50% in TP1, so stop covers the other 50%.
+            // Software trailing stop provides downside protection for modes without on-chain stop.
+            if exit_mode != "simple" && exit_mode != "graduated" {
+                let trailing_pct = if matches!(
+                    source,
+                    SignalSource::PumpFunGraduated | SignalSource::BondingCurveEntry
+                ) {
+                    self.config.pumpfun_trailing_stop_pct
+                } else {
+                    self.config.trailing_stop_pct
+                };
+                let stop_floor = entry_price * (Decimal::ONE - trailing_pct / dec!(100));
+                // For graduated_2tier: only stop the un-escrowed tokens (50%)
+                let stop_raw = if exit_mode == "graduated_2tier" {
+                    token_amount_raw / 2
+                } else {
+                    token_amount_raw
+                };
+                if stop_raw > 0 {
+                    match self
+                        .trigger
+                        .place_stop_loss(&mint, stop_raw, stop_floor, token_decimals)
+                        .await
+                    {
+                        Ok(stop_order) => trigger_orders.push(stop_order),
+                        Err(e) => {
+                            warn!(mint = %mint, error = %e, "failed to place trailing stop");
+                            // Non-fatal if TP orders exist — hard stop-loss protects downside
+                            if trigger_orders.is_empty() {
+                                exit_placement_ok = false;
+                            }
+                        }
                     }
                 }
             }
@@ -4208,6 +4712,7 @@ impl EdgeStrategy {
                 token_decimals,
                 source_tag: Some(format!("{:?}", source)),
             });
+            self.pending_entries.remove(&mint);
 
             if !exit_placement_ok {
                 self.positions.mark_needs_exit_placement_by_mint(&mint);
@@ -4235,7 +4740,7 @@ impl EdgeStrategy {
                     amount_lamports: token_amount_raw,
                     slippage_bps: Some(self.config.slippage_emergency_bps),
                     output_decimals: None,
-                    input_decimals: Some(6), // pump.fun tokens are typically 6 decimals
+                    input_decimals: Some(token_decimals),
                     pool_liquidity_usd: None,
                 };
 
@@ -4257,11 +4762,10 @@ impl EdgeStrategy {
                     Err(e) => {
                         warn!(mint = %mint, error = %e, "scout dump failed — creating stranded position for recovery");
                         // Create a minimal position so recover_stranded_tokens can find and sell it
-                        let token_decimals: u8 = 6;
                         let divisor = Decimal::from(10u64.pow(token_decimals as u32));
                         let token_amount = Decimal::from(token_amount_raw) / divisor;
                         let entry_price = if token_amount > Decimal::ZERO {
-                            scout_usd / token_amount
+                            total_invested_usd / token_amount
                         } else {
                             Decimal::ZERO
                         };
@@ -4269,15 +4773,18 @@ impl EdgeStrategy {
                             mint: mint.clone(),
                             symbol: format!("DUMP-{}", &mint[..8.min(mint.len())]),
                             entry_price,
-                            invested_usd: scout_usd,
+                            invested_usd: total_invested_usd,
                             token_amount,
                             trigger_orders: vec![],
                             token_decimals,
                             source_tag: Some("stranded-dump".to_string()),
                         });
                         self.positions.mark_stranded(&pos.id);
+                        // Use close_position (not record_market_exit) to preserve
+                        // remaining_tokens so stranded_positions() can find this
+                        // for recovery. PnL is handled by mark_stranded_recovered.
                         self.positions.close_position(&pos.id, CloseReason::ScoutDumpFailed);
-                        self.recently_closed.insert(mint.clone(), chrono::Utc::now().timestamp());
+                        self.mark_recently_closed(&mint);
                         if let Err(e) = self.positions.save() {
                             error!(error = %e, "failed to save stranded dump position");
                         }
@@ -4286,6 +4793,7 @@ impl EdgeStrategy {
             }
         }
 
+        self.pending_entries.remove(&mint);
         Ok(())
     }
 }
@@ -4308,12 +4816,28 @@ impl Strategy for EdgeStrategy {
             .load()
             .map_err(|e| FlowpilotError::Config(format!("failed to load positions: {e}")))?;
 
+        // Sync recently_closed from persisted state to prevent re-entry after restart
+        self.recently_closed = self.positions.recently_closed().clone();
+
         // Reconcile trigger orders: detect orders that filled while we were offline
         if !self.config.paper_mode {
             match self.trigger.open_orders().await {
                 Ok(api_orders) => {
                     let on_chain_ids: HashSet<String> =
                         api_orders.iter().map(|o| o.order_id.clone()).collect();
+                    // Staleness guard: if API returns zero orders but we track several,
+                    // likely an API error — skip reconciliation to avoid phantom fills.
+                    let tracked_open: usize = self.positions.open_positions().iter()
+                        .flat_map(|p| p.trigger_orders.iter())
+                        .filter(|o| o.status == TriggerOrderStatus::Open)
+                        .count();
+                    if api_orders.is_empty() && tracked_open > 2 {
+                        warn!(
+                            tracked = tracked_open,
+                            "startup reconciliation: API returned 0 orders but {} tracked — skipping",
+                            tracked_open
+                        );
+                    } else {
                     let mut reconciled = 0u32;
                     // Collect fills first to avoid borrow conflict with positions
                     let fills: Vec<(String, String, Decimal)> = self
@@ -4358,6 +4882,7 @@ impl Strategy for EdgeStrategy {
                             error!(error = %e, "failed to save after startup reconciliation");
                         }
                     }
+                    } // close staleness guard else
                 }
                 Err(e) => {
                     warn!(error = %e, "failed to query trigger orders for startup reconciliation");

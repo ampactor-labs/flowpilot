@@ -157,20 +157,25 @@ impl EdgeExecutor {
                 Err(e) => return Err(e),
             }
         }
-        Err(last_err.unwrap())
+        Err(last_err.expect("send_with_retry: loop ran at least once with transient error"))
     }
 
     /// Fetch a Jupiter Ultra order, sign it, and return all components needed for execution.
     ///
-    /// Omits `slippageBps` so Jupiter Ultra V3 uses RTSE (Real-Time Slippage Estimation).
+    /// Uses RTSE (Real-Time Slippage Estimation) by default. When `slippage_bps` is set
+    /// (emergency exits, force-close escalation), passes it explicitly to override RTSE.
     async fn fetch_and_sign_order(&self, order: &SwapOrder) -> anyhow::Result<SignedOrder> {
         let base = self.jupiter_base_url();
-        let url = format!(
+        let mut url = format!(
             "{}/ultra/v1/order?inputMint={}&outputMint={}&amount={}&taker={}",
             base, order.input_mint, order.output_mint, order.amount_lamports, self.wallet_pubkey,
         );
-
-        debug!("RTSE: submitting order without slippageBps — Jupiter will auto-estimate");
+        if let Some(bps) = order.slippage_bps {
+            url.push_str(&format!("&slippageBps={}", bps));
+            debug!(slippage_bps = bps, "explicit slippage override");
+        } else {
+            debug!("RTSE: submitting order without slippageBps — Jupiter will auto-estimate");
+        }
 
         let resp_text = self
             .send_with_retry(|| self.add_api_key(self.http.get(&url)))
@@ -239,8 +244,8 @@ impl EdgeExecutor {
 
     /// Verify a transaction landed on-chain by checking its signature status.
     ///
-    /// Polls `getSignatureStatuses` up to 5 times (2s apart). Returns `Ok(())`
-    /// if the tx is confirmed/finalized without error, or an error if the tx
+    /// Polls `getSignatureStatuses` up to 8 times (2s apart = 16s). Returns `Ok(())`
+    /// if the tx is processed/confirmed/finalized without error, or an error if the tx
     /// failed on-chain or was never confirmed.
     async fn verify_tx_onchain(&self, txid: &str) -> anyhow::Result<()> {
         let rpc_url = match self.rpc_url() {
@@ -251,7 +256,7 @@ impl EdgeExecutor {
             }
         };
 
-        for attempt in 0..5u32 {
+        for attempt in 0..8u32 {
             tokio::time::sleep(Duration::from_secs(2)).await;
 
             let request = serde_json::json!({
@@ -294,6 +299,8 @@ impl EdgeExecutor {
 
             let confirmation = status["confirmationStatus"].as_str().unwrap_or("unknown");
 
+            // Only accept "confirmed" or "finalized" — "processed" means the validator
+            // accepted locally but the tx may still be dropped or rolled back.
             if confirmation == "confirmed" || confirmation == "finalized" {
                 info!(txid, confirmation, "TX_CONFIRMED on-chain");
                 return Ok(());
@@ -302,9 +309,9 @@ impl EdgeExecutor {
             debug!(attempt, txid, confirmation, "tx not yet confirmed");
         }
 
-        error!(txid, "SWAP_NEVER_LANDED: tx not confirmed after 5 attempts");
+        error!(txid, "SWAP_NEVER_LANDED: tx not confirmed after 8 attempts");
         Err(anyhow::anyhow!(
-            "tx {txid} never confirmed on-chain after 10s"
+            "tx {txid} never confirmed on-chain after 16s"
         ))
     }
 
@@ -327,20 +334,57 @@ impl EdgeExecutor {
             request_id: signed.request_id.clone(),
         };
 
-        let resp_text = self
-            .send_with_retry(|| self.add_api_key(self.http.post(&execute_url).json(&body)))
-            .await?
-            .text()
-            .await?;
+        // Do NOT retry the execute POST — it's not idempotent.
+        // If it times out, fall through to on-chain verification.
+        let resp_result = self
+            .add_api_key(self.http.post(&execute_url).json(&body))
+            .send()
+            .await;
 
-        let exec_resp: ExecuteResponse = serde_json::from_str(&resp_text).map_err(|e| {
-            anyhow::anyhow!("failed to parse execute response: {e} body={resp_text}")
-        })?;
+        let (exec_resp, resp_text) = match resp_result {
+            Ok(resp) => {
+                let text = resp.text().await?;
+                let parsed: ExecuteResponse = serde_json::from_str(&text).map_err(|e| {
+                    anyhow::anyhow!("failed to parse execute response: {e} body={text}")
+                })?;
+                (parsed, text)
+            }
+            Err(e) if e.is_timeout() || e.is_connect() => {
+                // Timeout: tx may have been submitted. Check on-chain using pre-computed signature.
+                warn!(
+                    request_id = %signed.request_id,
+                    error = %e,
+                    "execute POST timed out — checking on-chain status"
+                );
+                // The signature is deterministic from the signed tx, available before execute
+                let sig = signed.signature.to_string();
+                match self.verify_tx_onchain(&sig).await {
+                    Ok(()) => {
+                        info!(signature = %sig, "timeout recovery: tx confirmed on-chain");
+                        return Ok(SwapResult {
+                            signature: sig,
+                            input_mint: order.input_mint.clone(),
+                            output_mint: order.output_mint.clone(),
+                            in_amount: signed.in_amount.clone().unwrap_or_default(),
+                            out_amount: signed.out_amount.clone().unwrap_or_default(),
+                            price_impact: signed.price_impact,
+                        });
+                    }
+                    Err(_) => {
+                        return Err(anyhow::anyhow!(
+                            "execute POST timed out and tx {} not confirmed on-chain",
+                            sig
+                        ));
+                    }
+                }
+            }
+            Err(e) => return Err(e.into()),
+        };
 
         if exec_resp.status != "Success" {
             return Err(anyhow::anyhow!(
-                "jupiter execute failed: status={}",
-                exec_resp.status
+                "jupiter execute failed: status={} body={}",
+                exec_resp.status, resp_text
             ));
         }
 
@@ -351,12 +395,31 @@ impl EdgeExecutor {
         // Verify the swap actually landed on-chain
         self.verify_tx_onchain(&signature).await?;
 
+        // Validate that Jupiter returned actual amounts — empty/null means
+        // the API acknowledged the tx but couldn't determine amounts yet.
+        let out_amount = signed
+            .out_amount
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                warn!(signature = %signature, "Jupiter returned empty outAmount for confirmed tx");
+                "0".to_string()
+            });
+        let in_amount = signed
+            .in_amount
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                warn!(signature = %signature, "Jupiter returned empty inAmount for confirmed tx");
+                "0".to_string()
+            });
+
         Ok(SwapResult {
             signature,
             input_mint: order.input_mint.clone(),
             output_mint: order.output_mint.clone(),
-            in_amount: signed.in_amount.clone().unwrap_or_default(),
-            out_amount: signed.out_amount.clone().unwrap_or_default(),
+            in_amount,
+            out_amount,
             price_impact: signed.price_impact,
         })
     }

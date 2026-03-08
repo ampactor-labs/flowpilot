@@ -291,13 +291,19 @@ impl EdgeScanner {
             .send()
             .await
         {
-            Ok(resp) => match resp.json::<Vec<DexBoost>>().await {
-                Ok(b) => b,
-                Err(e) => {
-                    tracing::warn!(error = %e, "DexScreener boosts JSON parse failed");
+            Ok(resp) => {
+                if !resp.status().is_success() {
+                    tracing::warn!(status = %resp.status(), "DexScreener boosts HTTP error");
                     return Vec::new();
                 }
-            },
+                match resp.json::<Vec<DexBoost>>().await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "DexScreener boosts JSON parse failed");
+                        return Vec::new();
+                    }
+                }
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "DexScreener boosts request failed");
                 return Vec::new();
@@ -326,13 +332,19 @@ impl EdgeScanner {
             let url = format!("https://api.dexscreener.com/tokens/v1/solana/{joined}");
 
             let pairs: Vec<DexPair> = match self.http.get(&url).timeout(HTTP_TIMEOUT).send().await {
-                Ok(resp) => match resp.json().await {
-                    Ok(p) => p,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "DexScreener pairs JSON parse failed");
+                Ok(resp) => {
+                    if !resp.status().is_success() {
+                        tracing::warn!(status = %resp.status(), "DexScreener pairs HTTP error");
                         continue;
                     }
-                },
+                    match resp.json().await {
+                        Ok(p) => p,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "DexScreener pairs JSON parse failed");
+                            continue;
+                        }
+                    }
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, "DexScreener pairs request failed");
                     continue;

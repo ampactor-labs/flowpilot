@@ -173,6 +173,7 @@ pub struct TokenTrader {
 // ── Wallet trades: raw API types + public flattened type ──
 
 const WSOL_MINT: &str = "So11111111111111111111111111111111111111112";
+const USDC_MINT: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 
 /// Raw wrapper for `/wallet/{addr}/trades`.
 #[derive(Debug, Deserialize)]
@@ -233,7 +234,7 @@ pub struct WalletTrade {
 
 impl From<WalletTradeRaw> for WalletTrade {
     fn from(raw: WalletTradeRaw) -> Self {
-        let is_buy = raw.from.address == WSOL_MINT;
+        let is_buy = raw.from.address == WSOL_MINT || raw.from.address == USDC_MINT;
         if is_buy {
             WalletTrade {
                 tx: raw.tx,
@@ -358,6 +359,10 @@ where
 
         fn visit_f64<E: de::Error>(self, v: f64) -> Result<f64, E> {
             Ok(v)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<f64, E> {
+            Ok(0.0)
         }
 
         fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<f64, A::Error> {
