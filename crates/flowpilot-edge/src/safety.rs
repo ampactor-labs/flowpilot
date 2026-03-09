@@ -707,6 +707,7 @@ mod tests {
             data_confidence: None,
             token_age_hours: None,
             checked_at: now - 1801, // 1 second past TTL
+            rejected_by: vec![],
         };
         {
             let mut cache = gate.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -739,6 +740,7 @@ mod tests {
             data_confidence: None,
             token_age_hours: None,
             checked_at: now,
+            rejected_by: vec![],
         };
         {
             let mut cache = gate.cache.lock().unwrap_or_else(|e| e.into_inner());
