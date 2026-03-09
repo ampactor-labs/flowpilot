@@ -444,7 +444,8 @@ impl EdgeExecutor {
             }
             return Err(anyhow::anyhow!(
                 "jupiter execute failed: status={} body={}",
-                status, resp_text
+                status,
+                resp_text
             ));
         }
 
@@ -600,7 +601,10 @@ impl SwapExecutor for EdgeExecutor {
                     let txid = signed.signature.to_string();
                     match self.verify_tx_onchain(&txid).await {
                         Ok(()) => {
-                            info!(txid, "JITO_TX_CONFIRMED: bundle status missed but tx landed");
+                            info!(
+                                txid,
+                                "JITO_TX_CONFIRMED: bundle status missed but tx landed"
+                            );
                             return Ok(SwapResult {
                                 signature: txid,
                                 input_mint: order.input_mint.clone(),

@@ -57,7 +57,6 @@ impl EdgeSafetyGate {
         self.solana_tracker = Some(client);
     }
 
-
     /// Jupiter base URL: api.jup.ag with key, lite-api.jup.ag without.
     fn jupiter_base_url(&self) -> &str {
         if self.config.jupiter_api_key.is_some() {
@@ -89,7 +88,10 @@ impl EdgeSafetyGate {
                 // Shield being unreachable shouldn't block all entries; RugCheck
                 // provides secondary authority checking on-chain.
                 warn!(mint, error = %e, "jupiter shield request failed, PASSING (fail-open on transient)");
-                return (true, vec![format!("[transient] shield request failed: {e}")]);
+                return (
+                    true,
+                    vec![format!("[transient] shield request failed: {e}")],
+                );
             }
         };
 
@@ -178,8 +180,8 @@ impl EdgeSafetyGate {
         // When audit metadata is missing (API didn't return it), defer to RugCheck
         // (Layer 3) which checks authority status on-chain — the authoritative source.
         // This prevents false rejections when ST/DexScreener intel is incomplete.
-        let both_unknown = candidate.audit_mint_disabled.is_none()
-            && candidate.audit_freeze_disabled.is_none();
+        let both_unknown =
+            candidate.audit_mint_disabled.is_none() && candidate.audit_freeze_disabled.is_none();
         let one_confirmed_good = candidate.audit_mint_disabled == Some(true)
             || candidate.audit_freeze_disabled == Some(true);
         if both_unknown || one_confirmed_good {
@@ -340,6 +342,11 @@ impl EdgeSafetyGate {
         let now = chrono::Utc::now().timestamp();
         let (shield_ok, shield_warnings) = self.check_jupiter_shield(mint).await;
 
+        let rejected_by = if !shield_ok {
+            vec!["Shield".to_string()]
+        } else {
+            vec![]
+        };
         let result = SafetyResult {
             mint: mint.to_string(),
             risk_score: 0,
@@ -351,6 +358,7 @@ impl EdgeSafetyGate {
             data_confidence: Some("shield-only".to_string()),
             token_age_hours: None,
             checked_at: now,
+            rejected_by,
         };
 
         Ok(result)
@@ -433,6 +441,27 @@ impl SafetyGate for EdgeSafetyGate {
 
         let is_safe = shield_ok && audit_ok && rugcheck_ok && bundler_ok && age_ok;
 
+        let mut rejected_by: Vec<String> = Vec::new();
+        if !shield_ok {
+            rejected_by.push("Shield".to_string());
+        }
+        if !audit_ok {
+            rejected_by.push("Audit".to_string());
+        }
+        if !rugcheck_ok {
+            rejected_by.push("RugCheck".to_string());
+        }
+        if !bundler_ok {
+            rejected_by.push("Bundler".to_string());
+        }
+        if !age_ok {
+            rejected_by.push(format!(
+                "Age({:.1}h<{:.1}h)",
+                token_age_hours.unwrap_or(0.0),
+                self.config.min_token_age_hours
+            ));
+        }
+
         let result = SafetyResult {
             mint: mint.to_string(),
             risk_score: 0,
@@ -444,6 +473,7 @@ impl SafetyGate for EdgeSafetyGate {
             data_confidence: None,
             token_age_hours,
             checked_at: now,
+            rejected_by,
         };
 
         // Update cache — but NOT for high-conviction results that skipped RugCheck.

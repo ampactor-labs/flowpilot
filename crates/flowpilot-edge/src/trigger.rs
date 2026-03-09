@@ -372,8 +372,9 @@ impl EdgeTriggerManager {
             .text()
             .await?;
 
-        let resp: serde_json::Value = serde_json::from_str(&resp_text)
-            .map_err(|e| anyhow::anyhow!("failed to parse getTriggerOrders: {e} body={resp_text}"))?;
+        let resp: serde_json::Value = serde_json::from_str(&resp_text).map_err(|e| {
+            anyhow::anyhow!("failed to parse getTriggerOrders: {e} body={resp_text}")
+        })?;
 
         let orders = resp
             .get("orders")
@@ -384,10 +385,16 @@ impl EdgeTriggerManager {
         Ok(orders
             .iter()
             .filter_map(|o| {
-                let key = o.get("orderKey").or_else(|| o.get("publicKey"))?.as_str()?.to_string();
-                let mint = o.get("inputMint")
-                    .or_else(|| o.get("account").and_then(|a| a.get("inputMint")))
-                    ?.as_str()?.to_string();
+                let key = o
+                    .get("orderKey")
+                    .or_else(|| o.get("publicKey"))?
+                    .as_str()?
+                    .to_string();
+                let mint = o
+                    .get("inputMint")
+                    .or_else(|| o.get("account").and_then(|a| a.get("inputMint")))?
+                    .as_str()?
+                    .to_string();
                 Some((key, mint))
             })
             .collect())

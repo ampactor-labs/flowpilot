@@ -4118,12 +4118,9 @@ impl EdgeStrategy {
                 info!(
                     symbol = %candidate.symbol,
                     mint = %candidate.mint,
+                    rejected_by = ?safety.rejected_by,
                     risk_score = safety.risk_score,
-                    can_sell = ?safety.can_sell,
-                    has_liquidity = safety.has_liquidity,
-                    authorities_renounced = safety.authorities_renounced,
                     token_age_hours = ?safety.token_age_hours,
-                    data_confidence = ?safety.data_confidence,
                     warnings = ?safety.shield_warnings,
                     "safety rejected"
                 );

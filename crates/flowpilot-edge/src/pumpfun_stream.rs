@@ -536,7 +536,10 @@ async fn connect_and_stream(
                 received_at: ts,
             };
             if grad_tx.try_send(token).is_err() {
-                warn!(mint, "pumpportal: graduation channel full, DROPPING graduation event");
+                warn!(
+                    mint,
+                    "pumpportal: graduation channel full, DROPPING graduation event"
+                );
             }
             continue;
         }

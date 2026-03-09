@@ -9,6 +9,8 @@
 //!
 //! Anti-chase multipliers penalize parabolic movers to avoid buying tops.
 
+use tracing::debug;
+
 use crate::types::{EdgeCandidate, SignalSource};
 
 /// Compute multi-factor signal score for a candidate (0.0 - 1.0).
@@ -77,7 +79,24 @@ pub fn score_candidate(candidate: &EdgeCandidate) -> f64 {
         score *= 0.7;
     }
 
-    score.clamp(0.0, 1.0)
+    let final_score = score.clamp(0.0, 1.0);
+
+    debug!(
+        mint = %candidate.mint,
+        symbol = %candidate.symbol,
+        source_q = format_args!("{source:.2}"),
+        momentum = format_args!("{momentum:.2}"),
+        organic = format_args!("{organic:.2}"),
+        buy_pressure = format_args!("{buy_pressure:.2}"),
+        vol_liq = format_args!("{vol_liq:.2}"),
+        depth = format_args!("{depth:.2}"),
+        holders = format_args!("{holders:.2}"),
+        audit = format_args!("{audit:.2}"),
+        composite = format_args!("{final_score:.3}"),
+        "score breakdown"
+    );
+
+    final_score
 }
 
 /// Source quality: higher-conviction sources score higher.
@@ -110,7 +129,7 @@ fn momentum_score(candidate: &EdgeCandidate) -> f64 {
     } else if change_1h < 0.0 {
         0.15 // declining
     } else if change_1h < 2.0 {
-        0.3  // flat/barely moving
+        0.3 // flat/barely moving
     } else if change_1h < 5.0 {
         // Linear: 0.4 at 2% to 0.7 at 5% — early mover bonus
         0.4 + (change_1h - 2.0) / 3.0 * 0.3
@@ -301,19 +320,18 @@ fn dev_quality_score(report: &IntelReport) -> f64 {
     // Wallet age scoring.
     // f64::MAX means dev_intel couldn't determine wallet age — treat as neutral.
     // NaN guard: NaN fails all comparisons, would fall through to else (1.0). Catch it early.
-    let age_score = if !report.creator_wallet_age_hours.is_finite()
-        || report.creator_wallet_age_hours > 1e18
-    {
-        0.5 // unknown — neutral
-    } else if report.creator_wallet_age_hours < 1.0 {
-        0.2 // brand new wallet — very suspicious
-    } else if report.creator_wallet_age_hours < 24.0 {
-        0.4 // less than a day old — mildly suspicious
-    } else if report.creator_wallet_age_hours < 168.0 {
-        0.7 // less than a week old — somewhat new
-    } else {
-        1.0 // established wallet
-    };
+    let age_score =
+        if !report.creator_wallet_age_hours.is_finite() || report.creator_wallet_age_hours > 1e18 {
+            0.5 // unknown — neutral
+        } else if report.creator_wallet_age_hours < 1.0 {
+            0.2 // brand new wallet — very suspicious
+        } else if report.creator_wallet_age_hours < 24.0 {
+            0.4 // less than a day old — mildly suspicious
+        } else if report.creator_wallet_age_hours < 168.0 {
+            0.7 // less than a week old — somewhat new
+        } else {
+            1.0 // established wallet
+        };
 
     // Deploy count penalty (even below the hard reject threshold).
     let deploy_penalty = match report.creator_deploy_count_24h {

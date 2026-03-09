@@ -153,9 +153,8 @@ impl JitoClient {
         tip_lamports: u64,
     ) -> Result<solana_sdk::instruction::Instruction> {
         let tip_account = self.random_tip_account();
-        let tip_pubkey: solana_sdk::pubkey::Pubkey = tip_account
-            .parse()
-            .context("invalid tip account pubkey")?;
+        let tip_pubkey: solana_sdk::pubkey::Pubkey =
+            tip_account.parse().context("invalid tip account pubkey")?;
 
         Ok(solana_system_interface::instruction::transfer(
             from_pubkey,

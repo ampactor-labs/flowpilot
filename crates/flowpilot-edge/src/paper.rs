@@ -330,7 +330,9 @@ impl TriggerManager for PaperTriggerManager {
 
         // TP2: sell 50% of remainder at entry * (1 + tp2_pct/100)
         let after_tp1 = raw_total - Decimal::from(tp1_amount);
-        let tp2_amount = (after_tp1 / rust_decimal_macros::dec!(2)).to_u64().unwrap_or(0);
+        let tp2_amount = (after_tp1 / rust_decimal_macros::dec!(2))
+            .to_u64()
+            .unwrap_or(0);
         let tp2_price = entry * (Decimal::ONE + self.config.take_profit_tier2_pct / hundred);
 
         // TP3: sell all remaining at entry * (1 + tp3_pct/100)

@@ -115,6 +115,10 @@ pub struct SafetyResult {
     pub token_age_hours: Option<f64>,
     /// Unix timestamp of the check.
     pub checked_at: i64,
+    /// Which safety layers rejected this token. Empty when is_safe=true.
+    /// Values: "Shield", "Audit", "RugCheck", "Bundler", "Age(Xh<Yh)"
+    #[serde(default)]
+    pub rejected_by: Vec<String>,
 }
 
 fn default_nine() -> u8 {
@@ -481,7 +485,10 @@ pub trait TriggerManager: Send + Sync {
                     if !still_open {
                         return Ok(());
                     }
-                    tracing::debug!(attempt, "cancelled orders still visible, waiting for settlement");
+                    tracing::debug!(
+                        attempt,
+                        "cancelled orders still visible, waiting for settlement"
+                    );
                 }
                 Err(e) => {
                     tracing::warn!(attempt, error = %e, "failed to check open orders during settlement");
