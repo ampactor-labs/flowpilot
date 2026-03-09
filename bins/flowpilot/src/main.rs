@@ -71,7 +71,8 @@ async fn main() -> anyhow::Result<()> {
                 backup_state_files(&app_config)?;
             }
 
-            let orchestrator = Orchestrator::new(app_config, strategy);
+            let mut orchestrator = Orchestrator::new(app_config, strategy);
+            orchestrator.set_config_path(std::path::PathBuf::from(&config));
             orchestrator.run().await?;
         }
 

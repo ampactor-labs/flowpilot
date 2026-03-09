@@ -85,6 +85,13 @@ impl CopyTrader {
         self.solana_tracker = Some(client);
     }
 
+    /// Update hot-reloadable config fields from the strategy's reloaded config.
+    pub fn update_config(&mut self, new_config: &EdgeConfig) {
+        self.config.copy_trade_enabled = new_config.copy_trade_enabled;
+        self.config.copy_wallets = new_config.copy_wallets.clone();
+        self.config.copy_fixed_amount_usd = new_config.copy_fixed_amount_usd;
+    }
+
     /// Poll tracked wallets for recent swap activity.
     /// Returns EdgeCandidates with CopyTrade source for tokens recently bought.
     pub async fn check_wallet_activity(&self) -> anyhow::Result<Vec<EdgeCandidate>> {

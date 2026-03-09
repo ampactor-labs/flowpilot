@@ -317,6 +317,23 @@ pub enum CloseReason {
     ScoutDumpFailed,
 }
 
+// ── Wallet performance tracking ──
+
+/// Performance stats for a copy-trade wallet, persisted across restarts.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WalletPerf {
+    /// Total entries attributed to this wallet.
+    pub entries: u32,
+    /// Trades that closed at a profit (scout dump profit, position profit).
+    pub wins: u32,
+    /// Trades that closed at a loss (scout dump loss, hard stop, stagnation, score-0 dump).
+    pub losses: u32,
+    /// Cumulative realized PnL in USD from this wallet's trades.
+    pub total_pnl_usd: Decimal,
+    /// Unix timestamp of most recent entry.
+    pub last_entry: i64,
+}
+
 // ── Remote command types ──
 
 /// Commands sent from Telegram to the running EdgeStrategy.
@@ -356,6 +373,9 @@ pub struct EdgeStatusSnapshot {
     pub closed_count: usize,
     /// Win rate (0.0 - 1.0).
     pub win_rate: f64,
+    /// Copy-trade wallet performance summaries: (wallet_short, entries, wins, losses, pnl).
+    #[serde(default)]
+    pub wallet_perf: Vec<(String, u32, u32, u32, Decimal)>,
 }
 
 // ── Traits ──

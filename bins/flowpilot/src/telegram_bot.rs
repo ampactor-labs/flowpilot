@@ -400,6 +400,37 @@ fn format_edge_status(snap: &EdgeStatusSnapshot) -> String {
         }
     }
 
+    // Wallet performance section (only if any wallets have stats)
+    if !snap.wallet_perf.is_empty() {
+        lines.push(format!("\nWallet Performance ({}):", snap.wallet_perf.len()));
+        for (wallet_short, entries, wins, losses, pnl) in &snap.wallet_perf {
+            let win_pct = if *entries > 0 {
+                (*wins as f64 / *entries as f64) * 100.0
+            } else {
+                0.0
+            };
+            let pnl_sign = if *pnl >= Decimal::ZERO { "+" } else { "" };
+            let skip_tag = if *entries >= 3 && win_pct < 20.0 {
+                " [SKIP]"
+            } else if *pnl < Decimal::new(-5, 0) {
+                " [SKIP]"
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "  {} {}/{}/{} {:.0}% {}{:.2}{}",
+                wallet_short,
+                entries,
+                wins,
+                losses,
+                win_pct,
+                pnl_sign,
+                pnl,
+                skip_tag,
+            ));
+        }
+    }
+
     lines.join("\n")
 }
 

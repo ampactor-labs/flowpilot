@@ -55,6 +55,21 @@ impl EdgePositionManager {
         }
     }
 
+    /// Update hot-reloadable config fields from the strategy's reloaded config.
+    /// Only updates fields that the position manager actually uses at runtime.
+    pub fn update_config(&mut self, new_config: &EdgeConfig) {
+        self.config.max_position_age_hours = new_config.max_position_age_hours;
+        self.config.take_profit_tier1_pct = new_config.take_profit_tier1_pct;
+        self.config.take_profit_tier2_pct = new_config.take_profit_tier2_pct;
+        self.config.take_profit_tier3_pct = new_config.take_profit_tier3_pct;
+        self.config.trailing_stop_pct = new_config.trailing_stop_pct;
+        self.config.pumpfun_trailing_stop_pct = new_config.pumpfun_trailing_stop_pct;
+        self.config.hard_stop_loss_pct = new_config.hard_stop_loss_pct;
+        self.config.stagnation_exit_after_mins = new_config.stagnation_exit_after_mins;
+        self.config.stagnation_exit_threshold_pct = new_config.stagnation_exit_threshold_pct;
+        self.config.min_exit_order_usd = new_config.min_exit_order_usd;
+    }
+
     /// Reconcile budget from actual wallet balance. Sets wallet_budget as ground truth.
     /// Also caps seed_budget_usd for backward compatibility.
     pub fn reconcile_seed_budget(&mut self, actual_usdc: Decimal) {
@@ -666,6 +681,11 @@ impl EdgePositionManager {
             .iter()
             .filter(|p| self.is_open(&p.status))
             .collect()
+    }
+
+    /// All positions (open + closed), for wallet performance scanning.
+    pub fn all_positions(&self) -> &[Position] {
+        &self.positions
     }
 
     /// Count of open positions.

@@ -9,6 +9,7 @@
 //! 6. Persist state
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -76,6 +77,9 @@ pub struct EdgeDeps {
         Option<tokio::sync::mpsc::Receiver<crate::curve_tracker::CurveEntrySignal>>,
     /// Shared set of held mints for PumpPortal dump detection subscriptions.
     pub held_mints: Option<crate::pumpfun_stream::SharedMintSet>,
+    /// Wallet keypair for signing transactions (e.g., closing empty ATAs).
+    /// Only needed in live mode; None in paper mode.
+    pub wallet_keypair: Option<Arc<solana_sdk::signer::keypair::Keypair>>,
 }
 
 /// Edge trading strategy with on-chain exits and multi-source scoring.
@@ -137,10 +141,27 @@ pub struct EdgeStrategy {
     cb_alert_sent: bool,
     /// Mints with in-flight entry swaps — prevents TOCTOU duplicate entries.
     pending_entries: HashSet<String>,
+    /// Deployer addresses that produced score-0 tokens (serial deployers, whale holders).
+    /// Key: deployer wallet address, Value: (rejection count, last rejection unix timestamp).
+    deployer_blacklist: HashMap<String, (u32, i64)>,
+    /// Mints that scored 0.0 and were dumped — prevents re-buying from other signal sources.
+    /// Key: mint address, Value: rejection unix timestamp.
+    recently_rejected_mints: HashMap<String, i64>,
     /// Shared set of held mints — updated for PumpPortal dump detection subscriptions.
     held_mints_shared: Option<crate::pumpfun_stream::SharedMintSet>,
     /// SQLite connection for trade logging (None if db init failed).
     db: Option<Mutex<rusqlite::Connection>>,
+    /// Path to the TOML config file for hot-reload. None = hot-reload disabled.
+    config_path: Option<PathBuf>,
+    /// Last observed mtime of the config file (for change detection).
+    config_last_modified: Option<std::time::SystemTime>,
+    /// Copy-trade wallet performance tracker — persisted to wallet_perf.json.
+    wallet_perf: HashMap<String, crate::types::WalletPerf>,
+    /// Position IDs whose wallet perf has already been recorded (prevents double-counting).
+    wallet_perf_recorded: HashSet<String>,
+    /// Wallet keypair for signing on-chain transactions (e.g., closing empty ATAs).
+    /// Only set in live mode.
+    wallet_keypair: Option<Arc<solana_sdk::signer::keypair::Keypair>>,
 }
 
 /// Cached smart money signal for confirmation mode.
@@ -201,9 +222,257 @@ impl EdgeStrategy {
             cb_active: false,
             cb_alert_sent: false,
             pending_entries: HashSet::new(),
+            deployer_blacklist: HashMap::new(),
+            recently_rejected_mints: HashMap::new(),
             held_mints_shared: deps.held_mints,
             db,
+            config_path: None,
+            config_last_modified: None,
+            wallet_perf: HashMap::new(),
+            wallet_perf_recorded: HashSet::new(),
+            wallet_keypair: deps.wallet_keypair,
         }
+    }
+
+    /// Set the config file path to enable hot-reload.
+    /// When set, the strategy will check for config changes every 6th slow tick (~3 min)
+    /// and apply safe-to-reload fields without restart.
+    pub fn set_config_path(&mut self, path: PathBuf) {
+        // Capture current mtime so we don't trigger a reload on the first check.
+        let mtime = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok());
+        self.config_last_modified = mtime;
+        self.config_path = Some(path);
+    }
+
+
+    /// Check if the config file has been modified and apply hot-reloadable fields.
+    ///
+    /// Only fields that are safe to change at runtime are applied:
+    /// - copy_wallets, copy_trade_enabled, copy_fixed_amount_usd
+    /// - min_signal_score, trailing_stop_pct, pumpfun_trailing_stop_pct
+    /// - hard_stop_loss_pct, take_profit_tier1/2/3_pct
+    /// - stagnation_exit_after_mins, stagnation_exit_threshold_pct
+    /// - max_position_age_hours, max_entries_per_scan
+    /// - slippage_entry_bps, slippage_exit_bps, slippage_emergency_bps
+    /// - min_liquidity_usd, min_volume_24h, min_price_change_1h
+    ///
+    /// NOT reloaded (require restart): paper_mode, seed_budget_usd, data_dir,
+    /// API keys, scan_interval_secs, fast_tick_secs.
+    async fn check_config_reload(&mut self) {
+        let Some(path) = self.config_path.clone() else {
+            return;
+        };
+        let Ok(metadata) = tokio::fs::metadata(&path).await else {
+            return;
+        };
+        let Ok(modified) = metadata.modified() else {
+            return;
+        };
+
+        if self.config_last_modified == Some(modified) {
+            return;
+        }
+        self.config_last_modified = Some(modified);
+
+        // Read and parse the config file (with env interpolation)
+        let new_edge = match flowpilot_core::config::AppConfig::load(&path) {
+            Ok(app_config) => match app_config.edge {
+                Some(edge) => edge,
+                None => {
+                    warn!("config hot-reload: no [edge] section in config");
+                    return;
+                }
+            },
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    path = %path.display(),
+                    "config hot-reload: failed to parse config"
+                );
+                return;
+            }
+        };
+
+        // Collect changes for logging
+        let mut changes = Vec::new();
+
+        // ── Copy trading ──
+        if self.config.copy_trade_enabled != new_edge.copy_trade_enabled {
+            changes.push(format!(
+                "copy_trade_enabled: {} -> {}",
+                self.config.copy_trade_enabled, new_edge.copy_trade_enabled
+            ));
+            self.config.copy_trade_enabled = new_edge.copy_trade_enabled;
+        }
+        if self.config.copy_wallets != new_edge.copy_wallets {
+            changes.push(format!(
+                "copy_wallets: {} -> {} wallets",
+                self.config.copy_wallets.len(),
+                new_edge.copy_wallets.len()
+            ));
+            self.config.copy_wallets = new_edge.copy_wallets.clone();
+        }
+        if self.config.copy_fixed_amount_usd != new_edge.copy_fixed_amount_usd {
+            changes.push(format!(
+                "copy_fixed_amount_usd: {} -> {}",
+                self.config.copy_fixed_amount_usd, new_edge.copy_fixed_amount_usd
+            ));
+            self.config.copy_fixed_amount_usd = new_edge.copy_fixed_amount_usd;
+        }
+
+        // ── Signal quality ──
+        if (self.config.min_signal_score - new_edge.min_signal_score).abs() > f64::EPSILON {
+            changes.push(format!(
+                "min_signal_score: {} -> {}",
+                self.config.min_signal_score, new_edge.min_signal_score
+            ));
+            self.config.min_signal_score = new_edge.min_signal_score;
+        }
+        if (self.config.min_liquidity_usd - new_edge.min_liquidity_usd).abs() > f64::EPSILON {
+            changes.push(format!(
+                "min_liquidity_usd: {} -> {}",
+                self.config.min_liquidity_usd, new_edge.min_liquidity_usd
+            ));
+            self.config.min_liquidity_usd = new_edge.min_liquidity_usd;
+        }
+        if (self.config.min_volume_24h - new_edge.min_volume_24h).abs() > f64::EPSILON {
+            changes.push(format!(
+                "min_volume_24h: {} -> {}",
+                self.config.min_volume_24h, new_edge.min_volume_24h
+            ));
+            self.config.min_volume_24h = new_edge.min_volume_24h;
+        }
+        if (self.config.min_price_change_1h - new_edge.min_price_change_1h).abs() > f64::EPSILON {
+            changes.push(format!(
+                "min_price_change_1h: {} -> {}",
+                self.config.min_price_change_1h, new_edge.min_price_change_1h
+            ));
+            self.config.min_price_change_1h = new_edge.min_price_change_1h;
+        }
+
+        // ── Exit strategy ──
+        if self.config.trailing_stop_pct != new_edge.trailing_stop_pct {
+            changes.push(format!(
+                "trailing_stop_pct: {}% -> {}%",
+                self.config.trailing_stop_pct, new_edge.trailing_stop_pct
+            ));
+            self.config.trailing_stop_pct = new_edge.trailing_stop_pct;
+        }
+        if self.config.pumpfun_trailing_stop_pct != new_edge.pumpfun_trailing_stop_pct {
+            changes.push(format!(
+                "pumpfun_trailing_stop_pct: {}% -> {}%",
+                self.config.pumpfun_trailing_stop_pct, new_edge.pumpfun_trailing_stop_pct
+            ));
+            self.config.pumpfun_trailing_stop_pct = new_edge.pumpfun_trailing_stop_pct;
+        }
+        if self.config.hard_stop_loss_pct != new_edge.hard_stop_loss_pct {
+            changes.push(format!(
+                "hard_stop_loss_pct: {}% -> {}%",
+                self.config.hard_stop_loss_pct, new_edge.hard_stop_loss_pct
+            ));
+            self.config.hard_stop_loss_pct = new_edge.hard_stop_loss_pct;
+        }
+        if self.config.take_profit_tier1_pct != new_edge.take_profit_tier1_pct {
+            changes.push(format!(
+                "take_profit_tier1_pct: {}% -> {}%",
+                self.config.take_profit_tier1_pct, new_edge.take_profit_tier1_pct
+            ));
+            self.config.take_profit_tier1_pct = new_edge.take_profit_tier1_pct;
+        }
+        if self.config.take_profit_tier2_pct != new_edge.take_profit_tier2_pct {
+            changes.push(format!(
+                "take_profit_tier2_pct: {}% -> {}%",
+                self.config.take_profit_tier2_pct, new_edge.take_profit_tier2_pct
+            ));
+            self.config.take_profit_tier2_pct = new_edge.take_profit_tier2_pct;
+        }
+        if self.config.take_profit_tier3_pct != new_edge.take_profit_tier3_pct {
+            changes.push(format!(
+                "take_profit_tier3_pct: {}% -> {}%",
+                self.config.take_profit_tier3_pct, new_edge.take_profit_tier3_pct
+            ));
+            self.config.take_profit_tier3_pct = new_edge.take_profit_tier3_pct;
+        }
+
+        // ── Smart exits ──
+        if self.config.stagnation_exit_after_mins != new_edge.stagnation_exit_after_mins {
+            changes.push(format!(
+                "stagnation_exit_after_mins: {} -> {}",
+                self.config.stagnation_exit_after_mins, new_edge.stagnation_exit_after_mins
+            ));
+            self.config.stagnation_exit_after_mins = new_edge.stagnation_exit_after_mins;
+        }
+        if self.config.stagnation_exit_threshold_pct != new_edge.stagnation_exit_threshold_pct {
+            changes.push(format!(
+                "stagnation_exit_threshold_pct: {}% -> {}%",
+                self.config.stagnation_exit_threshold_pct, new_edge.stagnation_exit_threshold_pct
+            ));
+            self.config.stagnation_exit_threshold_pct = new_edge.stagnation_exit_threshold_pct;
+        }
+        if self.config.max_position_age_hours != new_edge.max_position_age_hours {
+            changes.push(format!(
+                "max_position_age_hours: {} -> {}",
+                self.config.max_position_age_hours, new_edge.max_position_age_hours
+            ));
+            self.config.max_position_age_hours = new_edge.max_position_age_hours;
+        }
+
+        // ── Capital deployment ──
+        if self.config.max_entries_per_scan != new_edge.max_entries_per_scan {
+            changes.push(format!(
+                "max_entries_per_scan: {} -> {}",
+                self.config.max_entries_per_scan, new_edge.max_entries_per_scan
+            ));
+            self.config.max_entries_per_scan = new_edge.max_entries_per_scan;
+        }
+
+        // ── Slippage ──
+        if self.config.slippage_entry_bps != new_edge.slippage_entry_bps {
+            changes.push(format!(
+                "slippage_entry_bps: {} -> {}",
+                self.config.slippage_entry_bps, new_edge.slippage_entry_bps
+            ));
+            self.config.slippage_entry_bps = new_edge.slippage_entry_bps;
+        }
+        if self.config.slippage_exit_bps != new_edge.slippage_exit_bps {
+            changes.push(format!(
+                "slippage_exit_bps: {} -> {}",
+                self.config.slippage_exit_bps, new_edge.slippage_exit_bps
+            ));
+            self.config.slippage_exit_bps = new_edge.slippage_exit_bps;
+        }
+        if self.config.slippage_emergency_bps != new_edge.slippage_emergency_bps {
+            changes.push(format!(
+                "slippage_emergency_bps: {} -> {}",
+                self.config.slippage_emergency_bps, new_edge.slippage_emergency_bps
+            ));
+            self.config.slippage_emergency_bps = new_edge.slippage_emergency_bps;
+        }
+
+        if changes.is_empty() {
+            debug!(path = %path.display(), "config file touched but no hot-reloadable fields changed");
+            return;
+        }
+
+        info!(
+            path = %path.display(),
+            changes = changes.len(),
+            "config hot-reloaded: {}",
+            changes.join(", ")
+        );
+
+        // Propagate to sub-components that hold their own config copies
+        self.copy_trader.update_config(&self.config);
+        self.positions.update_config(&self.config);
+
+        // Notify via Telegram
+        self.notify(Alert::info(
+            "CONFIG HOT-RELOAD",
+            format!("Applied {} changes:\n{}", changes.len(), changes.join("\n")),
+        ))
+        .await;
     }
 
     /// Initialize SQLite database for trade logging. Returns None on failure.
@@ -318,6 +587,7 @@ impl EdgeStrategy {
                     paused: self.paused,
                     closed_count: closed,
                     win_rate,
+                    wallet_perf: self.wallet_perf_summary(),
                 };
                 let _ = reply.send(snapshot);
             }
@@ -613,6 +883,14 @@ impl EdgeStrategy {
                             "CAPITAL_LEAK: {} mint={} est_value=${:.2}",
                             pos.symbol, pos.mint, estimated_usd
                         );
+                        // Track wallet performance: count as full loss
+                        if let Some(ref tag) = pos.source_tag {
+                            if let Some(wallet) = Self::extract_copy_wallet(tag) {
+                                let total_exits: Decimal = pos.partial_exits.iter().map(|e| e.usd_received).sum();
+                                let pnl = total_exits - pos.entry_amount_usd;
+                                self.record_wallet_outcome(&wallet, pnl);
+                            }
+                        }
                         self.positions.mark_stranded(&pos.id);
                         // Use close_position (not record_market_exit) to preserve
                         // remaining_tokens so stranded_positions() can find this
@@ -822,6 +1100,70 @@ impl EdgeStrategy {
         }
     }
 
+    /// Close empty SPL token accounts to recover rent SOL.
+    ///
+    /// After selling all tokens from a position, the ATA remains with 0 balance,
+    /// holding ~0.002 SOL in rent. Over many trades this leaks SOL. This method
+    /// periodically closes those empty accounts to reclaim the rent.
+    ///
+    /// Skipped in paper mode (no real ATAs) and when wallet keypair is not available.
+    async fn cleanup_empty_atas(&mut self) {
+        if self.config.paper_mode {
+            return;
+        }
+
+        let (client, pubkey, keypair) =
+            match (&self.sol_client, &self.wallet_pubkey, &self.wallet_keypair) {
+                (Some(c), Some(p), Some(k)) => (c, p, k),
+                _ => return,
+            };
+
+        let usdc_mint = match USDC_MINT.parse::<Pubkey>() {
+            Ok(m) => m,
+            Err(e) => {
+                warn!(error = %e, "failed to parse USDC mint for ATA cleanup");
+                return;
+            }
+        };
+
+        match client
+            .close_empty_token_accounts(pubkey, keypair, &usdc_mint)
+            .await
+        {
+            Ok((0, _)) => {
+                debug!("no empty token accounts to close");
+            }
+            Ok((count, sol_recovered)) => {
+                info!(
+                    closed = count,
+                    sol_recovered = format!("{sol_recovered:.6}"),
+                    "ATA_CLEANUP: closed empty token accounts, recovered rent SOL"
+                );
+                if let Some(ref notifier) = self.notifier {
+                    let msg = format!(
+                        "ATA cleanup: closed {} empty accounts, recovered ~{:.4} SOL",
+                        count, sol_recovered
+                    );
+                    if let Err(e) = notifier
+                        .send_alert(Alert {
+                            title: "ATA Cleanup".to_string(),
+                            strategy: Some("edge".to_string()),
+                            message: msg,
+                            severity: flowpilot_core::types::AlertSeverity::Info,
+                            timestamp: chrono::Utc::now(),
+                        })
+                        .await
+                    {
+                        debug!(error = %e, "failed to send ATA cleanup notification");
+                    }
+                }
+            }
+            Err(e) => {
+                warn!(error = %e, "ATA cleanup failed, will retry next cycle");
+            }
+        }
+    }
+
     /// Check SOL gas balance. Returns true if sufficient, false if below reserve.
     /// Sends a Telegram alert on first breach (resets when balance recovers).
     async fn check_gas_balance(&mut self) -> bool {
@@ -972,6 +1314,108 @@ impl EdgeStrategy {
         false
     }
 
+    /// Rebalance SOL gas: swap excess SOL → USDC when balance exceeds the max threshold.
+    ///
+    /// The low-SOL case (USDC → SOL) is already handled by `check_gas_balance` which runs
+    /// on every `scan_and_enter`. This method handles the reverse: when SOL accumulates
+    /// from rent recovery, failed exits returning SOL, or manual transfers, it swaps the
+    /// excess back to USDC so the capital can be used for trading.
+    ///
+    /// Thresholds (hardcoded — tuned for typical edge trading):
+    /// - target: 0.03 SOL (~6 trades of gas at 0.005 SOL/trade)
+    /// - max: 0.05 SOL — anything above this is excess capital
+    async fn rebalance_gas(&mut self) {
+        if self.config.paper_mode {
+            return;
+        }
+
+        let (client, pubkey) = match (&self.sol_client, &self.wallet_pubkey) {
+            (Some(c), Some(p)) => (c, p),
+            _ => return,
+        };
+
+        let sol_balance = match client.balance_sol(pubkey).await {
+            Ok(b) => b,
+            Err(e) => {
+                debug!(error = %e, "rebalance_gas: failed to query SOL balance");
+                return;
+            }
+        };
+
+        let target_sol = dec!(0.03);
+        let max_sol = dec!(0.05);
+
+        if sol_balance <= max_sol {
+            return;
+        }
+
+        let excess = sol_balance - target_sol;
+
+        // Don't bother with tiny rebalances (< 0.005 SOL ≈ one trade of gas)
+        if excess < dec!(0.005) {
+            return;
+        }
+
+        // Get SOL price to log USD value
+        let sol_price = match self.executor.price(WSOL_MINT).await {
+            Ok(p) if p > 0.0 => Decimal::try_from(p).unwrap_or(dec!(100)),
+            _ => {
+                warn!("rebalance_gas: failed to get SOL price, skipping");
+                return;
+            }
+        };
+
+        let excess_usd = excess * sol_price;
+        let excess_lamports = (excess * dec!(1_000_000_000)).to_u64().unwrap_or(0);
+        if excess_lamports == 0 {
+            return;
+        }
+
+        info!(
+            sol_balance = %sol_balance,
+            excess_sol = %excess,
+            excess_usd = %excess_usd,
+            "rebalancing excess SOL → USDC"
+        );
+
+        let swap_order = SwapOrder {
+            input_mint: WSOL_MINT.to_string(),
+            output_mint: USDC_MINT.to_string(),
+            amount_lamports: excess_lamports,
+            slippage_bps: Some(self.config.slippage_exit_bps),
+            output_decimals: Some(6), // USDC has 6 decimals
+            input_decimals: Some(9),  // SOL has 9 decimals
+            pool_liquidity_usd: None,
+        };
+
+        match self.executor.execute_swap(&swap_order).await {
+            Ok(result) => {
+                let raw_out: u64 = result.out_amount.parse().unwrap_or(0);
+                let usdc_received = Decimal::from(raw_out) / dec!(1_000_000);
+                // Credit the cached USDC balance so budget tracker stays accurate
+                if let Some(ref mut bal) = self.cached_usdc_balance {
+                    *bal += usdc_received;
+                }
+                info!(
+                    excess_sol = %excess,
+                    usdc_received = %usdc_received,
+                    "gas rebalance succeeded: SOL → USDC"
+                );
+                self.notify(Alert::info(
+                    "EDGE GAS REBALANCE",
+                    format!(
+                        "Swapped ~{:.4} excess SOL → ${:.2} USDC (balance was {:.4}, target {:.4})",
+                        excess, usdc_received, sol_balance, target_sol
+                    ),
+                ))
+                .await;
+            }
+            Err(e) => {
+                warn!(error = %e, "gas rebalance SOL → USDC failed");
+            }
+        }
+    }
+
     /// Mark a mint as recently closed — prevents re-entry and invalidates safety cache.
     fn mark_recently_closed(&mut self, mint: &str) {
         self.recently_closed
@@ -1061,6 +1505,18 @@ impl EdgeStrategy {
                 if is_held || self.recently_closed.contains_key(&signal.mint) {
                     continue;
                 }
+                // Wallet performance gate: skip toxic wallets
+                if self.should_skip_wallet(&signal.wallet) {
+                    let perf = &self.wallet_perf[&signal.wallet];
+                    info!(
+                        wallet = &signal.wallet[..8.min(signal.wallet.len())],
+                        entries = perf.entries,
+                        wins = perf.wins,
+                        pnl = %perf.total_pnl_usd,
+                        "skipping toxic wallet — poor performance history"
+                    );
+                    continue;
+                }
                 info!(
                     wallet = &signal.wallet[..8.min(signal.wallet.len())],
                     mint = &signal.mint[..8.min(signal.mint.len())],
@@ -1088,6 +1544,8 @@ impl EdgeStrategy {
                         continue;
                     }
                 }
+                // Record wallet entry for performance tracking
+                self.record_wallet_entry(&signal.wallet);
                 if let Err(e) = self
                     .scout_and_scale(
                         signal.mint.clone(),
@@ -1458,6 +1916,14 @@ impl EdgeStrategy {
         self.recently_closed
             .retain(|_, &mut ts| now_ts - ts < 1800);
 
+        // Prune pre-filter caches:
+        // - recently_rejected_mints: 30-minute cooldown (same as recently_closed)
+        // - deployer_blacklist: 24-hour expiry (serial deployers may reform, but rare)
+        self.recently_rejected_mints
+            .retain(|_, &mut ts| now_ts - ts < 1800);
+        self.deployer_blacklist
+            .retain(|_, &mut (_, ts)| now_ts - ts < 86400);
+
         // Sync held mints so PumpPortal subscribes to dump detection for open positions
         self.sync_held_mints().await;
 
@@ -1467,6 +1933,8 @@ impl EdgeStrategy {
         if let Err(e) = self.positions.save() {
             error!("failed to save positions: {e}");
         }
+        self.flush_wallet_perf_for_closed_positions();
+        self.save_wallet_perf();
 
         Ok(circuit_breaker_active)
     }
@@ -1474,6 +1942,11 @@ impl EdgeStrategy {
     /// Slow tick: scan for new entries (DexScreener + Jupiter + safety checks).
     async fn slow_tick(&mut self) -> anyhow::Result<()> {
         self.slow_tick_count += 1;
+
+        // Config hot-reload check (every 6th slow tick ~3 min)
+        if self.slow_tick_count % 6 == 0 {
+            self.check_config_reload().await;
+        }
 
         // Budget reconciliation (live mode, every slow tick)
         if !self.config.paper_mode {
@@ -1489,9 +1962,19 @@ impl EdgeStrategy {
             self.reconcile_token_balances_periodic().await;
         }
 
+        // SOL↔USDC gas rebalance (live mode, every 6th slow tick ~3 min)
+        if !self.config.paper_mode && self.slow_tick_count % 6 == 0 {
+            self.rebalance_gas().await;
+        }
+
         // Stranded token recovery (live mode, every slow tick)
         if !self.config.paper_mode {
             self.recover_stranded_tokens().await;
+        }
+
+        // Close empty ATAs to recover rent SOL (live mode, every 12th slow tick ~6 min)
+        if !self.config.paper_mode && self.slow_tick_count % 12 == 0 {
+            self.cleanup_empty_atas().await;
         }
 
         self.reconcile_trigger_orders().await;
@@ -1503,6 +1986,8 @@ impl EdgeStrategy {
         if let Err(e) = self.positions.save() {
             error!("failed to save positions: {e}");
         }
+        self.flush_wallet_perf_for_closed_positions();
+        self.save_wallet_perf();
 
         Ok(())
     }
@@ -3418,6 +3903,22 @@ impl EdgeStrategy {
                 continue;
             }
 
+            // Wallet performance gate: skip CopyTrade signals from toxic wallets
+            if let SignalSource::CopyTrade { ref wallet, .. } = candidate.source {
+                if self.should_skip_wallet(wallet) {
+                    let perf = &self.wallet_perf[wallet];
+                    info!(
+                        wallet = &wallet[..8.min(wallet.len())],
+                        symbol = %candidate.symbol,
+                        entries = perf.entries,
+                        wins = perf.wins,
+                        pnl = %perf.total_pnl_usd,
+                        "skipping toxic wallet in scanner — poor performance history"
+                    );
+                    continue;
+                }
+            }
+
             // Reserve the last slot exclusively for top-tier signals (Copy Trade & Pump Fun).
             let is_top_tier = matches!(
                 candidate.source,
@@ -3966,6 +4467,11 @@ impl EdgeStrategy {
             });
             self.pending_entries.remove(&candidate.mint);
 
+            // Record wallet entry for CopyTrade performance tracking
+            if let SignalSource::CopyTrade { ref wallet, .. } = candidate.source {
+                self.record_wallet_entry(wallet);
+            }
+
             // Eager save after opening position
             if let Err(e) = self.positions.save() {
                 error!(error = %e, "failed to save positions after entry");
@@ -4289,6 +4795,55 @@ impl EdgeStrategy {
             return Ok(());
         }
 
+        // Pre-filter: skip mints that were recently rejected (score-0 dump) from another source.
+        // 30-minute cooldown prevents wasting capital re-buying the same bad token.
+        {
+            let now_ts = chrono::Utc::now().timestamp();
+            if let Some(&rejected_at) = self.recently_rejected_mints.get(&mint) {
+                if now_ts - rejected_at < 1800 {
+                    debug!(mint = %mint, "pre-filter: recently rejected mint, skipping scout buy");
+                    return Ok(());
+                }
+            }
+        }
+
+        // Pre-filter: deployer blacklist check. If the blacklist is non-empty, do a quick
+        // RPC lookup to find this token's deployer. If the deployer has 2+ previous
+        // rejections, skip the buy entirely — saves ~$5 per serial deployer token.
+        if !self.deployer_blacklist.is_empty() {
+            let rpc_url = self.config.helius_api_key
+                .as_ref()
+                .map(|k| format!("https://mainnet.helius-rpc.com/?api-key={k}"))
+                .unwrap_or_else(|| "https://api.mainnet-beta.solana.com".to_string());
+            let http_client = reqwest::Client::new();
+            match tokio::time::timeout(
+                Duration::from_secs(2),
+                crate::dev_intel::lookup_deployer(&rpc_url, &mint, &http_client),
+            )
+            .await
+            {
+                Ok(Some(deployer)) => {
+                    if let Some(&(count, _)) = self.deployer_blacklist.get(&deployer) {
+                        if count >= 2 {
+                            debug!(
+                                mint = %mint,
+                                deployer = %deployer,
+                                rejection_count = count,
+                                "pre-filter: deployer blacklisted, skipping scout buy"
+                            );
+                            return Ok(());
+                        }
+                    }
+                }
+                Ok(None) => {
+                    debug!(mint = %mint, "deployer lookup returned None, proceeding");
+                }
+                Err(_) => {
+                    debug!(mint = %mint, "deployer lookup timed out, proceeding");
+                }
+            }
+        }
+
         // Wallet balance guard: check actual USDC availability before entry.
         if !self.has_sufficient_balance(self.config.scout_buy_usd) {
             debug!(mint = %mint, "insufficient wallet balance — skipping scout");
@@ -4534,6 +5089,10 @@ impl EdgeStrategy {
                     // Track scout dump PnL
                     let dump_pnl = usd_received - scout_usd;
                     self.positions.add_realized_pnl(dump_pnl);
+                    // Track wallet performance for CopyTrade scout dumps
+                    if let SignalSource::CopyTrade { ref wallet, .. } = source {
+                        self.record_wallet_outcome(wallet, dump_pnl);
+                    }
                     info!(mint = %mint, usd_received = %usd_received, pnl = %dump_pnl, "scout dump on intel abort successful");
                 }
                 Err(e) => {
@@ -4566,6 +5125,9 @@ impl EdgeStrategy {
                     }
                 }
             }
+            // Record rejected mint to prevent re-buying from another signal source.
+            self.recently_rejected_mints
+                .insert(mint.clone(), chrono::Utc::now().timestamp());
             self.pending_entries.remove(&mint);
             return Ok(());
         }
@@ -4817,6 +5379,27 @@ impl EdgeStrategy {
         } else {
             // DUMP
             info!(mint = %mint, score = score, "scout rejected. DUMPING");
+
+            // Populate pre-filter caches to prevent future waste on similar tokens.
+            // 1. Add mint to recently rejected (prevents re-buy from other signal sources).
+            self.recently_rejected_mints
+                .insert(mint.clone(), chrono::Utc::now().timestamp());
+            // 2. If deployer is known, add/increment deployer blacklist.
+            if let Some(ref deployer) = intel_result.creator {
+                let now_ts = chrono::Utc::now().timestamp();
+                let entry = self
+                    .deployer_blacklist
+                    .entry(deployer.clone())
+                    .or_insert((0, now_ts));
+                entry.0 += 1;
+                entry.1 = now_ts;
+                debug!(
+                    deployer = %deployer,
+                    rejection_count = entry.0,
+                    "deployer blacklist updated after score-0 rejection"
+                );
+            }
+
             if token_amount_raw > 0 {
                 // Wait for on-chain settlement before dumping (5s to let tx propagate)
                 tokio::time::sleep(Duration::from_secs(5)).await;
@@ -4846,6 +5429,10 @@ impl EdgeStrategy {
                         // Track scout dump PnL
                         let dump_pnl = usd_received - total_invested_usd;
                         self.positions.add_realized_pnl(dump_pnl);
+                        // Track wallet performance for CopyTrade scout dumps
+                        if let SignalSource::CopyTrade { ref wallet, .. } = source {
+                            self.record_wallet_outcome(wallet, dump_pnl);
+                        }
                         info!(mint = %mint, usd_received = %usd_received, pnl = %dump_pnl, "scout dump successful");
                     }
                     Err(e) => {
@@ -4885,6 +5472,155 @@ impl EdgeStrategy {
         self.pending_entries.remove(&mint);
         Ok(())
     }
+
+    // ── Wallet performance tracking ──
+
+    /// Extract the copy-trade wallet address from a position's source_tag.
+    /// Returns None if the position didn't originate from a CopyTrade signal.
+    fn extract_copy_wallet(source_tag: &str) -> Option<String> {
+        // source_tag format: `CopyTrade { wallet: "abc123...", wallet_label: "..." }`
+        if !source_tag.starts_with("CopyTrade") {
+            return None;
+        }
+        let marker = "wallet: \"";
+        let start = source_tag.find(marker)? + marker.len();
+        let end = source_tag[start..].find('"')? + start;
+        Some(source_tag[start..end].to_string())
+    }
+
+    /// Check whether a wallet should be skipped based on its performance history.
+    fn should_skip_wallet(&self, wallet: &str) -> bool {
+        let Some(perf) = self.wallet_perf.get(wallet) else {
+            return false;
+        };
+        // Skip if 3+ entries and win rate < 20%
+        if perf.entries >= 3 && (perf.wins as f64 / perf.entries as f64) < 0.2 {
+            return true;
+        }
+        // Skip if net PnL is worse than -$5
+        if perf.total_pnl_usd < dec!(-5) {
+            return true;
+        }
+        false
+    }
+
+    /// Record an entry for a copy-trade wallet.
+    fn record_wallet_entry(&mut self, wallet: &str) {
+        let perf = self
+            .wallet_perf
+            .entry(wallet.to_string())
+            .or_default();
+        perf.entries += 1;
+        perf.last_entry = chrono::Utc::now().timestamp();
+    }
+
+    /// Record a trade outcome for a copy-trade wallet.
+    fn record_wallet_outcome(&mut self, wallet: &str, pnl: Decimal) {
+        let perf = self
+            .wallet_perf
+            .entry(wallet.to_string())
+            .or_default();
+        if pnl >= Decimal::ZERO {
+            perf.wins += 1;
+        } else {
+            perf.losses += 1;
+        }
+        perf.total_pnl_usd += pnl;
+    }
+
+    /// Persist wallet performance data to JSON.
+    fn save_wallet_perf(&self) {
+        let dir = std::path::Path::new(&self.config.data_dir);
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            warn!(error = %e, "failed to create dir for wallet_perf");
+            return;
+        }
+        let path = dir.join("wallet_perf.json");
+        match serde_json::to_string_pretty(&self.wallet_perf) {
+            Ok(json) => {
+                let tmp = path.with_extension("json.tmp");
+                if let Err(e) = std::fs::write(&tmp, &json) {
+                    warn!(error = %e, "failed to write wallet_perf.json.tmp");
+                    return;
+                }
+                if let Err(e) = std::fs::rename(&tmp, &path) {
+                    warn!(error = %e, "failed to rename wallet_perf.json.tmp");
+                }
+            }
+            Err(e) => warn!(error = %e, "failed to serialize wallet_perf"),
+        }
+    }
+
+    /// Load wallet performance data from JSON.
+    fn load_wallet_perf(&mut self) {
+        let path = std::path::Path::new(&self.config.data_dir).join("wallet_perf.json");
+        if !path.exists() {
+            return;
+        }
+        match std::fs::read_to_string(&path) {
+            Ok(data) => match serde_json::from_str(&data) {
+                Ok(perf) => {
+                    self.wallet_perf = perf;
+                    info!(
+                        wallets = self.wallet_perf.len(),
+                        "loaded wallet performance data"
+                    );
+                }
+                Err(e) => warn!(error = %e, "failed to parse wallet_perf.json"),
+            },
+            Err(e) => warn!(error = %e, "failed to read wallet_perf.json"),
+        }
+    }
+
+    /// Build a summary of wallet performance for the status snapshot.
+    /// Scan for newly-closed CopyTrade positions and record their outcomes.
+    /// Called at each persist point to catch exits from all code paths (hard stop,
+    /// stagnation, age-expired, trailing stop, trigger fills, etc.) without needing
+    /// hooks at every individual exit site.
+    fn flush_wallet_perf_for_closed_positions(&mut self) {
+        // Collect data first to avoid borrow conflict
+        let closed_data: Vec<(String, String, Decimal)> = self
+            .positions
+            .all_positions()
+            .iter()
+            .filter(|p| {
+                matches!(p.status, PositionStatus::Closed(_))
+                    && p.pnl_accumulated
+                    && !self.wallet_perf_recorded.contains(&p.id)
+            })
+            .filter_map(|p| {
+                let tag = p.source_tag.as_ref()?;
+                let wallet = Self::extract_copy_wallet(tag)?;
+                let total_exits: Decimal = p.partial_exits.iter().map(|e| e.usd_received).sum();
+                let pnl = total_exits - p.entry_amount_usd;
+                Some((p.id.clone(), wallet, pnl))
+            })
+            .collect();
+
+        for (pos_id, wallet, pnl) in closed_data {
+            self.record_wallet_outcome(&wallet, pnl);
+            self.wallet_perf_recorded.insert(pos_id);
+        }
+    }
+
+    fn wallet_perf_summary(&self) -> Vec<(String, u32, u32, u32, Decimal)> {
+        let mut entries: Vec<_> = self
+            .wallet_perf
+            .iter()
+            .filter(|(_, p)| p.entries > 0)
+            .map(|(wallet, p)| {
+                let short = if wallet.len() > 8 {
+                    format!("{}..{}", &wallet[..4], &wallet[wallet.len() - 4..])
+                } else {
+                    wallet.clone()
+                };
+                (short, p.entries, p.wins, p.losses, p.total_pnl_usd)
+            })
+            .collect();
+        // Sort by PnL ascending (worst first) so toxic wallets are visible
+        entries.sort_by(|a, b| a.4.cmp(&b.4));
+        entries
+    }
 }
 
 #[async_trait]
@@ -4907,6 +5643,9 @@ impl Strategy for EdgeStrategy {
 
         // Sync recently_closed from persisted state to prevent re-entry after restart
         self.recently_closed = self.positions.recently_closed().clone();
+
+        // Load wallet performance data for copy-trade wallet tracking
+        self.load_wallet_perf();
 
         // Reconcile trigger orders: detect orders that filled while we were offline
         if !self.config.paper_mode {

@@ -22,6 +22,8 @@ use crate::lp_strategy::LpStrategy;
 pub struct Orchestrator {
     config: AppConfig,
     strategy_choice: StrategyChoice,
+    /// Path to the TOML config file (for hot-reload support).
+    config_path: Option<std::path::PathBuf>,
 }
 
 impl Orchestrator {
@@ -29,7 +31,13 @@ impl Orchestrator {
         Self {
             config,
             strategy_choice,
+            config_path: None,
         }
+    }
+
+    /// Set the config file path to enable hot-reload in strategies that support it.
+    pub fn set_config_path(&mut self, path: std::path::PathBuf) {
+        self.config_path = Some(path);
     }
 
     /// Run the orchestrator: initialize services and start strategies.
@@ -544,6 +552,11 @@ impl Orchestrator {
 
         // Paper vs live: ONLY the executor and trigger differ.
         // All other deps (scanner, safety, streams, copy_trader) are identical.
+        let wallet_keypair_for_deps = if config.paper_mode {
+            None
+        } else {
+            Some(keypair.clone())
+        };
         let (executor, trigger): (
             Box<dyn flowpilot_edge::SwapExecutor>,
             Box<dyn flowpilot_edge::TriggerManager>,
@@ -582,8 +595,12 @@ impl Orchestrator {
             solana_tracker: st_client.clone(),
             curve_signal_rx,
             held_mints: Some(held_mints),
+            wallet_keypair: wallet_keypair_for_deps,
         };
-        let strategy = flowpilot_edge::EdgeStrategy::new(config, positions, deps);
+        let mut strategy = flowpilot_edge::EdgeStrategy::new(config, positions, deps);
+        if let Some(ref path) = self.config_path {
+            strategy.set_config_path(path.clone());
+        }
         Ok(Box::new(strategy))
     }
 

@@ -55,6 +55,44 @@ struct RpcResponse<T> {
     error: Option<serde_json::Value>,
 }
 
+/// Lightweight deployer lookup: returns just the creator wallet address.
+/// Uses 2 RPC calls (getSignaturesForAddress + getTransaction) — same as `check_creator`
+/// step 1 but skips the expensive history analysis. ~200-500ms over Helius.
+pub async fn lookup_deployer(rpc_url: &str, mint: &str, http: &reqwest::Client) -> Option<String> {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "getSignaturesForAddress",
+        "params": [mint, { "limit": 50 }]
+    });
+
+    let response = http.post(rpc_url).json(&body).send().await.ok()?;
+    let rpc_resp: RpcResponse<Vec<SignatureInfo>> = response.json().await.ok()?;
+    let sigs = rpc_resp.result.unwrap_or_default();
+    let creation_sig = &sigs.last()?.signature;
+
+    let tx_body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "getTransaction",
+        "params": [creation_sig, { "encoding": "jsonParsed", "maxSupportedTransactionVersion": 0 }]
+    });
+
+    let tx_response = http.post(rpc_url).json(&tx_body).send().await.ok()?;
+    let tx_json: serde_json::Value = tx_response.json().await.ok()?;
+
+    tx_json["result"]["transaction"]["message"]["accountKeys"]
+        .as_array()
+        .and_then(|keys| {
+            keys.first().and_then(|k| {
+                k["pubkey"]
+                    .as_str()
+                    .or_else(|| k.as_str())
+                    .map(|s| s.to_string())
+            })
+        })
+}
+
 /// Check the creator/deployer wallet for suspicious patterns.
 ///
 /// Uses `getSignaturesForAddress` to get recent transaction history.

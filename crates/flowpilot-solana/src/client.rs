@@ -257,6 +257,134 @@ impl SolanaClient {
     pub fn rpc_arc(&self) -> Arc<RpcClient> {
         self.rpc.clone()
     }
+
+    /// Close empty SPL token accounts to recover rent SOL.
+    ///
+    /// Queries all token accounts for the wallet, filters to those with 0 balance
+    /// (excluding the USDC ATA to avoid recreation costs), then builds and sends
+    /// close-account transactions in batches. Returns the number of accounts closed
+    /// and estimated SOL recovered (at ~0.00203928 SOL rent per ATA).
+    ///
+    /// Each close instruction is tiny, so we batch up to 20 per transaction to
+    /// minimize RPC calls.
+    pub async fn close_empty_token_accounts(
+        &self,
+        owner: &Pubkey,
+        keypair: &solana_sdk::signer::keypair::Keypair,
+        usdc_mint: &Pubkey,
+    ) -> Result<(u32, f64), FlowpilotError> {
+        use solana_sdk::message::Message;
+
+        // 1. Fetch all token accounts with mint + balance
+        let rpc = self.rpc.clone();
+        let owner_pk = *owner;
+        let token_program_id = spl_token::id();
+
+        let accounts_with_mint: Vec<(Pubkey, Pubkey, u64)> = retry_rpc(|| {
+            let rpc = rpc.clone();
+            async move {
+                let accounts = tokio::task::spawn_blocking(move || {
+                    rpc.get_token_accounts_by_owner(
+                        &owner_pk,
+                        TokenAccountsFilter::ProgramId(token_program_id),
+                    )
+                })
+                .await
+                .map_err(|e| FlowpilotError::SolanaRpc(format!("task join error: {e}")))?
+                .map_err(|e| FlowpilotError::SolanaRpc(e.to_string()))?;
+
+                let mut result = Vec::new();
+                for keyed_account in accounts {
+                    let ata_pubkey = Pubkey::from_str(&keyed_account.pubkey)
+                        .map_err(|e| FlowpilotError::SolanaRpc(format!("invalid pubkey: {e}")))?;
+                    let account: solana_sdk::account::Account =
+                        keyed_account.account.decode().ok_or_else(|| {
+                            FlowpilotError::SolanaRpc("failed to decode account".into())
+                        })?;
+                    let data = account.data;
+                    if data.len() >= 72 {
+                        let mint = Pubkey::try_from(&data[0..32]).map_err(|_| {
+                            FlowpilotError::SolanaRpc("invalid mint in token data".into())
+                        })?;
+                        let amount =
+                            u64::from_le_bytes(data[64..72].try_into().map_err(|_| {
+                                FlowpilotError::SolanaRpc("invalid token data".into())
+                            })?);
+                        result.push((ata_pubkey, mint, amount));
+                    }
+                }
+                Ok(result)
+            }
+        })
+        .await?;
+
+        // 2. Filter to empty, non-USDC accounts
+        let closeable: Vec<Pubkey> = accounts_with_mint
+            .into_iter()
+            .filter(|(_, mint, amount)| *amount == 0 && mint != usdc_mint)
+            .map(|(ata_pubkey, _, _)| ata_pubkey)
+            .collect();
+
+        if closeable.is_empty() {
+            return Ok((0, 0.0));
+        }
+
+        info!(
+            count = closeable.len(),
+            "found empty token accounts to close for rent recovery"
+        );
+
+        // 3. Build close instructions in batches of 20
+        const BATCH_SIZE: usize = 20;
+        let mut total_closed: u32 = 0;
+        // ATA rent is ~0.00203928 SOL (2_039_280 lamports)
+        const RENT_PER_ATA: f64 = 0.00203928;
+
+        for batch in closeable.chunks(BATCH_SIZE) {
+            let mut instructions = Vec::with_capacity(batch.len());
+            for ata in batch {
+                #[allow(deprecated)]
+                let ix = spl_token::instruction::close_account(
+                    &spl_token::id(),
+                    ata,
+                    owner, // destination: send recovered rent to wallet
+                    owner, // authority: wallet owns these ATAs
+                    &[],   // no multisig signers
+                )
+                .map_err(|e| {
+                    FlowpilotError::SolanaRpc(format!("failed to build close instruction: {e}"))
+                })?;
+                instructions.push(ix);
+            }
+
+            let blockhash = self.latest_blockhash().await?;
+            let message = Message::new(&instructions, Some(owner));
+            let mut tx = Transaction::new_unsigned(message);
+            tx.sign(&[keypair], blockhash);
+
+            match self.send_transaction(&tx).await {
+                Ok(sig) => {
+                    let batch_count = batch.len() as u32;
+                    total_closed += batch_count;
+                    info!(
+                        signature = %sig,
+                        closed = batch_count,
+                        "closed empty token accounts"
+                    );
+                }
+                Err(e) => {
+                    warn!(
+                        error = %e,
+                        batch_size = batch.len(),
+                        "failed to close empty token accounts batch, continuing"
+                    );
+                }
+            }
+        }
+
+        let sol_recovered = total_closed as f64 * RENT_PER_ATA;
+        Ok((total_closed, sol_recovered))
+    }
 }
 
 /// Retry an async RPC call with exponential backoff.
