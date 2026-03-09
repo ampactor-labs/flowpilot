@@ -284,8 +284,16 @@ impl EdgePositionManager {
 
         let current_floor = stop_order.target_price;
 
-        let dynamic_trail =
-            self.compute_dynamic_trail(pos.pnl_pct, pos.current_price, pos.highest_price, false);
+        let is_pumpfun = pos
+            .source_tag
+            .as_deref()
+            .is_some_and(|s| s == "PumpFunGraduated" || s == "BondingCurveEntry");
+        let dynamic_trail = self.compute_dynamic_trail(
+            pos.pnl_pct,
+            pos.current_price,
+            pos.highest_price,
+            is_pumpfun,
+        );
 
         let new_floor = pos.highest_price * (Decimal::ONE - dynamic_trail / dec!(100));
 
@@ -510,8 +518,7 @@ impl EdgePositionManager {
             }
             // Accumulate PnL into cumulative total (guard against double-count)
             if !pos.pnl_accumulated {
-                let exit_proceeds: Decimal =
-                    pos.partial_exits.iter().map(|e| e.usd_received).sum();
+                let exit_proceeds: Decimal = pos.partial_exits.iter().map(|e| e.usd_received).sum();
                 let pnl = exit_proceeds - pos.entry_amount_usd;
                 self.cumulative_realized_pnl += pnl;
                 pos.pnl_accumulated = true;
@@ -583,8 +590,7 @@ impl EdgePositionManager {
             if pos.pnl_accumulated {
                 self.cumulative_realized_pnl += usd_received;
             } else {
-                let exit_proceeds: Decimal =
-                    pos.partial_exits.iter().map(|e| e.usd_received).sum();
+                let exit_proceeds: Decimal = pos.partial_exits.iter().map(|e| e.usd_received).sum();
                 let pnl = exit_proceeds - pos.entry_amount_usd;
                 self.cumulative_realized_pnl += pnl;
                 pos.pnl_accumulated = true;
