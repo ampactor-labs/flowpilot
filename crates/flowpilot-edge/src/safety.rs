@@ -434,7 +434,7 @@ impl SafetyGate for EdgeSafetyGate {
         let age_ok = if is_high_conviction {
             true
         } else if let Some(age) = token_age_hours {
-            age >= self.config.min_token_age_hours as f64
+            age >= self.config.min_token_age_hours
         } else {
             true // unknown age — let other layers decide
         };
@@ -478,10 +478,8 @@ impl SafetyGate for EdgeSafetyGate {
 
         // Update cache — but NOT for high-conviction results that skipped RugCheck.
         // A subsequent scanner call for the same mint must run the full 4-layer gate.
-        if !is_high_conviction {
-            if let Ok(mut cache) = self.cache.lock() {
-                cache.insert(mint.to_string(), (result.clone(), now));
-            }
+        if !is_high_conviction && let Ok(mut cache) = self.cache.lock() {
+            cache.insert(mint.to_string(), (result.clone(), now));
         }
 
         Ok(result)

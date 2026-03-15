@@ -1426,6 +1426,45 @@ pub struct EdgeConfig {
     pub dump_pattern_window_secs: u64,
 }
 
+impl EdgeConfig {
+    /// Compute optimal position sizing based on available budget.
+    /// Returns (target_position_usd, max_positions).
+    ///
+    /// Scaling tiers:
+    /// - <$100: target = min_position_usd ($5), slots = budget / target
+    /// - $100-$500: target = $10, slots = budget / target
+    /// - $500-$2000: target = $20, slots = budget / target
+    /// - $2000+: target = $50, slots = budget / target
+    ///
+    /// Slots are clamped to \[min_positions, max_positions_cap\].
+    /// Deploy reserve is subtracted before calculating slots.
+    pub fn auto_scale_positions(&self, budget_usd: Decimal) -> (Decimal, usize) {
+        use rust_decimal::prelude::ToPrimitive;
+        use rust_decimal_macros::dec;
+
+        let target = if budget_usd < dec!(100) {
+            self.min_position_usd
+        } else if budget_usd < dec!(500) {
+            dec!(10)
+        } else if budget_usd < dec!(2000) {
+            dec!(20)
+        } else {
+            dec!(50)
+        };
+
+        let reserve = budget_usd * self.deploy_reserve_pct / dec!(100);
+        let deployable = (budget_usd - reserve).max(Decimal::ZERO);
+        let raw_slots = if target > Decimal::ZERO {
+            (deployable / target).to_u64().unwrap_or(1) as usize
+        } else {
+            1
+        };
+        let slots = raw_slots.clamp(self.min_positions, self.max_positions_cap);
+
+        (target, slots)
+    }
+}
+
 fn default_edge_scan_interval() -> u64 {
     60
 }

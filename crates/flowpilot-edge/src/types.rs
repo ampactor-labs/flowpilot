@@ -125,6 +125,19 @@ fn default_nine() -> u8 {
     9
 }
 
+/// Detect Token2022 tokens. Pump.fun's create_v2 uses Token2022 program.
+/// These tokens have mints ending in "pump" from the bonding curve.
+/// Token2022 tokens MUST NOT use Jupiter Trigger orders (escrow incompatibility).
+pub fn is_token2022(mint: &str) -> bool {
+    mint.ends_with("pump")
+}
+
+/// Detect token decimals from mint address.
+/// Pump.fun tokens (Token2022) use 6 decimals; standard SPL tokens use 9.
+pub fn detect_token_decimals(mint: &str) -> u8 {
+    if is_token2022(mint) { 6 } else { 9 }
+}
+
 pub use flowpilot_solana::swap::{SwapOrder, SwapResult};
 
 /// Result of a bonding curve swap via PumpPortal trade-local API.
@@ -360,11 +373,30 @@ pub enum EdgeCommand {
     Reset,
 }
 
+/// Summary of a single open position for the Telegram status command.
+#[derive(Debug, Clone)]
+pub struct PositionSummary {
+    /// Token symbol.
+    pub symbol: String,
+    /// USD invested at entry.
+    pub entry_usd: Decimal,
+    /// Current PnL percentage.
+    pub pnl_pct: Decimal,
+    /// When the position was opened (Unix timestamp).
+    pub opened_at: i64,
+    /// Signal source tag (e.g. "PumpFunGraduated", "CopyTrade:WalletXYZ").
+    pub source_tag: String,
+    /// Highest price seen since entry.
+    pub highest_price: Decimal,
+    /// Current price.
+    pub current_price: Decimal,
+}
+
 /// Snapshot of edge strategy state for Telegram status responses.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 pub struct EdgeStatusSnapshot {
-    /// Open position summaries: (symbol, entry_usd, current_pnl_pct).
-    pub positions: Vec<(String, Decimal, Decimal)>,
+    /// Open position summaries.
+    pub positions: Vec<PositionSummary>,
     /// Total realized PnL.
     pub realized_pnl: Decimal,
     /// Effective budget.
@@ -378,7 +410,6 @@ pub struct EdgeStatusSnapshot {
     /// Win rate (0.0 - 1.0).
     pub win_rate: f64,
     /// Copy-trade wallet performance summaries: (wallet_short, entries, wins, losses, pnl).
-    #[serde(default)]
     pub wallet_perf: Vec<(String, u32, u32, u32, Decimal)>,
 }
 

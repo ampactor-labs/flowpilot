@@ -18,7 +18,7 @@ use serde::Deserialize;
 
 use crate::config::EdgeConfig;
 use crate::scoring;
-use crate::types::{EdgeCandidate, SignalSource, TokenScanner};
+use crate::types::{EdgeCandidate, SignalSource, TokenScanner, detect_token_decimals};
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -396,7 +396,7 @@ impl EdgeScanner {
                     source: SignalSource::DexScreenerBoosted,
                     signal_score: 0.0,
                     discovered_at: now,
-                    decimals: if base.address.ends_with("pump") { 6 } else { 9 },
+                    decimals: detect_token_decimals(&base.address),
                     buy_pressure_1h: None, // DexScreener doesn't provide buy/sell split
                     creation_timestamp: None,
                 });
@@ -518,7 +518,7 @@ impl EdgeScanner {
                     source: SignalSource::DexScreenerNewListing,
                     signal_score: 0.0,
                     discovered_at: now,
-                    decimals: if base.address.ends_with("pump") { 6 } else { 9 },
+                    decimals: detect_token_decimals(&base.address),
                     buy_pressure_1h: None,
                     creation_timestamp: None,
                 });
@@ -611,7 +611,7 @@ impl EdgeScanner {
                     source: source.clone(),
                     signal_score: 0.0,
                     discovered_at: now,
-                    decimals: if base.address.ends_with("pump") { 6 } else { 9 },
+                    decimals: detect_token_decimals(&base.address),
                     buy_pressure_1h: None,
                     creation_timestamp: None,
                 });

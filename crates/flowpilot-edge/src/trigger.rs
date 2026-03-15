@@ -26,6 +26,7 @@ use tracing::{debug, info, warn};
 use crate::config::EdgeConfig;
 use crate::types::{
     ExitTier, OrderSide, Position, TriggerManager, TriggerOrder, TriggerOrderStatus, USDC_MINT,
+    detect_token_decimals,
 };
 
 const MAX_RETRIES: u32 = 3;
@@ -685,7 +686,7 @@ impl TriggerManager for EdgeTriggerManager {
                 // price = (USDC lamports / 10^6) / (token lamports / 10^decimals)
                 //       = (taking / amount) * 10^decimals / 10^6
                 // Detect token decimals via pump.fun address heuristic.
-                let token_decimals: u32 = if o.input_mint.ends_with("pump") { 6 } else { 9 };
+                let token_decimals: u32 = detect_token_decimals(&o.input_mint) as u32;
                 let target_price = if amount > 0 {
                     let raw_ratio = Decimal::from(taking) / Decimal::from(amount);
                     // Scale: multiply by 10^(decimals - 6). For 6-decimal tokens this is 1x.

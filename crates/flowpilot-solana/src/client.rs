@@ -9,12 +9,16 @@ use solana_sdk::transaction::Transaction;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use flowpilot_core::config::SolanaConfig;
 
 const MAX_RETRIES: u32 = 3;
 const BASE_DELAY_MS: u64 = 500;
+
+/// Token2022 program ID — used by pump.fun `create_v2` tokens.
+pub const TOKEN_2022_PROGRAM_ID: Pubkey =
+    solana_sdk::pubkey!("TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb");
 
 /// On-chain transaction status information.
 #[derive(Debug, Clone)]
@@ -70,22 +74,35 @@ impl SolanaClient {
     }
 
     /// Get SPL token balance for a specific mint (returns raw token units).
+    ///
+    /// Tries the standard SPL Token ATA first. If the account is not found,
+    /// retries with the Token2022 ATA (used by pump.fun `create_v2` tokens).
     pub async fn token_balance(
         &self,
         owner: &Pubkey,
         mint: &Pubkey,
     ) -> Result<u64, FlowpilotError> {
-        let ata = spl_associated_token_account::get_associated_token_address(owner, mint);
+        let standard_ata = spl_associated_token_account::get_associated_token_address(owner, mint);
+
+        let token2022_ata =
+            spl_associated_token_account::get_associated_token_address_with_program_id(
+                owner,
+                mint,
+                &TOKEN_2022_PROGRAM_ID,
+            );
+
         let rpc = self.rpc.clone();
 
-        retry_rpc(|| {
+        // Try standard ATA first, fall back to Token2022 ATA.
+        let result: Result<u64, FlowpilotError> = retry_rpc(|| {
             let rpc = rpc.clone();
             async move {
-                let balance =
-                    tokio::task::spawn_blocking(move || rpc.get_token_account_balance(&ata))
-                        .await
-                        .map_err(|e| FlowpilotError::SolanaRpc(format!("task join error: {e}")))?
-                        .map_err(|e| FlowpilotError::SolanaRpc(e.to_string()))?;
+                let balance = tokio::task::spawn_blocking(move || {
+                    rpc.get_token_account_balance(&standard_ata)
+                })
+                .await
+                .map_err(|e| FlowpilotError::SolanaRpc(format!("task join error: {e}")))?
+                .map_err(|e| FlowpilotError::SolanaRpc(e.to_string()))?;
 
                 balance
                     .amount
@@ -93,10 +110,42 @@ impl SolanaClient {
                     .map_err(|e| FlowpilotError::SolanaRpc(format!("invalid balance: {e}")))
             }
         })
-        .await
+        .await;
+
+        match result {
+            Ok(bal) => Ok(bal),
+            Err(ref e) if e.to_string().contains("could not find account") => {
+                debug!(
+                    mint = %mint,
+                    "standard ATA not found, trying Token2022 ATA"
+                );
+                let rpc = self.rpc.clone();
+                retry_rpc(|| {
+                    let rpc = rpc.clone();
+                    async move {
+                        let balance = tokio::task::spawn_blocking(move || {
+                            rpc.get_token_account_balance(&token2022_ata)
+                        })
+                        .await
+                        .map_err(|e| FlowpilotError::SolanaRpc(format!("task join error: {e}")))?
+                        .map_err(|e| FlowpilotError::SolanaRpc(e.to_string()))?;
+
+                        balance
+                            .amount
+                            .parse::<u64>()
+                            .map_err(|e| FlowpilotError::SolanaRpc(format!("invalid balance: {e}")))
+                    }
+                })
+                .await
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Get all SPL token accounts for a wallet.
+    ///
+    /// Queries both the standard SPL Token program and Token2022 program
+    /// to capture all token accounts including pump.fun `create_v2` tokens.
     pub async fn token_accounts(
         &self,
         owner: &Pubkey,
@@ -105,7 +154,7 @@ impl SolanaClient {
         let owner = *owner;
         let token_program_id = spl_token::id();
 
-        retry_rpc(|| {
+        let mut result = retry_rpc(|| {
             let rpc = rpc.clone();
             async move {
                 let accounts = tokio::task::spawn_blocking(move || {
@@ -118,27 +167,44 @@ impl SolanaClient {
                 .map_err(|e| FlowpilotError::SolanaRpc(format!("task join error: {e}")))?
                 .map_err(|e| FlowpilotError::SolanaRpc(e.to_string()))?;
 
-                let mut result = Vec::new();
-                for keyed_account in accounts {
-                    let pubkey = Pubkey::from_str(&keyed_account.pubkey)
-                        .map_err(|e| FlowpilotError::SolanaRpc(format!("invalid pubkey: {e}")))?;
-                    let account: solana_sdk::account::Account =
-                        keyed_account.account.decode().ok_or_else(|| {
-                            FlowpilotError::SolanaRpc("failed to decode account".into())
-                        })?;
-                    let data = account.data;
-                    if data.len() >= 72 {
-                        let amount =
-                            u64::from_le_bytes(data[64..72].try_into().map_err(|_| {
-                                FlowpilotError::SolanaRpc("invalid token data".into())
-                            })?);
-                        result.push((pubkey, amount));
-                    }
-                }
-                Ok(result)
+                parse_token_accounts(accounts)
             }
         })
-        .await
+        .await?;
+
+        // Also query Token2022 accounts.
+        let rpc = self.rpc.clone();
+        let token2022_result: Result<Vec<(Pubkey, u64)>, FlowpilotError> = retry_rpc(|| {
+            let rpc = rpc.clone();
+            async move {
+                let accounts = tokio::task::spawn_blocking(move || {
+                    rpc.get_token_accounts_by_owner(
+                        &owner,
+                        TokenAccountsFilter::ProgramId(TOKEN_2022_PROGRAM_ID),
+                    )
+                })
+                .await
+                .map_err(|e| FlowpilotError::SolanaRpc(format!("task join error: {e}")))?
+                .map_err(|e| FlowpilotError::SolanaRpc(e.to_string()))?;
+
+                parse_token_accounts(accounts)
+            }
+        })
+        .await;
+
+        match token2022_result {
+            Ok(t22_accounts) => {
+                if !t22_accounts.is_empty() {
+                    debug!(count = t22_accounts.len(), "found Token2022 accounts");
+                }
+                result.extend(t22_accounts);
+            }
+            Err(e) => {
+                warn!(error = %e, "failed to query Token2022 accounts, continuing with standard only");
+            }
+        }
+
+        Ok(result)
     }
 
     /// Send a signed transaction.
@@ -260,10 +326,11 @@ impl SolanaClient {
 
     /// Close empty SPL token accounts to recover rent SOL.
     ///
-    /// Queries all token accounts for the wallet, filters to those with 0 balance
-    /// (excluding the USDC ATA to avoid recreation costs), then builds and sends
-    /// close-account transactions in batches. Returns the number of accounts closed
-    /// and estimated SOL recovered (at ~0.00203928 SOL rent per ATA).
+    /// Queries both the standard SPL Token program and Token2022 program for
+    /// token accounts, filters to those with 0 balance (excluding the USDC ATA
+    /// to avoid recreation costs), then builds and sends close-account
+    /// transactions in batches. Returns the number of accounts closed and
+    /// estimated SOL recovered (at ~0.00203928 SOL rent per ATA).
     ///
     /// Each close instruction is tiny, so we batch up to 20 per transaction to
     /// minimize RPC calls.
@@ -275,12 +342,14 @@ impl SolanaClient {
     ) -> Result<(u32, f64), FlowpilotError> {
         use solana_sdk::message::Message;
 
-        // 1. Fetch all token accounts with mint + balance
+        // 1. Fetch all token accounts with mint + balance + owning program
+        let mut all_accounts: Vec<(Pubkey, Pubkey, u64, Pubkey)> = Vec::new();
+
+        // Query standard SPL Token accounts
         let rpc = self.rpc.clone();
         let owner_pk = *owner;
         let token_program_id = spl_token::id();
-
-        let accounts_with_mint: Vec<(Pubkey, Pubkey, u64)> = retry_rpc(|| {
+        let standard_accounts = retry_rpc(|| {
             let rpc = rpc.clone();
             async move {
                 let accounts = tokio::task::spawn_blocking(move || {
@@ -293,36 +362,54 @@ impl SolanaClient {
                 .map_err(|e| FlowpilotError::SolanaRpc(format!("task join error: {e}")))?
                 .map_err(|e| FlowpilotError::SolanaRpc(e.to_string()))?;
 
-                let mut result = Vec::new();
-                for keyed_account in accounts {
-                    let ata_pubkey = Pubkey::from_str(&keyed_account.pubkey)
-                        .map_err(|e| FlowpilotError::SolanaRpc(format!("invalid pubkey: {e}")))?;
-                    let account: solana_sdk::account::Account =
-                        keyed_account.account.decode().ok_or_else(|| {
-                            FlowpilotError::SolanaRpc("failed to decode account".into())
-                        })?;
-                    let data = account.data;
-                    if data.len() >= 72 {
-                        let mint = Pubkey::try_from(&data[0..32]).map_err(|_| {
-                            FlowpilotError::SolanaRpc("invalid mint in token data".into())
-                        })?;
-                        let amount =
-                            u64::from_le_bytes(data[64..72].try_into().map_err(|_| {
-                                FlowpilotError::SolanaRpc("invalid token data".into())
-                            })?);
-                        result.push((ata_pubkey, mint, amount));
-                    }
-                }
-                Ok(result)
+                parse_token_accounts_with_mint(accounts)
             }
         })
         .await?;
+        all_accounts.extend(
+            standard_accounts
+                .into_iter()
+                .map(|(ata, mint, amount)| (ata, mint, amount, spl_token::id())),
+        );
 
-        // 2. Filter to empty, non-USDC accounts
-        let closeable: Vec<Pubkey> = accounts_with_mint
+        // Query Token2022 accounts
+        let rpc = self.rpc.clone();
+        let t22_result: Result<Vec<(Pubkey, Pubkey, u64)>, FlowpilotError> = retry_rpc(|| {
+            let rpc = rpc.clone();
+            async move {
+                let accounts = tokio::task::spawn_blocking(move || {
+                    rpc.get_token_accounts_by_owner(
+                        &owner_pk,
+                        TokenAccountsFilter::ProgramId(TOKEN_2022_PROGRAM_ID),
+                    )
+                })
+                .await
+                .map_err(|e| FlowpilotError::SolanaRpc(format!("task join error: {e}")))?
+                .map_err(|e| FlowpilotError::SolanaRpc(e.to_string()))?;
+
+                parse_token_accounts_with_mint(accounts)
+            }
+        })
+        .await;
+
+        match t22_result {
+            Ok(t22_accounts) => {
+                all_accounts.extend(
+                    t22_accounts
+                        .into_iter()
+                        .map(|(ata, mint, amount)| (ata, mint, amount, TOKEN_2022_PROGRAM_ID)),
+                );
+            }
+            Err(e) => {
+                warn!(error = %e, "failed to query Token2022 accounts for close, continuing");
+            }
+        }
+
+        // 2. Filter to empty, non-USDC accounts (keep program ID for close instruction)
+        let closeable: Vec<(Pubkey, Pubkey)> = all_accounts
             .into_iter()
-            .filter(|(_, mint, amount)| *amount == 0 && mint != usdc_mint)
-            .map(|(ata_pubkey, _, _)| ata_pubkey)
+            .filter(|(_, mint, amount, _)| *amount == 0 && mint != usdc_mint)
+            .map(|(ata_pubkey, _, _, program_id)| (ata_pubkey, program_id))
             .collect();
 
         if closeable.is_empty() {
@@ -342,18 +429,8 @@ impl SolanaClient {
 
         for batch in closeable.chunks(BATCH_SIZE) {
             let mut instructions = Vec::with_capacity(batch.len());
-            for ata in batch {
-                #[allow(deprecated)]
-                let ix = spl_token::instruction::close_account(
-                    &spl_token::id(),
-                    ata,
-                    owner, // destination: send recovered rent to wallet
-                    owner, // authority: wallet owns these ATAs
-                    &[],   // no multisig signers
-                )
-                .map_err(|e| {
-                    FlowpilotError::SolanaRpc(format!("failed to build close instruction: {e}"))
-                })?;
+            for (ata, program_id) in batch {
+                let ix = build_close_account_instruction(program_id, ata, owner, owner);
                 instructions.push(ix);
             }
 
@@ -384,6 +461,82 @@ impl SolanaClient {
 
         let sol_recovered = total_closed as f64 * RENT_PER_ATA;
         Ok((total_closed, sol_recovered))
+    }
+}
+
+/// Parse token accounts from RPC response into (pubkey, amount) pairs.
+fn parse_token_accounts(
+    accounts: Vec<solana_client::rpc_response::RpcKeyedAccount>,
+) -> Result<Vec<(Pubkey, u64)>, FlowpilotError> {
+    let mut result = Vec::new();
+    for keyed_account in accounts {
+        let pubkey = Pubkey::from_str(&keyed_account.pubkey)
+            .map_err(|e| FlowpilotError::SolanaRpc(format!("invalid pubkey: {e}")))?;
+        let account: solana_sdk::account::Account = keyed_account
+            .account
+            .decode()
+            .ok_or_else(|| FlowpilotError::SolanaRpc("failed to decode account".into()))?;
+        let data = account.data;
+        if data.len() >= 72 {
+            let amount = u64::from_le_bytes(
+                data[64..72]
+                    .try_into()
+                    .map_err(|_| FlowpilotError::SolanaRpc("invalid token data".into()))?,
+            );
+            result.push((pubkey, amount));
+        }
+    }
+    Ok(result)
+}
+
+/// Parse token accounts from RPC response into (ata_pubkey, mint, amount) tuples.
+/// Extracts the mint from the first 32 bytes of account data.
+fn parse_token_accounts_with_mint(
+    accounts: Vec<solana_client::rpc_response::RpcKeyedAccount>,
+) -> Result<Vec<(Pubkey, Pubkey, u64)>, FlowpilotError> {
+    let mut result = Vec::new();
+    for keyed_account in accounts {
+        let ata_pubkey = Pubkey::from_str(&keyed_account.pubkey)
+            .map_err(|e| FlowpilotError::SolanaRpc(format!("invalid pubkey: {e}")))?;
+        let account: solana_sdk::account::Account = keyed_account
+            .account
+            .decode()
+            .ok_or_else(|| FlowpilotError::SolanaRpc("failed to decode account".into()))?;
+        let data = account.data;
+        if data.len() >= 72 {
+            let mint = Pubkey::try_from(&data[0..32])
+                .map_err(|_| FlowpilotError::SolanaRpc("invalid mint in token data".into()))?;
+            let amount = u64::from_le_bytes(
+                data[64..72]
+                    .try_into()
+                    .map_err(|_| FlowpilotError::SolanaRpc("invalid token data".into()))?,
+            );
+            result.push((ata_pubkey, mint, amount));
+        }
+    }
+    Ok(result)
+}
+
+/// Build a close-account instruction for any token program (SPL Token or Token2022).
+///
+/// The CloseAccount instruction layout is identical for both programs:
+/// single byte `0x09` (CloseAccount discriminator). Only the `program_id` differs.
+fn build_close_account_instruction(
+    token_program_id: &Pubkey,
+    account: &Pubkey,
+    destination: &Pubkey,
+    authority: &Pubkey,
+) -> solana_sdk::instruction::Instruction {
+    use solana_sdk::instruction::{AccountMeta, Instruction};
+
+    Instruction {
+        program_id: *token_program_id,
+        accounts: vec![
+            AccountMeta::new(*account, false),
+            AccountMeta::new(*destination, false),
+            AccountMeta::new_readonly(*authority, true),
+        ],
+        data: vec![9], // CloseAccount instruction discriminator
     }
 }
 

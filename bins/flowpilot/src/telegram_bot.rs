@@ -388,21 +388,37 @@ fn format_edge_status(snap: &EdgeStatusSnapshot) -> String {
         lines.push("No open positions.".to_string());
     } else {
         lines.push(format!("\nOpen Positions ({}):", snap.positions.len()));
-        for (symbol, entry_usd, pnl_pct) in &snap.positions {
-            let emoji = if *pnl_pct >= Decimal::ZERO { "+" } else { "" };
+        for p in &snap.positions {
+            let pnl_sign = if p.pnl_pct >= Decimal::ZERO { "+" } else { "" };
+            let held_secs = chrono::Utc::now().timestamp() - p.opened_at;
+            let held = if held_secs >= 3600 {
+                format!("{}h{}m", held_secs / 3600, (held_secs % 3600) / 60)
+            } else {
+                format!("{}m", held_secs / 60)
+            };
+            // Show source tag shortened: "CopyTrade:WalletXYZ" -> "copy" etc.
+            let source_short = if p.source_tag.starts_with("CopyTrade") {
+                "copy"
+            } else if p.source_tag == "PumpFunGraduated" {
+                "grad"
+            } else if p.source_tag == "BondingCurveEntry" {
+                "curve"
+            } else {
+                "scan"
+            };
             lines.push(format!(
-                "  {} ${} ({}{}%)",
-                symbol,
-                entry_usd.round_dp(2),
-                emoji,
-                pnl_pct.round_dp(1),
+                "  {} ${:.2} | {}{:.1}% | {source_short} | {held}",
+                p.symbol, p.entry_usd, pnl_sign, p.pnl_pct,
             ));
         }
     }
 
     // Wallet performance section (only if any wallets have stats)
     if !snap.wallet_perf.is_empty() {
-        lines.push(format!("\nWallet Performance ({}):", snap.wallet_perf.len()));
+        lines.push(format!(
+            "\nWallet Performance ({}):",
+            snap.wallet_perf.len()
+        ));
         for (wallet_short, entries, wins, losses, pnl) in &snap.wallet_perf {
             let win_pct = if *entries > 0 {
                 (*wins as f64 / *entries as f64) * 100.0
@@ -410,23 +426,14 @@ fn format_edge_status(snap: &EdgeStatusSnapshot) -> String {
                 0.0
             };
             let pnl_sign = if *pnl >= Decimal::ZERO { "+" } else { "" };
-            let skip_tag = if *entries >= 3 && win_pct < 20.0 {
-                " [SKIP]"
-            } else if *pnl < Decimal::new(-5, 0) {
+            let skip_tag = if (*entries >= 3 && win_pct < 20.0) || *pnl < Decimal::new(-5, 0) {
                 " [SKIP]"
             } else {
                 ""
             };
             lines.push(format!(
                 "  {} {}/{}/{} {:.0}% {}{:.2}{}",
-                wallet_short,
-                entries,
-                wins,
-                losses,
-                win_pct,
-                pnl_sign,
-                pnl,
-                skip_tag,
+                wallet_short, entries, wins, losses, win_pct, pnl_sign, pnl, skip_tag,
             ));
         }
     }

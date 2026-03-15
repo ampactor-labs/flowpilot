@@ -41,13 +41,20 @@ pub struct EdgePositionManager {
     /// Live wallet budget: wallet_usdc + total_invested. Updated every slow tick.
     /// None = not yet queried (paper mode or first tick).
     wallet_budget: Option<Decimal>,
+    /// Auto-scaled target position size (from `EdgeConfig::auto_scale_positions`).
+    effective_target_usd: Decimal,
+    /// Auto-scaled max positions (from `EdgeConfig::auto_scale_positions`).
+    effective_max_positions: usize,
 }
 
 impl EdgePositionManager {
     /// Create a new position manager.
     pub fn new(config: EdgeConfig) -> Self {
+        let (target, slots) = config.auto_scale_positions(config.seed_budget_usd);
         Self {
             positions: Vec::new(),
+            effective_target_usd: target,
+            effective_max_positions: slots,
             config,
             cumulative_realized_pnl: Decimal::ZERO,
             recently_closed: HashMap::new(),
@@ -71,7 +78,7 @@ impl EdgePositionManager {
     }
 
     /// Reconcile budget from actual wallet balance. Sets wallet_budget as ground truth.
-    /// Also caps seed_budget_usd for backward compatibility.
+    /// Also caps seed_budget_usd for backward compatibility and re-runs auto-scaling.
     pub fn reconcile_seed_budget(&mut self, actual_usdc: Decimal) {
         let invested = self.total_invested();
         let wallet_budget = actual_usdc + invested;
@@ -89,6 +96,17 @@ impl EdgePositionManager {
                 "budget reconciled: wallet has less USDC than configured seed"
             );
         }
+
+        // Re-run auto-scaling with actual wallet budget
+        let (effective_target, effective_slots) = self.config.auto_scale_positions(wallet_budget);
+        self.effective_target_usd = effective_target;
+        self.effective_max_positions = effective_slots;
+        info!(
+            budget = %wallet_budget,
+            target_position = %effective_target,
+            max_slots = effective_slots,
+            "auto-scaled position sizing"
+        );
     }
 
     /// Reconcile tracked positions against actual on-chain token balances.
@@ -106,6 +124,17 @@ impl EdgePositionManager {
             }
             if let Some(&onchain_balance) = balances.get(&pos.mint) {
                 if onchain_balance == 0 {
+                    // Don't phantom-close positions < 2 min old — ATA may not have
+                    // propagated to RPC yet, especially for fresh pump.fun tokens.
+                    let age_secs = chrono::Utc::now().timestamp() - pos.opened_at;
+                    if age_secs < 120 {
+                        debug!(
+                            symbol = %pos.symbol,
+                            age_secs,
+                            "skipping phantom close — position too young, ATA may be propagating"
+                        );
+                        continue;
+                    }
                     warn!(
                         symbol = %pos.symbol,
                         mint = %pos.mint,
@@ -220,14 +249,16 @@ impl EdgePositionManager {
 
     /// Compute the dynamic trailing stop percentage for a position.
     ///
-    /// Velocity override: if price dropped >5% from highest, tighten to 3%
-    /// regardless of PnL tier (rapid decline = protect capital).
+    /// For pump.fun tokens: time-decay trail (wider early, tightens with age).
+    /// For standard tokens: PnL-tiered trail.
+    /// Velocity override: if price dropped >8% from highest in profit, tighten aggressively.
     fn compute_dynamic_trail(
         &self,
         pnl_pct: Decimal,
         current_price: Decimal,
         highest_price: Decimal,
         is_pumpfun: bool,
+        opened_at: i64,
     ) -> Decimal {
         // Velocity override: sharp reversal from peak.
         // Only tighten to 3% when already in solid profit (>50% PnL).
@@ -246,6 +277,22 @@ impl EdgePositionManager {
             }
         }
 
+        // Pump.fun tokens: time-decay trailing stop.
+        // Wider early (post-graduation volatility), tightens as momentum settles.
+        if is_pumpfun {
+            let age_secs = chrono::Utc::now().timestamp() - opened_at;
+            let age_mins = age_secs / 60;
+            return if age_mins < 2 {
+                dec!(25) // 0-2 min: absorb post-graduation volatility
+            } else if age_mins < 5 {
+                dec!(18) // 2-5 min: volatility settling
+            } else if age_mins < 10 {
+                dec!(12) // 5-10 min: momentum established or dying
+            } else {
+                dec!(8) // 10+ min: protect gains aggressively
+            };
+        }
+
         if pnl_pct > dec!(100) {
             dec!(3)
         } else if pnl_pct > dec!(50) {
@@ -254,8 +301,6 @@ impl EdgePositionManager {
             dec!(5)
         } else if pnl_pct > Decimal::ZERO {
             dec!(12)
-        } else if is_pumpfun {
-            self.config.pumpfun_trailing_stop_pct
         } else {
             dec!(15)
         }
@@ -293,9 +338,16 @@ impl EdgePositionManager {
             pos.current_price,
             pos.highest_price,
             is_pumpfun,
+            pos.opened_at,
         );
 
-        let new_floor = pos.highest_price * (Decimal::ONE - dynamic_trail / dec!(100));
+        let mut new_floor = pos.highest_price * (Decimal::ONE - dynamic_trail / dec!(100));
+
+        // Profit lock: once a position hits +20%, never let it become a loser.
+        // Hard floor at entry price (breakeven) after crossing the threshold.
+        if pos.pnl_pct > dec!(20) && pos.entry_price > Decimal::ZERO {
+            new_floor = new_floor.max(pos.entry_price);
+        }
 
         // Only update if new floor is higher than current floor
         if new_floor > current_floor {
@@ -351,9 +403,16 @@ impl EdgePositionManager {
             pos.current_price,
             pos.highest_price,
             is_pumpfun,
+            pos.opened_at,
         );
 
-        let floor = pos.highest_price * (Decimal::ONE - dynamic_trail / dec!(100));
+        let mut floor = pos.highest_price * (Decimal::ONE - dynamic_trail / dec!(100));
+
+        // Profit lock: once +20%, hard floor at entry price (breakeven).
+        if pos.pnl_pct > dec!(20) && pos.entry_price > Decimal::ZERO {
+            floor = floor.max(pos.entry_price);
+        }
+
         pos.current_price < floor
     }
 
@@ -531,14 +590,13 @@ impl EdgePositionManager {
     /// Used when an on-chain cancel succeeds but replacement placement fails,
     /// so the software trailing stop fallback can activate.
     pub fn mark_trigger_order_cancelled(&mut self, position_id: &str, order_id: &str) {
-        if let Some(pos) = self.positions.iter_mut().find(|p| p.id == position_id) {
-            if let Some(order) = pos
+        if let Some(pos) = self.positions.iter_mut().find(|p| p.id == position_id)
+            && let Some(order) = pos
                 .trigger_orders
                 .iter_mut()
                 .find(|o| o.order_id == order_id)
-            {
-                order.status = TriggerOrderStatus::Cancelled;
-            }
+        {
+            order.status = TriggerOrderStatus::Cancelled;
         }
     }
 
@@ -795,9 +853,13 @@ impl EdgePositionManager {
     }
 
     /// Dynamic max positions: deployable budget / target per position.
-    /// Auto-scales with wallet balance — more capital = more slots.
+    ///
+    /// When `target_position_usd > 0` in config (explicit dynamic sizing), uses config
+    /// target with budget-based slot calculation. When zero, uses auto-scaled effective
+    /// values from `auto_scale_positions()`. Falls back to legacy `max_positions`.
     pub fn dynamic_max_positions(&self) -> usize {
         if self.config.target_position_usd > Decimal::ZERO {
+            // Explicit target in config — use budget-based calculation with config value
             let budget = self.effective_budget();
             let reserve = budget * self.config.deploy_reserve_pct / dec!(100);
             let deployable = (budget - reserve).max(Decimal::ZERO);
@@ -807,14 +869,23 @@ impl EdgePositionManager {
             )
             .unwrap_or(0.0) as usize;
             raw.clamp(self.config.min_positions, self.config.max_positions_cap)
+        } else if self.effective_target_usd > Decimal::ZERO {
+            // No explicit target — auto-scale provides sizing, capped at legacy max
+            self.effective_max_positions.min(self.config.max_positions)
         } else {
             self.config.max_positions
         }
     }
 
-    /// Target position USD — now directly from config (wallet-anchored budget handles scaling).
+    /// Target position USD — config value when explicitly set, otherwise auto-scaled.
     fn target_position_usd_scaled(&self) -> Decimal {
-        self.config.target_position_usd
+        if self.config.target_position_usd > Decimal::ZERO {
+            self.config.target_position_usd
+        } else if self.effective_target_usd > Decimal::ZERO {
+            self.effective_target_usd.min(self.config.max_position_usd)
+        } else {
+            self.config.target_position_usd
+        }
     }
 
     /// Dynamic copy trade amount: max of config floor or 75% of scaled target position.
@@ -920,7 +991,13 @@ impl EdgePositionManager {
     ///
     /// Thresholds account for TP price appreciation: the smallest sell fraction
     /// at TP1 (+50%) must still exceed `min_exit_order_usd`.
-    pub fn exit_mode(&self, position_size: Decimal) -> &'static str {
+    pub fn exit_mode(&self, position_size: Decimal, token2022: bool) -> &'static str {
+        // Token2022 tokens (pump.fun): software-only exits. Trigger orders escrow tokens
+        // out of the wallet, making software trailing stop/hard stop unable to sell.
+        if token2022 {
+            return "simple";
+        }
+
         // TP1 trigger price multiplier (default +50% = 1.5x)
         let tp1_mult = Decimal::ONE + self.config.take_profit_tier1_pct / dec!(100);
         // 3-tier: smallest sell is 33% at TP1 price
@@ -1775,8 +1852,8 @@ mod tests {
         // min_for_3tier = $5 / (0.33 * 1.3) = ~$11.66
         let tmp = TempDir::new().unwrap();
         let mgr = EdgePositionManager::new(make_config(4, &tmp));
-        assert_eq!(mgr.exit_mode(dec!(20.00)), "graduated");
-        assert_eq!(mgr.exit_mode(dec!(12.00)), "graduated");
+        assert_eq!(mgr.exit_mode(dec!(20.00), false), "graduated");
+        assert_eq!(mgr.exit_mode(dec!(12.00), false), "graduated");
     }
 
     #[test]
@@ -1785,9 +1862,9 @@ mod tests {
         let mgr = EdgePositionManager::new(make_config(4, &tmp));
         // min_for_2tier = $5 / (0.50 * 1.3) = ~$7.69
         // $7.69 <= position < $11.66 → graduated_2tier
-        assert_eq!(mgr.exit_mode(dec!(8.00)), "graduated_2tier");
-        assert_eq!(mgr.exit_mode(dec!(10.00)), "graduated_2tier");
-        assert_eq!(mgr.exit_mode(dec!(11.00)), "graduated_2tier");
+        assert_eq!(mgr.exit_mode(dec!(8.00), false), "graduated_2tier");
+        assert_eq!(mgr.exit_mode(dec!(10.00), false), "graduated_2tier");
+        assert_eq!(mgr.exit_mode(dec!(11.00), false), "graduated_2tier");
     }
 
     #[test]
@@ -1795,9 +1872,9 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let mgr = EdgePositionManager::new(make_config(4, &tmp));
         // Below ~$7.69 → simple
-        assert_eq!(mgr.exit_mode(dec!(7.00)), "simple");
-        assert_eq!(mgr.exit_mode(dec!(5.00)), "simple");
-        assert_eq!(mgr.exit_mode(dec!(1.00)), "simple");
+        assert_eq!(mgr.exit_mode(dec!(7.00), false), "simple");
+        assert_eq!(mgr.exit_mode(dec!(5.00), false), "simple");
+        assert_eq!(mgr.exit_mode(dec!(1.00), false), "simple");
     }
 
     #[test]

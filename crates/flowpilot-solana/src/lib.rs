@@ -36,7 +36,7 @@ pub mod wallet;
 /// Common swap types shared by alpha and edge strategies.
 pub mod swap;
 
-pub use client::{SignatureStatusInfo, SolanaClient};
+pub use client::{SignatureStatusInfo, SolanaClient, TOKEN_2022_PROGRAM_ID};
 pub use jito::{BundleStatusInfo, JitoClient};
 pub use token::TokenHelper;
 pub use tx::TransactionBuilder;

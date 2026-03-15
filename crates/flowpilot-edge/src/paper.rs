@@ -8,8 +8,15 @@ use std::time::Duration;
 
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
+use rust_decimal_macros::dec;
 use serde::Deserialize;
 use tracing::debug;
+
+/// Simulated gas cost per trade (~0.005 SOL at ~$80/SOL).
+const PAPER_GAS_COST_USD: Decimal = dec!(0.40);
+
+/// Fixed paper slippage factor (2% worse effective price).
+const PAPER_SLIPPAGE_FACTOR: Decimal = dec!(0.98);
 
 use crate::config::EdgeConfig;
 use crate::types::{
@@ -78,31 +85,18 @@ impl SwapExecutor for PaperExecutor {
 
         let in_amount_dec = Decimal::from(order.amount_lamports);
 
-        // Simulate fill with liquidity-aware slippage.
-        // Model: constant-product AMM impact + 0.25% Jupiter base fee.
-        // Falls back to 0.3% if pool_liquidity_usd is not provided.
-        let slippage_pct = if let Some(pool_liq) = order.pool_liquidity_usd {
-            let in_usd_est = in_amount_dec.to_f64().unwrap_or(0.0)
-                / if order.input_mint.len() > 10 {
-                    1_000_000.0
-                } else {
-                    1.0
-                };
-            let impact_pct = in_usd_est / (2.0 * pool_liq) * 100.0;
-            (0.25 + impact_pct).clamp(0.1, 15.0)
-        } else {
-            0.3
-        };
-        let slippage_factor =
-            Decimal::try_from(1.0 - slippage_pct / 100.0).unwrap_or(Decimal::new(997, 3));
-
         let out_decimals = order.output_decimals.unwrap_or(9);
 
         if order.input_mint == USDC_MINT {
             // Buying token with USDC.
             // in_amount is USDC lamports (6 decimals). Convert to USD.
             let in_usd = in_amount_dec / Decimal::new(1_000_000, 0);
-            let tokens_received = in_usd / Decimal::try_from(output_price)? * slippage_factor;
+
+            // Deduct gas cost from effective input before calculating tokens.
+            let effective_in_usd = (in_usd - PAPER_GAS_COST_USD).max(Decimal::ZERO);
+            // Apply 2% paper slippage to token output.
+            let tokens_received =
+                effective_in_usd / Decimal::try_from(output_price)? * PAPER_SLIPPAGE_FACTOR;
 
             let mut balance = self.balance_usdc.lock().unwrap_or_else(|e| e.into_inner());
             if *balance < in_usd {
@@ -136,7 +130,18 @@ impl SwapExecutor for PaperExecutor {
             // if provided, otherwise fall back to 9 for standard SPL tokens.
             let input_token_decimals: u32 = order.input_decimals.map(|d| d as u32).unwrap_or(9);
             let token_amount = in_amount_dec / Decimal::from(10u64.pow(input_token_decimals));
-            let usd_received = token_amount * Decimal::try_from(input_price)? * slippage_factor;
+            // Apply 2% paper slippage then deduct gas from USDC output.
+            let base_usd = token_amount * Decimal::try_from(input_price)?;
+            let usd_received =
+                (base_usd * PAPER_SLIPPAGE_FACTOR - PAPER_GAS_COST_USD).max(Decimal::ZERO);
+
+            // Simulate Jupiter's $5 minimum order size.
+            if usd_received < dec!(5) {
+                return Err(anyhow::anyhow!(
+                    "paper: sell order below $5 minimum (${})",
+                    usd_received
+                ));
+            }
 
             let mut balance = self.balance_usdc.lock().unwrap_or_else(|e| e.into_inner());
             *balance += usd_received;
@@ -520,51 +525,63 @@ mod tests {
 
     /// Compute the expected tokens-received for a paper buy without a network call.
     /// Mirrors the math in PaperExecutor::execute_swap for the buy branch.
+    /// Gas cost is deducted from input USD, then 2% slippage applied to output.
     fn expected_buy_tokens(in_usd: Decimal, price: f64) -> Decimal {
-        let slippage = Decimal::new(997, 3); // 0.997
-        in_usd / Decimal::try_from(price).unwrap() * slippage
+        let effective_in = (in_usd - dec!(0.40)).max(Decimal::ZERO);
+        effective_in / Decimal::try_from(price).unwrap() * dec!(0.98)
     }
 
     /// Compute expected USD received for a paper sell without a network call.
+    /// 2% slippage applied to base USD, then gas cost deducted.
     fn expected_sell_usd(token_amount_raw: u64, price: f64) -> Decimal {
-        let slippage = Decimal::new(997, 3); // 0.997
         let tokens = Decimal::from(token_amount_raw) / Decimal::new(1_000_000_000, 0);
-        tokens * Decimal::try_from(price).unwrap() * slippage
+        let base_usd = tokens * Decimal::try_from(price).unwrap();
+        (base_usd * dec!(0.98) - dec!(0.40)).max(Decimal::ZERO)
     }
 
     // ─── Slippage math tests (without network, testing formula directly) ───
 
     #[test]
-    fn buy_swap_applies_slippage() {
-        // Simulate a buy: 100 USDC (= 100_000_000 lamports) @ $2.00/token
+    fn buy_swap_applies_gas_and_slippage() {
+        // Simulate a buy: 100 USDC @ $2.00/token
+        // Expected: effective_in = 100 - 0.40 = 99.60, tokens = 99.60/2.0 * 0.98 = 48.804
         let in_usd = dec!(100.0);
         let price = 2.0_f64;
         let tokens = expected_buy_tokens(in_usd, price);
 
-        // Expected: (100 / 2.0) * 0.997 = 49.85
-        let expected = dec!(100.0) / Decimal::try_from(2.0_f64).unwrap() * dec!(0.997);
+        let effective_in = dec!(100.0) - dec!(0.40);
+        let expected = effective_in / Decimal::try_from(2.0_f64).unwrap() * dec!(0.98);
         assert_eq!(tokens, expected);
-        // Verify the slippage deduction: tokens < 100/2 = 50
+        // Must be well below ideal 50 tokens (gas + slippage)
         assert!(
-            tokens < dec!(50.0),
-            "slippage should reduce token receipt below ideal"
+            tokens < dec!(49.0),
+            "gas + slippage should reduce tokens below ideal"
         );
     }
 
     #[test]
-    fn sell_swap_applies_slippage() {
-        // Sell 1_000_000_000 lamports (= 1 token) @ $3.00/token
+    fn sell_swap_applies_slippage_and_gas() {
+        // Sell 1_000_000_000 lamports (= 1 token) @ $10.00/token
+        // Use $10 so output exceeds $5 minimum after slippage + gas.
+        // Expected: base=10.00, slipped=10*0.98=9.80, after gas=9.80-0.40=9.40
         let raw_amount: u64 = 1_000_000_000;
-        let price = 3.0_f64;
+        let price = 10.0_f64;
         let usd = expected_sell_usd(raw_amount, price);
 
-        // Expected: 1.0 token * 3.0 * 0.997 = 2.991
-        let expected = dec!(1.0) * Decimal::try_from(3.0_f64).unwrap() * dec!(0.997);
+        let base = Decimal::try_from(10.0_f64).unwrap();
+        let expected = base * dec!(0.98) - dec!(0.40);
         assert_eq!(usd, expected);
         assert!(
-            usd < dec!(3.0),
-            "slippage should reduce USD received below ideal"
+            usd < dec!(10.0),
+            "slippage + gas should reduce USD received below ideal"
         );
+    }
+
+    #[test]
+    fn sell_below_5_usd_minimum_errors() {
+        // Sell 1 token @ $3.00 → base=$3.00, slipped=$2.94, after gas=$2.54 → below $5
+        let usd = expected_sell_usd(1_000_000_000, 3.0);
+        assert!(usd < dec!(5.0), "small sells should be below $5 minimum");
     }
 
     #[test]
