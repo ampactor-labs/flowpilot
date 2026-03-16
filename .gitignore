@@ -4,3 +4,6 @@ config/production.toml
 *.keypair
 *.json.bak
 data/
+.claude/
+node_modules/
+docs/plans/
