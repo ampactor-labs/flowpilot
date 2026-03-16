@@ -38,7 +38,7 @@ use crate::scoring;
 use crate::solana_tracker::SolanaTrackerClient;
 use crate::types::{
     CloseReason, EdgeCandidate, EdgeCommand, EdgeStatusSnapshot, NewPosition, Position,
-    PositionStatus, SafetyGate, SignalSource, SwapExecutor, SwapOrder, TokenScanner,
+    PositionStatus, SafetyGate, SignalSource, SourcePerf, SwapExecutor, SwapOrder, TokenScanner,
     TriggerManager, TriggerOrderStatus, USDC_MINT, WSOL_MINT,
 };
 
@@ -162,6 +162,10 @@ pub struct EdgeStrategy {
     /// Wallet keypair for signing on-chain transactions (e.g., closing empty ATAs).
     /// Only set in live mode.
     wallet_keypair: Option<Arc<solana_sdk::signer::keypair::Keypair>>,
+    /// Source performance tracking for adaptive weight adjustment.
+    source_perf: HashMap<String, SourcePerf>,
+    /// Source weight overrides computed from source_perf.
+    source_weight_overrides: HashMap<String, f64>,
 }
 
 /// Cached smart money signal for confirmation mode.
@@ -242,6 +246,8 @@ impl EdgeStrategy {
             wallet_perf: HashMap::new(),
             wallet_perf_recorded: HashSet::new(),
             wallet_keypair: deps.wallet_keypair,
+            source_perf: HashMap::new(),
+            source_weight_overrides: HashMap::new(),
         }
     }
 
@@ -459,6 +465,36 @@ impl EdgeStrategy {
                 self.config.slippage_emergency_bps, new_edge.slippage_emergency_bps
             ));
             self.config.slippage_emergency_bps = new_edge.slippage_emergency_bps;
+        }
+
+        // ── Adaptive feedback ──
+        if self.config.adaptive_wallets != new_edge.adaptive_wallets {
+            changes.push(format!(
+                "adaptive_wallets: {} -> {}",
+                self.config.adaptive_wallets, new_edge.adaptive_wallets
+            ));
+            self.config.adaptive_wallets = new_edge.adaptive_wallets;
+        }
+        if self.config.adaptive_wallet_min_entries != new_edge.adaptive_wallet_min_entries {
+            changes.push(format!(
+                "adaptive_wallet_min_entries: {} -> {}",
+                self.config.adaptive_wallet_min_entries, new_edge.adaptive_wallet_min_entries
+            ));
+            self.config.adaptive_wallet_min_entries = new_edge.adaptive_wallet_min_entries;
+        }
+        if self.config.adaptive_source_weights != new_edge.adaptive_source_weights {
+            changes.push(format!(
+                "adaptive_source_weights: {} -> {}",
+                self.config.adaptive_source_weights, new_edge.adaptive_source_weights
+            ));
+            self.config.adaptive_source_weights = new_edge.adaptive_source_weights;
+        }
+        if self.config.adaptive_source_min_trades != new_edge.adaptive_source_min_trades {
+            changes.push(format!(
+                "adaptive_source_min_trades: {} -> {}",
+                self.config.adaptive_source_min_trades, new_edge.adaptive_source_min_trades
+            ));
+            self.config.adaptive_source_min_trades = new_edge.adaptive_source_min_trades;
         }
 
         if changes.is_empty() {
@@ -1533,7 +1569,7 @@ impl EdgeStrategy {
                 if is_held || self.recently_closed.contains_key(&signal.mint) {
                     continue;
                 }
-                // Wallet performance gate: skip toxic wallets
+                // Wallet performance gate: skip toxic/demoted wallets
                 if self.should_skip_wallet(&signal.wallet) {
                     let perf = &self.wallet_perf[&signal.wallet];
                     info!(
@@ -1542,6 +1578,18 @@ impl EdgeStrategy {
                         wins = perf.wins,
                         pnl = %perf.total_pnl_usd,
                         "skipping toxic wallet — poor performance history"
+                    );
+                    continue;
+                }
+                // Adaptive wallets: skip demoted wallets (0x allocation)
+                if self.config.adaptive_wallets
+                    && let Some(perf) = self.wallet_perf.get(&signal.wallet)
+                    && perf.rank == crate::types::WalletRank::Demoted
+                {
+                    debug!(
+                        wallet = &signal.wallet[..8.min(signal.wallet.len())],
+                        streak = perf.consecutive_streak,
+                        "skipping demoted wallet (real-time)"
                     );
                     continue;
                 }
@@ -2010,6 +2058,10 @@ impl EdgeStrategy {
         if !self.config.paper_mode && self.slow_tick_count.is_multiple_of(12) {
             self.cleanup_empty_atas().await;
         }
+
+        // Adaptive wallet ranking + source quality (every slow tick)
+        self.rerank_wallets();
+        self.recompute_source_perf();
 
         self.reconcile_trigger_orders().await;
         self.scan_and_enter().await;
@@ -3936,7 +3988,8 @@ impl EdgeStrategy {
                         buy_pressure_1h: None,
                         creation_timestamp: None,
                     };
-                    c.signal_score = scoring::score_candidate(&c);
+                    c.signal_score =
+                        scoring::score_candidate_with_overrides(&c, &self.source_weight_overrides);
                     candidates.push(c);
                     fallback_count += 1;
                 }
@@ -3947,7 +4000,8 @@ impl EdgeStrategy {
                     "pump.fun graduates: enriched via DexScreener"
                 );
                 for mut c in enriched {
-                    c.signal_score = scoring::score_candidate(&c);
+                    c.signal_score =
+                        scoring::score_candidate_with_overrides(&c, &self.source_weight_overrides);
                     candidates.push(c);
                 }
             }
@@ -3973,7 +4027,10 @@ impl EdgeStrategy {
                         if let Some(source) = source_map.get(&candidate.mint) {
                             candidate.source = source.clone();
                         }
-                        candidate.signal_score = scoring::score_candidate(&candidate);
+                        candidate.signal_score = scoring::score_candidate_with_overrides(
+                            &candidate,
+                            &self.source_weight_overrides,
+                        );
                         candidates.push(candidate);
                     }
                 }
@@ -4035,7 +4092,8 @@ impl EdgeStrategy {
                     if let Some(source) = sm_source_map.get(&c.mint) {
                         c.source = source.clone();
                     }
-                    c.signal_score = scoring::score_candidate(&c);
+                    c.signal_score =
+                        scoring::score_candidate_with_overrides(&c, &self.source_weight_overrides);
                     candidates.push(c);
                 }
             }
@@ -4189,20 +4247,33 @@ impl EdgeStrategy {
                 continue;
             }
 
-            // Wallet performance gate: skip CopyTrade signals from toxic wallets
-            if let SignalSource::CopyTrade { ref wallet, .. } = candidate.source
-                && self.should_skip_wallet(wallet)
-            {
-                let perf = &self.wallet_perf[wallet];
-                info!(
-                    wallet = &wallet[..8.min(wallet.len())],
-                    symbol = %candidate.symbol,
-                    entries = perf.entries,
-                    wins = perf.wins,
-                    pnl = %perf.total_pnl_usd,
-                    "skipping toxic wallet in scanner — poor performance history"
-                );
-                continue;
+            // Wallet performance gate: skip CopyTrade signals from toxic/demoted wallets
+            if let SignalSource::CopyTrade { ref wallet, .. } = candidate.source {
+                if self.should_skip_wallet(wallet) {
+                    let perf = &self.wallet_perf[wallet];
+                    info!(
+                        wallet = &wallet[..8.min(wallet.len())],
+                        symbol = %candidate.symbol,
+                        entries = perf.entries,
+                        wins = perf.wins,
+                        pnl = %perf.total_pnl_usd,
+                        "skipping toxic wallet in scanner — poor performance history"
+                    );
+                    continue;
+                }
+                // Adaptive wallets: skip demoted wallets (0x allocation)
+                if self.config.adaptive_wallets
+                    && let Some(perf) = self.wallet_perf.get(wallet)
+                    && perf.rank == crate::types::WalletRank::Demoted
+                {
+                    debug!(
+                        wallet = &wallet[..8.min(wallet.len())],
+                        symbol = %candidate.symbol,
+                        streak = perf.consecutive_streak,
+                        "skipping demoted wallet"
+                    );
+                    continue;
+                }
             }
 
             // Reserve the last slot exclusively for top-tier signals (Copy Trade & Pump Fun).
@@ -4253,7 +4324,22 @@ impl EdgeStrategy {
             let pool_liquidity = Decimal::try_from(candidate.liquidity_usd).ok();
             let mut position_size = if matches!(candidate.source, SignalSource::CopyTrade { .. }) {
                 // Copy-trade: dynamic amount scaled with budget, capped by remaining
-                self.positions.dynamic_copy_amount().min(remaining_usdc)
+                let base = self.positions.dynamic_copy_amount().min(remaining_usdc);
+                // Adaptive wallet rank multiplier
+                if self.config.adaptive_wallets {
+                    if let SignalSource::CopyTrade { ref wallet, .. } = candidate.source {
+                        let wallet_mult = self
+                            .wallet_perf
+                            .get(wallet)
+                            .map(|p| p.rank.multiplier())
+                            .unwrap_or(Decimal::ONE);
+                        base * wallet_mult
+                    } else {
+                        base
+                    }
+                } else {
+                    base
+                }
             } else {
                 self.positions.calculate_position_size(
                     remaining_usdc,
@@ -5909,8 +5995,18 @@ impl EdgeStrategy {
         let perf = self.wallet_perf.entry(wallet.to_string()).or_default();
         if pnl >= Decimal::ZERO {
             perf.wins += 1;
+            perf.consecutive_streak = if perf.consecutive_streak > 0 {
+                perf.consecutive_streak + 1
+            } else {
+                1
+            };
         } else {
             perf.losses += 1;
+            perf.consecutive_streak = if perf.consecutive_streak < 0 {
+                perf.consecutive_streak - 1
+            } else {
+                -1
+            };
         }
         perf.total_pnl_usd += pnl;
     }
@@ -6007,6 +6103,113 @@ impl EdgeStrategy {
         // Sort by PnL ascending (worst first) so toxic wallets are visible
         entries.sort_by(|a, b| a.4.cmp(&b.4));
         entries
+    }
+
+    /// Rerank copy-trade wallets by realized PnL. Called on slow tick.
+    fn rerank_wallets(&mut self) {
+        if !self.config.adaptive_wallets {
+            return;
+        }
+        let min_entries = self.config.adaptive_wallet_min_entries;
+
+        // Collect eligible wallets sorted by PnL descending
+        let mut eligible: Vec<(String, Decimal, i32)> = self
+            .wallet_perf
+            .iter()
+            .filter(|(_, p)| p.entries >= min_entries)
+            .map(|(w, p)| (w.clone(), p.total_pnl_usd, p.consecutive_streak))
+            .collect();
+
+        if eligible.is_empty() {
+            return;
+        }
+
+        eligible.sort_by(|a, b| b.1.cmp(&a.1));
+
+        let top_n = 3.min(eligible.len());
+        let bot_start = eligible.len().saturating_sub(3);
+
+        for (i, (wallet, _, streak)) in eligible.iter().enumerate() {
+            let perf = self.wallet_perf.get_mut(wallet).unwrap();
+
+            // Determine base rank from position
+            let mut rank = if i < top_n {
+                crate::types::WalletRank::Top
+            } else if i >= bot_start {
+                crate::types::WalletRank::Bottom
+            } else {
+                crate::types::WalletRank::Middle
+            };
+
+            // Streak overrides: demote after 3+ consecutive losses
+            if *streak <= -3 {
+                rank = crate::types::WalletRank::Demoted;
+            }
+            // Rehabilitate: if Demoted but now has 2+ consecutive wins, promote to Bottom
+            if perf.rank == crate::types::WalletRank::Demoted && *streak >= 2 {
+                rank = crate::types::WalletRank::Bottom;
+            }
+
+            perf.rank = rank;
+        }
+
+        debug!(eligible = eligible.len(), "reranked wallets");
+    }
+
+    /// Recompute source performance stats and weight overrides from closed positions.
+    /// Called on slow tick.
+    fn recompute_source_perf(&mut self) {
+        if !self.config.adaptive_source_weights {
+            return;
+        }
+
+        // Rebuild source_perf from all closed positions
+        let mut perf_map: HashMap<String, SourcePerf> = HashMap::new();
+        for p in self.positions.all_positions() {
+            if !matches!(p.status, PositionStatus::Closed(_)) || !p.pnl_accumulated {
+                continue;
+            }
+            let Some(ref tag) = p.source_tag else {
+                continue;
+            };
+            // Extract source category from tag (e.g. "CopyTrade" from "CopyTrade { wallet: ... }")
+            let key = tag.split_whitespace().next().unwrap_or(tag).to_string();
+            let sp = perf_map.entry(key).or_default();
+            sp.entries += 1;
+            let total_exits: Decimal = p.partial_exits.iter().map(|e| e.usd_received).sum();
+            let pnl = total_exits - p.entry_amount_usd;
+            if pnl >= Decimal::ZERO {
+                sp.wins += 1;
+            } else {
+                sp.losses += 1;
+            }
+            sp.total_pnl_usd += pnl;
+        }
+
+        self.source_perf = perf_map;
+
+        // Compute weight overrides for sources with enough data
+        let min_trades = self.config.adaptive_source_min_trades;
+        let mut overrides = HashMap::new();
+        for (source, sp) in &self.source_perf {
+            if sp.entries < min_trades {
+                continue;
+            }
+            let avg_pnl = sp.total_pnl_usd / Decimal::from(sp.entries);
+            let weight = if avg_pnl > dec!(1) {
+                2.0
+            } else if avg_pnl >= Decimal::ZERO {
+                1.5
+            } else {
+                0.5
+            };
+            overrides.insert(source.clone(), weight);
+        }
+
+        if !overrides.is_empty() {
+            debug!(?overrides, "source weight overrides");
+        }
+        self.source_weight_overrides = overrides;
     }
 }
 

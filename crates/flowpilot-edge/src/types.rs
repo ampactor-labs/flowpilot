@@ -3,6 +3,7 @@
 #[cfg(test)]
 use mockall::automock;
 use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use tokio::sync::oneshot;
@@ -87,6 +88,24 @@ pub enum SignalSource {
     BondingCurveEntry,
     /// Solana Tracker graduating endpoint — token approaching graduation.
     Graduating,
+}
+
+impl SignalSource {
+    /// Return a stable string key for this source (used for adaptive weight bucketing).
+    pub fn source_key(&self) -> &'static str {
+        match self {
+            Self::CopyTrade { .. } => "CopyTrade",
+            Self::JupiterOrganicScore => "JupiterOrganicScore",
+            Self::JupiterTrending => "JupiterTrending",
+            Self::DexScreenerBoosted => "DexScreenerBoosted",
+            Self::DexScreenerNewListing => "DexScreenerNewListing",
+            Self::PumpFunGraduated => "PumpFunGraduated",
+            Self::JupiterTopTraded => "JupiterTopTraded",
+            Self::JupiterRecent => "JupiterRecent",
+            Self::BondingCurveEntry => "BondingCurveEntry",
+            Self::Graduating => "Graduating",
+        }
+    }
 }
 
 // ── Safety types ──
@@ -349,6 +368,51 @@ pub struct WalletPerf {
     pub total_pnl_usd: Decimal,
     /// Unix timestamp of most recent entry.
     pub last_entry: i64,
+    /// Performance rank for adaptive allocation scaling.
+    #[serde(default)]
+    pub rank: WalletRank,
+    /// Consecutive win/loss streak: positive = wins, negative = losses.
+    #[serde(default)]
+    pub consecutive_streak: i32,
+}
+
+/// Performance tier for adaptive wallet allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum WalletRank {
+    /// Top performers: 1.5x allocation.
+    Top,
+    /// Average performers: 1.0x allocation.
+    #[default]
+    Middle,
+    /// Below-average performers: 0.5x allocation.
+    Bottom,
+    /// Auto-demoted after consecutive losses: skip (0x allocation).
+    Demoted,
+}
+
+impl WalletRank {
+    /// Allocation multiplier for this rank.
+    pub fn multiplier(&self) -> Decimal {
+        match self {
+            Self::Top => dec!(1.5),
+            Self::Middle => Decimal::ONE,
+            Self::Bottom => dec!(0.5),
+            Self::Demoted => Decimal::ZERO,
+        }
+    }
+}
+
+/// Performance stats for a signal source, used for adaptive weight adjustment.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SourcePerf {
+    /// Total entries from this source.
+    pub entries: u32,
+    /// Trades that closed at a profit.
+    pub wins: u32,
+    /// Trades that closed at a loss.
+    pub losses: u32,
+    /// Cumulative realized PnL in USD.
+    pub total_pnl_usd: Decimal,
 }
 
 // ── Remote command types ──

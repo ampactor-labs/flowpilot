@@ -1424,6 +1424,29 @@ pub struct EdgeConfig {
     /// Window (seconds) for dump pattern detection (3+ sells from same wallet).
     #[serde(default = "default_dump_pattern_window")]
     pub dump_pattern_window_secs: u64,
+
+    // ── Adaptive feedback ──
+    /// Progressive position reduction during session drawdowns (default: true).
+    #[serde(default = "default_true")]
+    pub adaptive_drawdown_scaling: bool,
+    /// Kelly criterion position sizing from rolling trade history (default: false).
+    #[serde(default)]
+    pub kelly_enabled: bool,
+    /// Minimum closed trades before Kelly activates (default: 10).
+    #[serde(default = "default_kelly_min_trades")]
+    pub kelly_min_trades: u32,
+    /// Adaptive wallet ranking by cumulative P&L (default: false).
+    #[serde(default)]
+    pub adaptive_wallets: bool,
+    /// Minimum wallet entries before ranking applies (default: 3).
+    #[serde(default = "default_adaptive_wallet_min_entries")]
+    pub adaptive_wallet_min_entries: u32,
+    /// Adaptive source quality weighting (default: false).
+    #[serde(default)]
+    pub adaptive_source_weights: bool,
+    /// Minimum trades per source before weight adjusts (default: 20).
+    #[serde(default = "default_adaptive_source_min_trades")]
+    pub adaptive_source_min_trades: u32,
 }
 
 impl EdgeConfig {
@@ -1666,6 +1689,15 @@ fn default_copy_trade_poll_interval() -> u64 {
 }
 fn default_copy_trade_max_wallets() -> usize {
     5
+}
+fn default_kelly_min_trades() -> u32 {
+    10
+}
+fn default_adaptive_wallet_min_entries() -> u32 {
+    3
+}
+fn default_adaptive_source_min_trades() -> u32 {
+    20
 }
 
 impl AppConfig {

@@ -40,7 +40,7 @@ pub use paper::{PaperExecutor, PaperTriggerManager};
 pub use positions::EdgePositionManager;
 pub use safety::EdgeSafetyGate;
 pub use scanner::EdgeScanner;
-pub use scoring::{score_candidate, score_pumpfun_candidate};
+pub use scoring::{score_candidate, score_candidate_with_overrides, score_pumpfun_candidate};
 pub use solana_tracker::SolanaTrackerClient;
 pub use strategy::{EdgeDeps, EdgeStrategy};
 pub use trigger::EdgeTriggerManager;

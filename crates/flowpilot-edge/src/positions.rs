@@ -45,6 +45,8 @@ pub struct EdgePositionManager {
     effective_target_usd: Decimal,
     /// Auto-scaled max positions (from `EdgeConfig::auto_scale_positions`).
     effective_max_positions: usize,
+    /// Session high-water mark for realized P&L (for drawdown scaling).
+    session_pnl_high: Decimal,
 }
 
 impl EdgePositionManager {
@@ -59,6 +61,7 @@ impl EdgePositionManager {
             cumulative_realized_pnl: Decimal::ZERO,
             recently_closed: HashMap::new(),
             wallet_budget: None,
+            session_pnl_high: Decimal::ZERO,
         }
     }
 
@@ -75,6 +78,9 @@ impl EdgePositionManager {
         self.config.stagnation_exit_after_mins = new_config.stagnation_exit_after_mins;
         self.config.stagnation_exit_threshold_pct = new_config.stagnation_exit_threshold_pct;
         self.config.min_exit_order_usd = new_config.min_exit_order_usd;
+        self.config.adaptive_drawdown_scaling = new_config.adaptive_drawdown_scaling;
+        self.config.kelly_enabled = new_config.kelly_enabled;
+        self.config.kelly_min_trades = new_config.kelly_min_trades;
     }
 
     /// Reconcile budget from actual wallet balance. Sets wallet_budget as ground truth.
@@ -518,6 +524,9 @@ impl EdgePositionManager {
                 let exit_proceeds: Decimal = pos.partial_exits.iter().map(|e| e.usd_received).sum();
                 let pnl = exit_proceeds - pos.entry_amount_usd;
                 self.cumulative_realized_pnl += pnl;
+                if self.cumulative_realized_pnl > self.session_pnl_high {
+                    self.session_pnl_high = self.cumulative_realized_pnl;
+                }
                 pos.pnl_accumulated = true;
             } else {
                 pos.status = PositionStatus::PartiallyExited;
@@ -580,6 +589,9 @@ impl EdgePositionManager {
                 let exit_proceeds: Decimal = pos.partial_exits.iter().map(|e| e.usd_received).sum();
                 let pnl = exit_proceeds - pos.entry_amount_usd;
                 self.cumulative_realized_pnl += pnl;
+                if self.cumulative_realized_pnl > self.session_pnl_high {
+                    self.session_pnl_high = self.cumulative_realized_pnl;
+                }
                 pos.pnl_accumulated = true;
             }
             pos.status = PositionStatus::Closed(reason);
@@ -652,6 +664,9 @@ impl EdgePositionManager {
                 let pnl = exit_proceeds - pos.entry_amount_usd;
                 self.cumulative_realized_pnl += pnl;
                 pos.pnl_accumulated = true;
+            }
+            if self.cumulative_realized_pnl > self.session_pnl_high {
+                self.session_pnl_high = self.cumulative_realized_pnl;
             }
         }
     }
@@ -804,6 +819,9 @@ impl EdgePositionManager {
     /// Used when a position is never formally opened but capital was deployed and recovered.
     pub fn add_realized_pnl(&mut self, amount: Decimal) {
         self.cumulative_realized_pnl += amount;
+        if self.cumulative_realized_pnl > self.session_pnl_high {
+            self.session_pnl_high = self.cumulative_realized_pnl;
+        }
     }
 
     /// Realized P&L from all closed positions (partial exits minus entry costs).
@@ -928,6 +946,100 @@ impl EdgePositionManager {
         warnings
     }
 
+    /// Progressive position size reduction during session drawdowns.
+    /// Returns multiplier: 1.0 (0-5%), 0.8 (5-10%), 0.6 (10-15%), 0.4 (15-20%), 0.0 (>20%).
+    fn drawdown_scale_factor(&self) -> Decimal {
+        if !self.config.adaptive_drawdown_scaling {
+            return Decimal::ONE;
+        }
+        let budget = self.effective_budget();
+        if budget <= Decimal::ZERO {
+            return Decimal::ONE;
+        }
+        let drawdown = self.session_pnl_high - self.cumulative_realized_pnl;
+        if drawdown <= Decimal::ZERO {
+            return Decimal::ONE;
+        }
+        let drawdown_pct = drawdown / budget * dec!(100);
+        let scale = if drawdown_pct <= dec!(5) {
+            Decimal::ONE
+        } else if drawdown_pct <= dec!(10) {
+            dec!(0.8)
+        } else if drawdown_pct <= dec!(15) {
+            dec!(0.6)
+        } else if drawdown_pct <= dec!(20) {
+            dec!(0.4)
+        } else {
+            Decimal::ZERO
+        };
+        debug!(
+            drawdown_pct = %drawdown_pct,
+            scale = %scale,
+            session_high = %self.session_pnl_high,
+            current_pnl = %self.cumulative_realized_pnl,
+            "drawdown scaling"
+        );
+        scale
+    }
+
+    /// Half-Kelly criterion from rolling closed trade history.
+    /// Returns multiplier clamped to [0.5, 2.0]. Returns 1.0 if insufficient data.
+    fn kelly_multiplier(&self) -> Decimal {
+        if !self.config.kelly_enabled {
+            return Decimal::ONE;
+        }
+        let closed: Vec<&Position> = self
+            .positions
+            .iter()
+            .filter(|p| matches!(p.status, PositionStatus::Closed(_)))
+            .collect();
+        if (closed.len() as u32) < self.config.kelly_min_trades {
+            return Decimal::ONE;
+        }
+        let mut wins = 0u32;
+        let mut total_win_pct = Decimal::ZERO;
+        let mut total_loss_pct = Decimal::ZERO;
+        let mut loss_count = 0u32;
+        for p in &closed {
+            if p.entry_amount_usd <= Decimal::ZERO {
+                continue;
+            }
+            let exit_proceeds: Decimal = p.partial_exits.iter().map(|e| e.usd_received).sum();
+            let pnl_pct = (exit_proceeds - p.entry_amount_usd) / p.entry_amount_usd * dec!(100);
+            if pnl_pct > Decimal::ZERO {
+                wins += 1;
+                total_win_pct += pnl_pct;
+            } else {
+                loss_count += 1;
+                total_loss_pct += pnl_pct.abs();
+            }
+        }
+        let total = wins + loss_count;
+        if total == 0 || loss_count == 0 || wins == 0 {
+            return Decimal::ONE;
+        }
+        let win_rate = Decimal::from(wins) / Decimal::from(total);
+        let avg_win = total_win_pct / Decimal::from(wins);
+        let avg_loss = total_loss_pct / Decimal::from(loss_count);
+        if avg_loss == Decimal::ZERO {
+            return Decimal::ONE;
+        }
+        let win_loss_ratio = avg_win / avg_loss;
+        // Kelly = (W * R - L) / R where W=win_rate, R=win/loss ratio, L=loss_rate
+        let kelly = (win_rate * win_loss_ratio - (Decimal::ONE - win_rate)) / win_loss_ratio;
+        let half_kelly = kelly / dec!(2);
+        let clamped = half_kelly.max(dec!(0.5)).min(dec!(2.0));
+        debug!(
+            kelly_factor = %clamped,
+            win_rate = %win_rate,
+            avg_win_pct = %avg_win,
+            avg_loss_pct = %avg_loss,
+            trades = total,
+            "kelly sizing"
+        );
+        clamped
+    }
+
     /// Calculate position size for a new entry with conviction weighting, bounds, and liquidity cap.
     /// Returns 0 if size would be below minimum (skip this entry).
     pub fn calculate_position_size(
@@ -947,6 +1059,17 @@ impl EdgePositionManager {
         // Conviction multiplier: 0.5x at score=0.3, 1.0x at score=0.6, 1.5x at score=0.9+
         let conviction = (0.5 + (signal_score - 0.3) / 0.6).clamp(0.5, 1.5);
         let mut size = base_size * Decimal::try_from(conviction).unwrap_or(Decimal::ONE);
+
+        // Adaptive drawdown scaling
+        let drawdown_scale = self.drawdown_scale_factor();
+        if drawdown_scale == Decimal::ZERO {
+            return Decimal::ZERO;
+        }
+        size *= drawdown_scale;
+
+        // Kelly criterion sizing
+        let kelly = self.kelly_multiplier();
+        size *= kelly;
 
         // Slot preservation: if we have more slots to fill, don't spend so much that we
         // starve the remaining slots below the minimum position size.
@@ -1278,6 +1401,13 @@ mod tests {
             max_bundler_pct: 30.0,
             copy_trade_poll_interval_secs: 60,
             copy_trade_max_wallets_per_cycle: 5,
+            adaptive_drawdown_scaling: true,
+            kelly_enabled: false,
+            kelly_min_trades: 10,
+            adaptive_wallets: false,
+            adaptive_wallet_min_entries: 3,
+            adaptive_source_weights: false,
+            adaptive_source_min_trades: 20,
         }
     }
 
@@ -1980,5 +2110,178 @@ mod tests {
         assert!(held_mints.contains("MINT_OPEN"));
         assert!(held_mints.contains("MINT_NEEDS_EXIT"));
         assert!(!held_mints.contains("NEW_MINT"));
+    }
+
+    // ── Kelly criterion tests ──
+
+    /// Helper: create a closed position with given entry and exit amounts.
+    fn add_closed_position(mgr: &mut EdgePositionManager, entry_usd: Decimal, exit_usd: Decimal) {
+        let pos = mgr.open_position(new_pos(
+            &format!("MINT-{}", mgr.positions.len()),
+            "T",
+            dec!(1.0),
+            entry_usd,
+            dec!(100),
+            vec![make_trigger_order(
+                &format!("ORD-{}", mgr.positions.len()),
+                ExitTier::TakeProfit1,
+                100_000_000_000,
+                dec!(2.0),
+            )],
+            9,
+        ));
+        let id = pos.id.clone();
+        let order_id = pos.trigger_orders[0].order_id.clone();
+        mgr.record_trigger_fill(&id, &order_id, exit_usd, "SIG".to_string());
+    }
+
+    #[test]
+    fn kelly_insufficient_trades_returns_one() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = make_config(4, &tmp);
+        config.kelly_enabled = true;
+        config.kelly_min_trades = 10;
+        let mut mgr = EdgePositionManager::new(config);
+
+        // Add only 5 closed positions (< kelly_min_trades=10)
+        for _ in 0..5 {
+            add_closed_position(&mut mgr, dec!(10.0), dec!(15.0));
+        }
+
+        assert_eq!(mgr.kelly_multiplier(), Decimal::ONE);
+    }
+
+    #[test]
+    fn kelly_balanced_win_rate() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = make_config(20, &tmp);
+        config.kelly_enabled = true;
+        config.kelly_min_trades = 10;
+        let mut mgr = EdgePositionManager::new(config);
+
+        // 5 wins: entry $10, exit $30 → +200% each
+        for _ in 0..5 {
+            add_closed_position(&mut mgr, dec!(10.0), dec!(30.0));
+        }
+        // 5 losses: entry $10, exit $0 → -100% each
+        for _ in 0..5 {
+            add_closed_position(&mut mgr, dec!(10.0), dec!(0.0));
+        }
+
+        // win_rate=0.5, avg_win=200%, avg_loss=100%, ratio=2.0
+        // kelly = (0.5 * 2.0 - 0.5) / 2.0 = 0.25
+        // half_kelly = 0.125 → clamped to 0.5
+        let k = mgr.kelly_multiplier();
+        assert_eq!(k, dec!(0.5));
+    }
+
+    #[test]
+    fn kelly_high_win_rate() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = make_config(20, &tmp);
+        config.kelly_enabled = true;
+        config.kelly_min_trades = 10;
+        let mut mgr = EdgePositionManager::new(config);
+
+        // 9 wins: entry $10, exit $40 → +300%
+        for _ in 0..9 {
+            add_closed_position(&mut mgr, dec!(10.0), dec!(40.0));
+        }
+        // 1 loss: entry $10, exit $0 → -100%
+        add_closed_position(&mut mgr, dec!(10.0), dec!(0.0));
+
+        // win_rate=0.9, avg_win=300%, avg_loss=100%, ratio=3.0
+        // kelly = (0.9 * 3.0 - 0.1) / 3.0 = 2.6/3.0 = 0.8667
+        // half_kelly = 0.4333 → within [0.5, 2.0]? No, 0.4333 < 0.5 → clamped to 0.5
+        // Wait: let me recalc. half = 0.8667/2 = 0.4333 → clamped to 0.5
+        let k = mgr.kelly_multiplier();
+        assert_eq!(k, dec!(0.5));
+    }
+
+    #[test]
+    fn kelly_low_win_rate_clamps_to_floor() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = make_config(20, &tmp);
+        config.kelly_enabled = true;
+        config.kelly_min_trades = 10;
+        let mut mgr = EdgePositionManager::new(config);
+
+        // 1 win: entry $10, exit $15 → +50%
+        add_closed_position(&mut mgr, dec!(10.0), dec!(15.0));
+        // 9 losses: entry $10, exit $5 → -50%
+        for _ in 0..9 {
+            add_closed_position(&mut mgr, dec!(10.0), dec!(5.0));
+        }
+
+        // win_rate=0.1, avg_win=50%, avg_loss=50%, ratio=1.0
+        // kelly = (0.1 * 1.0 - 0.9) / 1.0 = -0.8
+        // half_kelly = -0.4 → clamped to 0.5
+        let k = mgr.kelly_multiplier();
+        assert_eq!(k, dec!(0.5));
+    }
+
+    // ── Drawdown scaling tests ──
+
+    #[test]
+    fn drawdown_scaling_tiers() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = make_config(4, &tmp);
+        config.adaptive_drawdown_scaling = true;
+        config.seed_budget_usd = dec!(100.0);
+        let mut mgr = EdgePositionManager::new(config);
+
+        // No drawdown → 1.0
+        assert_eq!(mgr.drawdown_scale_factor(), Decimal::ONE);
+
+        // Set session high then create drawdown
+        mgr.session_pnl_high = dec!(20.0);
+        mgr.cumulative_realized_pnl = dec!(20.0);
+
+        // 0% drawdown → 1.0
+        assert_eq!(mgr.drawdown_scale_factor(), Decimal::ONE);
+
+        // 7% drawdown of $100 budget = $7 drop from high
+        mgr.cumulative_realized_pnl = dec!(13.0); // 20 - 13 = 7
+        assert_eq!(mgr.drawdown_scale_factor(), dec!(0.8));
+
+        // 12% drawdown = $12 drop from high
+        mgr.cumulative_realized_pnl = dec!(8.0); // 20 - 8 = 12
+        assert_eq!(mgr.drawdown_scale_factor(), dec!(0.6));
+
+        // 18% drawdown = $18 drop from high
+        mgr.cumulative_realized_pnl = dec!(2.0); // 20 - 2 = 18
+        assert_eq!(mgr.drawdown_scale_factor(), dec!(0.4));
+
+        // 22% drawdown = $22 drop from high
+        mgr.cumulative_realized_pnl = dec!(-2.0); // 20 - (-2) = 22
+        assert_eq!(mgr.drawdown_scale_factor(), Decimal::ZERO);
+    }
+
+    #[test]
+    fn drawdown_scaling_disabled_returns_one() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = make_config(4, &tmp);
+        config.adaptive_drawdown_scaling = false;
+        let mut mgr = EdgePositionManager::new(config);
+
+        mgr.session_pnl_high = dec!(20.0);
+        mgr.cumulative_realized_pnl = dec!(-5.0);
+        assert_eq!(mgr.drawdown_scale_factor(), Decimal::ONE);
+    }
+
+    #[test]
+    fn drawdown_scaling_halts_entries_above_20pct() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = make_config(4, &tmp);
+        config.adaptive_drawdown_scaling = true;
+        config.seed_budget_usd = dec!(100.0);
+        let mut mgr = EdgePositionManager::new(config);
+
+        mgr.session_pnl_high = dec!(10.0);
+        mgr.cumulative_realized_pnl = dec!(-15.0); // 25% drawdown
+
+        // calculate_position_size should return 0 when drawdown > 20%
+        let size = mgr.calculate_position_size(dec!(50.0), None, 0.6);
+        assert_eq!(size, Decimal::ZERO);
     }
 }

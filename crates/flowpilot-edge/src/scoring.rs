@@ -9,6 +9,7 @@
 //!
 //! Anti-chase multipliers penalize parabolic movers to avoid buying tops.
 
+use std::collections::HashMap;
 use tracing::debug;
 
 use crate::types::{EdgeCandidate, SignalSource};
@@ -97,6 +98,18 @@ pub fn score_candidate(candidate: &EdgeCandidate) -> f64 {
     );
 
     final_score
+}
+
+/// Score a candidate with adaptive source weight overrides applied.
+/// Calls the base `score_candidate()` then multiplies by the source override.
+pub fn score_candidate_with_overrides(
+    candidate: &EdgeCandidate,
+    source_overrides: &HashMap<String, f64>,
+) -> f64 {
+    let base = score_candidate(candidate);
+    let source_key = candidate.source.source_key();
+    let multiplier = source_overrides.get(source_key).copied().unwrap_or(1.0);
+    (base * multiplier).clamp(0.0, 1.0)
 }
 
 /// Source quality: higher-conviction sources score higher.

@@ -512,6 +512,13 @@ mod tests {
             max_bundler_pct: 30.0,
             copy_trade_poll_interval_secs: 60,
             copy_trade_max_wallets_per_cycle: 5,
+            adaptive_drawdown_scaling: true,
+            kelly_enabled: false,
+            kelly_min_trades: 10,
+            adaptive_wallets: false,
+            adaptive_wallet_min_entries: 3,
+            adaptive_source_weights: false,
+            adaptive_source_min_trades: 20,
         }
     }
 
