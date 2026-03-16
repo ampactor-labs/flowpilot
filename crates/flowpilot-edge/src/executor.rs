@@ -132,6 +132,36 @@ impl EdgeExecutor {
         }
     }
 
+    /// Base URL for a specific swap, accounting for Token2022 pump.fun tokens.
+    ///
+    /// The authenticated Jupiter API (`api.jup.ag`) returns 403 for Token2022
+    /// pump.fun tokens. Fall back to `lite-api.jup.ag` (unauthenticated) for
+    /// swaps involving pump tokens. This is a known undocumented restriction.
+    fn jupiter_base_url_for_swap(&self, input_mint: &str, output_mint: &str) -> &str {
+        let involves_pump = input_mint.ends_with("pump") || output_mint.ends_with("pump");
+        if involves_pump {
+            "https://lite-api.jup.ag"
+        } else {
+            self.jupiter_base_url()
+        }
+    }
+
+    /// Add the `x-api-key` header to a request if configured AND not targeting
+    /// the lite API (which doesn't accept auth headers).
+    fn add_api_key_for_swap(
+        &self,
+        builder: reqwest::RequestBuilder,
+        input_mint: &str,
+        output_mint: &str,
+    ) -> reqwest::RequestBuilder {
+        let involves_pump = input_mint.ends_with("pump") || output_mint.ends_with("pump");
+        if involves_pump {
+            builder // lite API — no auth
+        } else {
+            self.add_api_key(builder)
+        }
+    }
+
     /// Add the `x-api-key` header to a request if configured.
     fn add_api_key(&self, builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         match &self.config.jupiter_api_key {
@@ -173,7 +203,7 @@ impl EdgeExecutor {
     /// Uses RTSE (Real-Time Slippage Estimation) by default. When `slippage_bps` is set
     /// (emergency exits, force-close escalation), passes it explicitly to override RTSE.
     async fn fetch_and_sign_order(&self, order: &SwapOrder) -> anyhow::Result<SignedOrder> {
-        let base = self.jupiter_base_url();
+        let base = self.jupiter_base_url_for_swap(&order.input_mint, &order.output_mint);
         let mut url = format!(
             "{}/ultra/v1/order?inputMint={}&outputMint={}&amount={}&taker={}",
             base, order.input_mint, order.output_mint, order.amount_lamports, self.wallet_pubkey,
@@ -185,8 +215,12 @@ impl EdgeExecutor {
             debug!("RTSE: submitting order without slippageBps — Jupiter will auto-estimate");
         }
 
+        let input_mint = order.input_mint.clone();
+        let output_mint = order.output_mint.clone();
         let resp_text = self
-            .send_with_retry(|| self.add_api_key(self.http.get(&url)))
+            .send_with_retry(|| {
+                self.add_api_key_for_swap(self.http.get(&url), &input_mint, &output_mint)
+            })
             .await?
             .text()
             .await?;
@@ -329,7 +363,7 @@ impl EdgeExecutor {
         signed: &SignedOrder,
         order: &SwapOrder,
     ) -> anyhow::Result<SwapResult> {
-        let base = self.jupiter_base_url();
+        let base = self.jupiter_base_url_for_swap(&order.input_mint, &order.output_mint);
         let execute_url = format!("{}/ultra/v1/execute", base);
 
         debug!(
@@ -345,7 +379,11 @@ impl EdgeExecutor {
         // Do NOT retry the execute POST — it's not idempotent.
         // If it times out, fall through to on-chain verification.
         let resp_result = self
-            .add_api_key(self.http.post(&execute_url).json(&body))
+            .add_api_key_for_swap(
+                self.http.post(&execute_url).json(&body),
+                &order.input_mint,
+                &order.output_mint,
+            )
             .send()
             .await;
 
@@ -638,11 +676,20 @@ impl SwapExecutor for EdgeExecutor {
     }
 
     async fn price(&self, mint: &str) -> anyhow::Result<f64> {
-        let base = self.jupiter_base_url();
+        // Use lite API for pump tokens to avoid 403 on authenticated endpoint
+        let base = if mint.ends_with("pump") {
+            "https://lite-api.jup.ag"
+        } else {
+            self.jupiter_base_url()
+        };
         let url = format!("{}/price/v3?ids={}", base, mint);
 
         let req = self.http.get(&url);
-        let req = self.add_api_key(req);
+        let req = if mint.ends_with("pump") {
+            req
+        } else {
+            self.add_api_key(req)
+        };
         let resp: HashMap<String, PriceEntry> = req.send().await?.json().await?;
 
         let entry = resp
@@ -664,10 +711,20 @@ impl SwapExecutor for EdgeExecutor {
         if mints.is_empty() {
             return Ok(HashMap::new());
         }
-        let base = self.jupiter_base_url();
+        // If any mint is a pump token, use lite API for the whole batch
+        let has_pump = mints.iter().any(|m| m.ends_with("pump"));
+        let base = if has_pump {
+            "https://lite-api.jup.ag"
+        } else {
+            self.jupiter_base_url()
+        };
         let ids = mints.join(",");
         let url = format!("{}/price/v3?ids={}", base, ids);
-        let req = self.add_api_key(self.http.get(&url));
+        let req = if has_pump {
+            self.http.get(&url)
+        } else {
+            self.add_api_key(self.http.get(&url))
+        };
         let resp: HashMap<String, PriceEntry> = req.send().await?.json().await?;
         let mut prices = HashMap::new();
         for (mint, entry) in &resp {
