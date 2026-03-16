@@ -1466,10 +1466,10 @@ pub struct EdgeConfig {
     /// if PumpPortal disconnects, trailing stop continues at time-decay tiers.
     #[serde(default = "default_true")]
     pub wave_analysis_enabled: bool,
-    /// Seconds to observe the trade stream before making an entry decision (default: 10).
+    /// Seconds to observe the trade stream before making an entry decision (default: 5).
     ///
-    /// Two 5-second samples measure volume acceleration. Long enough to see the
-    /// cohort shift from bots → KOLs; short enough that price typically moves ≤15%.
+    /// Two 2.5-second samples measure volume acceleration. Short enough to not
+    /// miss the pump; long enough to see initial sniper vs organic cohort split.
     #[serde(default = "default_wave_observation_secs")]
     pub wave_observation_secs: u64,
     /// Minimum KOL percentage to allow entry (default: 15.0).
@@ -1736,8 +1736,10 @@ fn default_adaptive_wallet_min_entries() -> u32 {
 fn default_adaptive_source_min_trades() -> u32 {
     20
 }
+/// 5s observation: two 2.5s samples for acceleration. Short enough to not
+/// miss the pump, long enough to see initial cohort composition.
 fn default_wave_observation_secs() -> u64 {
-    10
+    5
 }
 fn default_wave_min_kol_pct() -> f64 {
     15.0

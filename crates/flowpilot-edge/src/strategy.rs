@@ -3022,21 +3022,23 @@ impl EdgeStrategy {
                 if let Some(ref wave) = self.wave_analyzer {
                     for (id, mint) in &open_mints_for_wave {
                         let ceiling = if let Some(snap) = wave.snapshot(mint).await {
-                            // Whale dump → immediate exit
-                            if snap.largest_sell_pct > 2.0 {
+                            // Whale dump → immediate exit (5%+ of pool in one sell)
+                            if snap.largest_sell_pct > 5.0 {
                                 Some(Decimal::ZERO)
                             } else {
                                 let mut trail_ceiling = dec!(100); // effectively no cap
-                                // Volume decelerating → halve the trail
+                                // Volume decelerating → gentle tightening (0.7x)
+                                // Allows healthy consolidation, catches sustained decline
                                 if snap.volume_accel < 0.0 {
-                                    trail_ceiling *= dec!(0.5);
+                                    trail_ceiling *= dec!(0.7);
                                 }
-                                // Heavy selling in last 10s → tighten further
+                                // Heavy selling in last 10s → aggressive tightening
                                 if snap.sell_ratio_10s > 3.0 {
                                     trail_ceiling *= dec!(0.3);
                                 }
                                 // Smart money gone from an active stream → tighten
-                                if snap.kol_pct == 0.0 && snap.trade_count > 5 {
+                                // Needs 15+ trades to be meaningful (5 is too noisy)
+                                if snap.kol_pct == 0.0 && snap.trade_count > 15 {
                                     trail_ceiling *= dec!(0.5);
                                 }
                                 // Only apply if significantly tighter than uncapped (100%)
@@ -5499,21 +5501,19 @@ impl EdgeStrategy {
                 tokio::time::sleep(Duration::from_secs(self.config.wave_observation_secs)).await;
 
                 if let Some(snap) = wave.snapshot(&mint).await {
+                    // Only hard gate: sniper domination. Other signals (accel, KOL %)
+                    // are too noisy for entry gating with a small KOL list and short
+                    // observation window. They're better suited for exit tightening.
                     let dominated_by_snipers = snap.sniper_pct > self.config.wave_max_sniper_pct;
-                    let no_smart_money = snap.kol_pct == 0.0 && snap.trade_count > 20;
-                    let wave_dying = snap.volume_accel <= 0.0;
 
-                    if dominated_by_snipers || no_smart_money || wave_dying {
+                    if dominated_by_snipers {
                         debug!(
                             mint = %mint,
                             sniper_pct = snap.sniper_pct,
                             kol_pct = snap.kol_pct,
                             volume_accel = snap.volume_accel,
                             trade_count = snap.trade_count,
-                            dominated_by_snipers,
-                            no_smart_money,
-                            wave_dying,
-                            "wave analysis: SKIP"
+                            "wave analysis: SKIP — sniper dominated"
                         );
                         wave.unsubscribe(&mint).await;
                         self.pending_entries.remove(&mint);

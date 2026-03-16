@@ -1505,7 +1505,7 @@ mod tests {
             adaptive_source_min_trades: 20,
             scout_pre_screen: true,
             wave_analysis_enabled: false,
-            wave_observation_secs: 10,
+            wave_observation_secs: 5,
             wave_min_kol_pct: 15.0,
             wave_max_sniper_pct: 60.0,
         }
