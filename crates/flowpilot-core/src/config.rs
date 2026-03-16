@@ -1338,6 +1338,19 @@ pub struct EdgeConfig {
     #[serde(default = "default_edge_stagnation_threshold")]
     pub stagnation_exit_threshold_pct: Decimal,
 
+    // ── Quick profit exit ──
+    /// Minimum USD profit to trigger immediate exit. 0 = disabled (default: 0.50).
+    #[serde(default = "default_quick_profit_usd")]
+    pub quick_profit_usd: Decimal,
+    /// Minimum position age (seconds) before quick profit activates (default: 120).
+    #[serde(default = "default_quick_profit_min_age_secs")]
+    pub quick_profit_min_age_secs: u64,
+
+    // ── Helius Enhanced WebSocket ──
+    /// Enable Helius Enhanced WS for real-time copy wallet monitoring (default: false).
+    #[serde(default)]
+    pub helius_ws_enabled: bool,
+
     // ── Capital deployment ──
     /// Percentage of effective budget to keep liquid (not deployed). 0 = fully deploy.
     #[serde(default = "default_edge_deploy_reserve")]
@@ -1682,6 +1695,12 @@ fn default_edge_stagnation_after_mins() -> u64 {
 }
 fn default_edge_stagnation_threshold() -> Decimal {
     rust_decimal_macros::dec!(3.0)
+}
+fn default_quick_profit_usd() -> Decimal {
+    rust_decimal_macros::dec!(0.50)
+}
+fn default_quick_profit_min_age_secs() -> u64 {
+    120
 }
 fn default_edge_deploy_reserve() -> Decimal {
     rust_decimal_macros::dec!(10.0)

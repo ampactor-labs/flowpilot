@@ -80,6 +80,12 @@ pub struct EdgeDeps {
     /// Wallet keypair for signing transactions (e.g., closing empty ATAs).
     /// Only needed in live mode; None in paper mode.
     pub wallet_keypair: Option<Arc<solana_sdk::signer::keypair::Keypair>>,
+    /// Helius Enhanced WebSocket wallet trade receiver.
+    ///
+    /// Populated when `helius_ws_enabled = true` and `helius_api_key` is set.
+    /// Provides a second source of real-time copy-wallet signals alongside
+    /// PumpPortal.  Consumed in `drain_wallet_trades()` every fast tick.
+    pub helius_wallet_trade_rx: Option<tokio::sync::mpsc::Receiver<WalletTrade>>,
 }
 
 /// Edge trading strategy with on-chain exits and multi-source scoring.
@@ -279,6 +285,7 @@ impl EdgeStrategy {
     /// - min_signal_score, trailing_stop_pct, pumpfun_trailing_stop_pct
     /// - hard_stop_loss_pct, take_profit_tier1/2/3_pct
     /// - stagnation_exit_after_mins, stagnation_exit_threshold_pct
+    /// - quick_profit_usd, quick_profit_min_age_secs
     /// - max_position_age_hours, max_entries_per_scan
     /// - slippage_entry_bps, slippage_exit_bps, slippage_emergency_bps
     /// - min_liquidity_usd, min_volume_24h, min_price_change_1h
@@ -436,6 +443,20 @@ impl EdgeStrategy {
                 self.config.stagnation_exit_threshold_pct, new_edge.stagnation_exit_threshold_pct
             ));
             self.config.stagnation_exit_threshold_pct = new_edge.stagnation_exit_threshold_pct;
+        }
+        if self.config.quick_profit_usd != new_edge.quick_profit_usd {
+            info!(
+                "♻️  quick_profit_usd: {} → {}",
+                self.config.quick_profit_usd, new_edge.quick_profit_usd
+            );
+            self.config.quick_profit_usd = new_edge.quick_profit_usd;
+        }
+        if self.config.quick_profit_min_age_secs != new_edge.quick_profit_min_age_secs {
+            info!(
+                "♻️  quick_profit_min_age_secs: {} → {}",
+                self.config.quick_profit_min_age_secs, new_edge.quick_profit_min_age_secs
+            );
+            self.config.quick_profit_min_age_secs = new_edge.quick_profit_min_age_secs;
         }
         if self.config.max_position_age_hours != new_edge.max_position_age_hours {
             changes.push(format!(
@@ -2065,7 +2086,10 @@ impl EdgeStrategy {
         // 2c. HARD STOP-LOSS: force-close positions that dropped too far from entry
         self.check_hard_stop_loss().await;
 
-        // 2d. STAGNATION EXIT: close positions that haven't moved after the hold window
+        // 2d. QUICK PROFIT EXIT: lock in small gains before they reverse
+        self.check_quick_profit_exit().await;
+
+        // 2e. STAGNATION EXIT: close positions that haven't moved after the hold window
         self.check_stagnation_exit().await;
 
         // 3. AGE CHECK: force-close expired positions

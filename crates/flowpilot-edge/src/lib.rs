@@ -16,6 +16,7 @@ pub mod copy_trader;
 pub mod curve_tracker;
 pub mod dev_intel;
 pub mod executor;
+pub mod helius_stream;
 pub mod holder_intel;
 pub mod intel;
 pub mod jito;

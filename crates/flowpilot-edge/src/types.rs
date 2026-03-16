@@ -347,6 +347,8 @@ pub enum CloseReason {
     ExitPlacementRollbackFailed,
     /// Position stagnated: held too long without reaching minimum gain threshold.
     Stagnation,
+    /// Quick profit exit: position met minimum USD profit threshold.
+    QuickProfit,
     /// Dump detected via real-time stream (large sell or rapid sell-off).
     DumpDetected,
     /// Scout dump failed — tokens stranded on-chain, awaiting recovery.

@@ -532,22 +532,20 @@ impl EdgeScanner {
         candidates
     }
 
-    /// Micro-budget scanner: skips Jupiter endpoints, focuses on fresh
-    /// micro-cap tokens from DexScreener only, then filters by market cap
-    /// and token age.
+    /// Micro-budget scanner: skips Jupiter and DexScreener boosted endpoints,
+    /// focuses on fresh new-listing micro-cap tokens only, then filters by
+    /// market cap and token age.
     async fn scan_micro(&self) -> Vec<EdgeCandidate> {
-        let (dex_candidates, new_listing_candidates) = tokio::join!(
-            self.scan_dexscreener(),
-            self.scan_dexscreener_new_listings()
-        );
+        // Only new listings — boosted tokens are paid promotions that
+        // correlate with wanting exit liquidity, not genuine momentum.
+        let new_listing_candidates = self.scan_dexscreener_new_listings().await;
 
         let max_mcap = self.config.scanner_max_mcap_usd;
         let max_age_secs = (self.config.scanner_max_age_hours * 3600.0) as i64;
         let now = chrono::Utc::now().timestamp();
 
-        let candidates: Vec<EdgeCandidate> = dex_candidates
+        let candidates: Vec<EdgeCandidate> = new_listing_candidates
             .into_iter()
-            .chain(new_listing_candidates)
             .filter(|c| c.market_cap.is_none_or(|mc| mc < max_mcap))
             .filter(|c| {
                 c.creation_timestamp
