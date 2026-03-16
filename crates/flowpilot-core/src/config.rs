@@ -1512,6 +1512,16 @@ impl EdgeConfig {
             dec!(50)
         };
 
+        // Ensure worst-case exit (hard stop) still clears min_exit_order_usd.
+        // E.g. hard_stop=15%, min_exit=$5 → min entry = $5 / 0.85 = $5.88
+        let worst_case_pct = dec!(1) - self.hard_stop_loss_pct / dec!(100);
+        let min_viable_entry = if worst_case_pct > Decimal::ZERO {
+            (self.min_exit_order_usd / worst_case_pct).ceil()
+        } else {
+            self.min_exit_order_usd
+        };
+        let target = target.max(min_viable_entry);
+
         let reserve = budget_usd * self.deploy_reserve_pct / dec!(100);
         let deployable = (budget_usd - reserve).max(Decimal::ZERO);
         let raw_slots = if target > Decimal::ZERO {

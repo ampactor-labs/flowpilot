@@ -482,6 +482,20 @@ impl EdgeStrategy {
             ));
             self.config.scout_pre_screen = new_edge.scout_pre_screen;
         }
+        if self.config.max_creator_deploys_24h != new_edge.max_creator_deploys_24h {
+            changes.push(format!(
+                "max_creator_deploys_24h: {} -> {}",
+                self.config.max_creator_deploys_24h, new_edge.max_creator_deploys_24h
+            ));
+            self.config.max_creator_deploys_24h = new_edge.max_creator_deploys_24h;
+        }
+        if (self.config.max_top1_holder_pct - new_edge.max_top1_holder_pct).abs() > f64::EPSILON {
+            changes.push(format!(
+                "max_top1_holder_pct: {} -> {}",
+                self.config.max_top1_holder_pct, new_edge.max_top1_holder_pct
+            ));
+            self.config.max_top1_holder_pct = new_edge.max_top1_holder_pct;
+        }
 
         // ── Adaptive feedback ──
         if self.config.adaptive_wallets != new_edge.adaptive_wallets {
@@ -2089,10 +2103,8 @@ impl EdgeStrategy {
     async fn slow_tick(&mut self) -> anyhow::Result<()> {
         self.slow_tick_count += 1;
 
-        // Config hot-reload check (every 6th slow tick ~3 min)
-        if self.slow_tick_count.is_multiple_of(6) {
-            self.check_config_reload().await;
-        }
+        // Config hot-reload check (every slow tick ~30s)
+        self.check_config_reload().await;
 
         // Budget reconciliation (live mode, every slow tick)
         if !self.config.paper_mode
