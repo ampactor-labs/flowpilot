@@ -433,6 +433,10 @@ pub enum EdgeCommand {
     Config(oneshot::Sender<String>),
     /// Check SOL gas balance + runway. Response via oneshot.
     GasCheck(oneshot::Sender<String>),
+    /// Query analytics snapshot (source breakdown, Kelly, expectancy). Response via oneshot.
+    Stats(oneshot::Sender<String>),
+    /// Query full wallet ranking with adaptive tiers. Response via oneshot.
+    Wallets(oneshot::Sender<String>),
     /// Reset positions + PnL (after manual cleanup).
     Reset,
 }

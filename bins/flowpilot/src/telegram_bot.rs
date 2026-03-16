@@ -304,6 +304,8 @@ async fn handle_edge_message(
         }
         "config" => handle_edge_config(&command_tx).await,
         "gas" => handle_edge_gas(&command_tx).await,
+        "stats" => handle_edge_stats(&command_tx).await,
+        "wallets" => handle_edge_wallets(&command_tx).await,
         "reset" => {
             let _ = command_tx.send(EdgeCommand::Reset);
             "Resetting positions and PnL...".to_string()
@@ -364,6 +366,34 @@ async fn handle_edge_gas(tx: &mpsc::UnboundedSender<EdgeCommand>) -> String {
         Ok(Ok(msg)) => msg,
         Ok(Err(_)) => "Edge strategy dropped the response.".to_string(),
         Err(_) => "Timed out waiting for gas check.".to_string(),
+    }
+}
+
+/// Query analytics stats via oneshot channel.
+async fn handle_edge_stats(tx: &mpsc::UnboundedSender<EdgeCommand>) -> String {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if tx.send(EdgeCommand::Stats(reply_tx)).is_err() {
+        return "Edge strategy not running.".to_string();
+    }
+
+    match tokio::time::timeout(std::time::Duration::from_secs(5), reply_rx).await {
+        Ok(Ok(msg)) => msg,
+        Ok(Err(_)) => "Edge strategy dropped the response.".to_string(),
+        Err(_) => "Timed out waiting for stats.".to_string(),
+    }
+}
+
+/// Query wallet rankings via oneshot channel.
+async fn handle_edge_wallets(tx: &mpsc::UnboundedSender<EdgeCommand>) -> String {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if tx.send(EdgeCommand::Wallets(reply_tx)).is_err() {
+        return "Edge strategy not running.".to_string();
+    }
+
+    match tokio::time::timeout(std::time::Duration::from_secs(5), reply_rx).await {
+        Ok(Ok(msg)) => msg,
+        Ok(Err(_)) => "Edge strategy dropped the response.".to_string(),
+        Err(_) => "Timed out waiting for wallet rankings.".to_string(),
     }
 }
 
@@ -445,6 +475,8 @@ fn format_edge_status(snap: &EdgeStatusSnapshot) -> String {
 fn format_edge_help() -> String {
     "\
 /edge or /edge status — Show positions, PnL, budget
+/edge stats — Analytics: source breakdown, Kelly, expectancy
+/edge wallets — Full wallet ranking with adaptive tiers
 /edge close <symbol> — Force-close position by symbol
 /edge close all — Force-close all positions
 /edge pause — Stop new entries (exits still run)

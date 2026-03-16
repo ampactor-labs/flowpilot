@@ -948,7 +948,7 @@ impl EdgePositionManager {
 
     /// Progressive position size reduction during session drawdowns.
     /// Returns multiplier: 1.0 (0-5%), 0.8 (5-10%), 0.6 (10-15%), 0.4 (15-20%), 0.0 (>20%).
-    fn drawdown_scale_factor(&self) -> Decimal {
+    pub fn drawdown_scale_factor(&self) -> Decimal {
         if !self.config.adaptive_drawdown_scaling {
             return Decimal::ONE;
         }
@@ -984,7 +984,7 @@ impl EdgePositionManager {
 
     /// Half-Kelly criterion from rolling closed trade history.
     /// Returns multiplier clamped to [0.5, 2.0]. Returns 1.0 if insufficient data.
-    fn kelly_multiplier(&self) -> Decimal {
+    pub fn kelly_multiplier(&self) -> Decimal {
         if !self.config.kelly_enabled {
             return Decimal::ONE;
         }

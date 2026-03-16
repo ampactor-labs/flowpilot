@@ -39,7 +39,7 @@ use crate::solana_tracker::SolanaTrackerClient;
 use crate::types::{
     CloseReason, EdgeCandidate, EdgeCommand, EdgeStatusSnapshot, NewPosition, Position,
     PositionStatus, SafetyGate, SignalSource, SourcePerf, SwapExecutor, SwapOrder, TokenScanner,
-    TriggerManager, TriggerOrderStatus, USDC_MINT, WSOL_MINT,
+    TriggerManager, TriggerOrderStatus, USDC_MINT, WSOL_MINT, WalletRank,
 };
 
 /// Injected dependencies for EdgeStrategy construction.
@@ -759,6 +759,12 @@ impl EdgeStrategy {
                     "No RPC client configured.".to_string()
                 };
                 let _ = reply.send(msg);
+            }
+            EdgeCommand::Stats(reply) => {
+                let _ = reply.send(self.build_stats_string());
+            }
+            EdgeCommand::Wallets(reply) => {
+                let _ = reply.send(self.build_wallets_string());
             }
             EdgeCommand::Reset => {
                 info!("resetting edge positions via Telegram");
@@ -6103,6 +6109,243 @@ impl EdgeStrategy {
         // Sort by PnL ascending (worst first) so toxic wallets are visible
         entries.sort_by(|a, b| a.4.cmp(&b.4));
         entries
+    }
+
+    /// Build formatted analytics string for /edge stats.
+    fn build_stats_string(&self) -> String {
+        let (total_pnl, _open, closed_count, win_rate) = self.positions.summary();
+        if closed_count == 0 {
+            return "No closed trades yet.".to_string();
+        }
+
+        let expectancy = if closed_count > 0 {
+            total_pnl / Decimal::from(closed_count as u64)
+        } else {
+            Decimal::ZERO
+        };
+
+        let drawdown_scale = self.positions.drawdown_scale_factor();
+        let kelly_fraction = self.positions.kelly_multiplier();
+
+        // Source breakdown from closed positions
+        let mut source_stats: std::collections::HashMap<String, (u32, u32, Decimal)> =
+            std::collections::HashMap::new();
+        // Hold time tracking
+        let mut win_hold_secs: Vec<i64> = Vec::new();
+        let mut loss_hold_secs: Vec<i64> = Vec::new();
+
+        for p in self.positions.all_positions() {
+            if !matches!(p.status, PositionStatus::Closed(_)) {
+                continue;
+            }
+            let source = p.source_tag.as_deref().unwrap_or("unknown");
+            let canonical = if source.starts_with("CopyTrade") {
+                "copy"
+            } else if source == "PumpFunGraduated" {
+                "grad"
+            } else if source == "BondingCurveEntry" {
+                "curve"
+            } else {
+                "scan"
+            };
+
+            let exit_value: Decimal = p.partial_exits.iter().map(|e| e.usd_received).sum();
+            let pnl = exit_value - p.entry_amount_usd;
+            let is_win = pnl > Decimal::ZERO;
+
+            let entry = source_stats.entry(canonical.to_string()).or_default();
+            entry.0 += 1; // total
+            if is_win {
+                entry.1 += 1; // wins
+            }
+            entry.2 += pnl; // total pnl
+
+            // Hold time
+            let close_time = p
+                .partial_exits
+                .last()
+                .map(|e| e.timestamp)
+                .unwrap_or(p.opened_at);
+            let hold = close_time - p.opened_at;
+            if is_win {
+                win_hold_secs.push(hold);
+            } else {
+                loss_hold_secs.push(hold);
+            }
+        }
+
+        let mut lines = Vec::new();
+        lines.push(format!("Edge Analytics ({} trades)", closed_count));
+        lines.push(format!(
+            "Win Rate: {:.0}% | Expectancy: {}${:.2}/trade",
+            win_rate * 100.0,
+            if expectancy >= Decimal::ZERO { "+" } else { "" },
+            expectancy,
+        ));
+        lines.push(format!(
+            "Kelly: {} | Drawdown Scale: {}x",
+            kelly_fraction, drawdown_scale,
+        ));
+
+        // Hold time averages
+        let avg_win_hold = if win_hold_secs.is_empty() {
+            0
+        } else {
+            win_hold_secs.iter().sum::<i64>() / win_hold_secs.len() as i64 / 60
+        };
+        let avg_loss_hold = if loss_hold_secs.is_empty() {
+            0
+        } else {
+            loss_hold_secs.iter().sum::<i64>() / loss_hold_secs.len() as i64 / 60
+        };
+        lines.push(format!(
+            "Avg Hold: {}min (W) / {}min (L)",
+            avg_win_hold, avg_loss_hold,
+        ));
+
+        // Source breakdown
+        if !source_stats.is_empty() {
+            lines.push(String::new());
+            lines.push("By Source:".to_string());
+            let mut sources: Vec<_> = source_stats.into_iter().collect();
+            sources.sort_by(|a, b| b.1.2.cmp(&a.1.2)); // sort by total PnL desc
+            for (src, (total, wins, pnl)) in &sources {
+                let src_win_rate = if *total > 0 {
+                    *wins as f64 / *total as f64 * 100.0
+                } else {
+                    0.0
+                };
+                let avg = if *total > 0 {
+                    *pnl / Decimal::from(*total as u64)
+                } else {
+                    Decimal::ZERO
+                };
+                let override_tag = self
+                    .source_weight_overrides
+                    .get(src)
+                    .map(|w| format!(" [{}x]", w))
+                    .unwrap_or_default();
+                lines.push(format!(
+                    "  {:5} {:.0}% | {} trades | avg {}${:.2}{}",
+                    src,
+                    src_win_rate,
+                    total,
+                    if avg >= Decimal::ZERO { "+" } else { "" },
+                    avg,
+                    override_tag,
+                ));
+            }
+        }
+
+        // Best/worst wallet
+        if !self.wallet_perf.is_empty() {
+            let best = self
+                .wallet_perf
+                .iter()
+                .filter(|(_, p)| p.entries > 0)
+                .max_by_key(|(_, p)| p.total_pnl_usd);
+            let worst = self
+                .wallet_perf
+                .iter()
+                .filter(|(_, p)| p.entries > 0)
+                .min_by_key(|(_, p)| p.total_pnl_usd);
+            if let Some((addr, perf)) = best {
+                let short = if addr.len() > 8 {
+                    format!("{}...", &addr[..6])
+                } else {
+                    addr.clone()
+                };
+                lines.push(format!(
+                    "\nBest Wallet:  {} +${:.2} ({} trades)",
+                    short, perf.total_pnl_usd, perf.entries,
+                ));
+            }
+            if let Some((addr, perf)) = worst {
+                let short = if addr.len() > 8 {
+                    format!("{}...", &addr[..6])
+                } else {
+                    addr.clone()
+                };
+                lines.push(format!(
+                    "Worst Wallet: {} ${:.2} ({} trades)",
+                    short, perf.total_pnl_usd, perf.entries,
+                ));
+            }
+        }
+
+        lines.join("\n")
+    }
+
+    /// Build formatted wallet ranking string for /edge wallets.
+    fn build_wallets_string(&self) -> String {
+        if self.wallet_perf.is_empty() {
+            return "No wallet performance data.".to_string();
+        }
+
+        let mut wallets: Vec<_> = self
+            .wallet_perf
+            .iter()
+            .filter(|(_, p)| p.entries > 0)
+            .collect();
+        wallets.sort_by(|a, b| b.1.total_pnl_usd.cmp(&a.1.total_pnl_usd));
+
+        let mut lines = Vec::new();
+        lines.push(format!("Wallet Rankings ({}):", wallets.len()));
+        lines.push(String::new());
+
+        for (addr, perf) in &wallets {
+            let short = if addr.len() > 8 {
+                format!("{}..{}", &addr[..4], &addr[addr.len() - 4..])
+            } else {
+                (*addr).clone()
+            };
+            let win_pct = if perf.entries > 0 {
+                perf.wins as f64 / perf.entries as f64 * 100.0
+            } else {
+                0.0
+            };
+            let rank_tag = match perf.rank {
+                WalletRank::Top => "[TOP]",
+                WalletRank::Middle => "",
+                WalletRank::Bottom => "[BOT]",
+                WalletRank::Demoted => "[SKIP]",
+            };
+            let streak_tag = if perf.consecutive_streak >= 2 {
+                format!(" W{}", perf.consecutive_streak)
+            } else if perf.consecutive_streak <= -2 {
+                format!(" L{}", perf.consecutive_streak.abs())
+            } else {
+                String::new()
+            };
+            let pnl_sign = if perf.total_pnl_usd >= Decimal::ZERO {
+                "+"
+            } else {
+                ""
+            };
+            lines.push(format!(
+                "  {} {}/{}/{} {:.0}% {}${:.2}{} {}",
+                short,
+                perf.entries,
+                perf.wins,
+                perf.losses,
+                win_pct,
+                pnl_sign,
+                perf.total_pnl_usd,
+                streak_tag,
+                rank_tag,
+            ));
+        }
+
+        if self.config.adaptive_wallets {
+            lines.push(format!(
+                "\nAdaptive: ON (min {} entries)",
+                self.config.adaptive_wallet_min_entries,
+            ));
+        } else {
+            lines.push("\nAdaptive: OFF".to_string());
+        }
+
+        lines.join("\n")
     }
 
     /// Rerank copy-trade wallets by realized PnL. Called on slow tick.
