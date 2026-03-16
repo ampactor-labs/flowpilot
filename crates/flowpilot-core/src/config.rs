@@ -1435,34 +1435,36 @@ pub struct EdgeConfig {
     /// Progressive position reduction during session drawdowns (default: true).
     #[serde(default = "default_true")]
     pub adaptive_drawdown_scaling: bool,
-    /// Kelly criterion position sizing from rolling trade history (default: false).
-    #[serde(default)]
+    /// Kelly criterion position sizing from rolling trade history (default: true).
+    /// Safety guard: only activates after `kelly_min_trades` closed trades.
+    #[serde(default = "default_true")]
     pub kelly_enabled: bool,
     /// Minimum closed trades before Kelly activates (default: 10).
     #[serde(default = "default_kelly_min_trades")]
     pub kelly_min_trades: u32,
-    /// Adaptive wallet ranking by cumulative P&L (default: false).
-    #[serde(default)]
+    /// Adaptive wallet ranking by cumulative P&L (default: true).
+    /// Safety guard: only activates after `adaptive_wallet_min_entries` entries per wallet.
+    #[serde(default = "default_true")]
     pub adaptive_wallets: bool,
     /// Minimum wallet entries before ranking applies (default: 3).
     #[serde(default = "default_adaptive_wallet_min_entries")]
     pub adaptive_wallet_min_entries: u32,
-    /// Adaptive source quality weighting (default: false).
-    #[serde(default)]
+    /// Adaptive source quality weighting (default: true).
+    /// Safety guard: only activates after `adaptive_source_min_trades` trades per source.
+    #[serde(default = "default_true")]
     pub adaptive_source_weights: bool,
     /// Minimum trades per source before weight adjusts (default: 20).
     #[serde(default = "default_adaptive_source_min_trades")]
     pub adaptive_source_min_trades: u32,
 
     // ── Wave analysis ──
-    /// Enable trade-stream wave analysis for entry timing and exit tightening.
+    /// Enable trade-stream wave analysis for entry timing and exit tightening (default: true).
     ///
     /// When enabled, the strategy subscribes to PumpPortal token trade streams per
     /// mint, observes buyer cohort composition and volume acceleration, and uses
-    /// that signal to gate entries and tighten trailing stops. Defaults to `false`
-    /// because this is new functionality that has not yet been validated in production.
-    /// Explicitly set to `true` to enable.
-    #[serde(default)]
+    /// that signal to gate entries and tighten trailing stops. Graceful degradation:
+    /// if PumpPortal disconnects, trailing stop continues at time-decay tiers.
+    #[serde(default = "default_true")]
     pub wave_analysis_enabled: bool,
     /// Seconds to observe the trade stream before making an entry decision (default: 10).
     ///
@@ -1530,7 +1532,7 @@ fn default_edge_max_positions() -> usize {
     4
 }
 fn default_edge_seed_budget() -> Decimal {
-    rust_decimal_macros::dec!(20.00)
+    rust_decimal_macros::dec!(50.00)
 }
 fn default_edge_min_signal_score() -> f64 {
     0.3
@@ -1572,7 +1574,7 @@ fn default_edge_daily_summary_hour() -> u8 {
     0
 }
 fn default_edge_circuit_breaker() -> Decimal {
-    rust_decimal_macros::dec!(25.0)
+    rust_decimal_macros::dec!(35.0)
 }
 fn default_edge_slippage_entry() -> u16 {
     100
@@ -1630,7 +1632,7 @@ fn default_edge_min_exit_order_usd() -> Decimal {
     rust_decimal_macros::dec!(5.00)
 }
 fn default_edge_min_token_age_hours() -> f64 {
-    1.0
+    0.25
 }
 fn default_edge_min_sol_reserve() -> f64 {
     0.01
@@ -1645,10 +1647,10 @@ fn default_edge_stagnation_after_mins() -> u64 {
     60
 }
 fn default_edge_stagnation_threshold() -> Decimal {
-    rust_decimal_macros::dec!(5.0)
+    rust_decimal_macros::dec!(3.0)
 }
 fn default_edge_deploy_reserve() -> Decimal {
-    rust_decimal_macros::dec!(25.0)
+    rust_decimal_macros::dec!(10.0)
 }
 fn default_edge_max_entries() -> usize {
     2
@@ -1717,7 +1719,7 @@ fn default_dump_pattern_window() -> u64 {
     60
 }
 fn default_max_bundler_pct() -> f64 {
-    30.0
+    15.0
 }
 fn default_copy_trade_poll_interval() -> u64 {
     60
