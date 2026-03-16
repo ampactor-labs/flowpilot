@@ -532,6 +532,39 @@ impl EdgeScanner {
         candidates
     }
 
+    /// Micro-budget scanner: skips Jupiter endpoints, focuses on fresh
+    /// micro-cap tokens from DexScreener only, then filters by market cap
+    /// and token age.
+    async fn scan_micro(&self) -> Vec<EdgeCandidate> {
+        let (dex_candidates, new_listing_candidates) = tokio::join!(
+            self.scan_dexscreener(),
+            self.scan_dexscreener_new_listings()
+        );
+
+        let max_mcap = self.config.scanner_max_mcap_usd;
+        let max_age_secs = (self.config.scanner_max_age_hours * 3600.0) as i64;
+        let now = chrono::Utc::now().timestamp();
+
+        let candidates: Vec<EdgeCandidate> = dex_candidates
+            .into_iter()
+            .chain(new_listing_candidates)
+            .filter(|c| c.market_cap.is_none_or(|mc| mc < max_mcap))
+            .filter(|c| {
+                c.creation_timestamp
+                    .is_none_or(|ts| (now - ts) < max_age_secs)
+            })
+            .collect();
+
+        tracing::info!(
+            count = candidates.len(),
+            max_mcap,
+            max_age_secs,
+            "Micro scan filtered candidates"
+        );
+
+        candidates
+    }
+
     /// Enrich a list of mint addresses via DexScreener pairs API.
     ///
     /// Reuses the same enrichment pipeline as `scan_dexscreener_new_listings()`.
@@ -631,23 +664,28 @@ impl EdgeScanner {
 #[async_trait::async_trait]
 impl TokenScanner for EdgeScanner {
     async fn scan(&self) -> anyhow::Result<Vec<EdgeCandidate>> {
-        let (jup_candidates, dex_candidates, new_listing_candidates) = tokio::join!(
-            self.scan_jupiter(),
-            self.scan_dexscreener(),
-            self.scan_dexscreener_new_listings()
-        );
+        let all_candidates: Vec<EdgeCandidate> = if self.config.scanner_micro_mode {
+            self.scan_micro().await
+        } else {
+            let (jup_candidates, dex_candidates, new_listing_candidates) = tokio::join!(
+                self.scan_jupiter(),
+                self.scan_dexscreener(),
+                self.scan_dexscreener_new_listings()
+            );
 
-        tracing::info!(
-            jupiter = jup_candidates.len(),
-            dexscreener = dex_candidates.len(),
-            new_listings = new_listing_candidates.len(),
-            "Raw scan results"
-        );
+            tracing::info!(
+                jupiter = jup_candidates.len(),
+                dexscreener = dex_candidates.len(),
+                new_listings = new_listing_candidates.len(),
+                "Raw scan results"
+            );
 
-        let all_candidates = jup_candidates
-            .into_iter()
-            .chain(dex_candidates)
-            .chain(new_listing_candidates);
+            jup_candidates
+                .into_iter()
+                .chain(dex_candidates)
+                .chain(new_listing_candidates)
+                .collect()
+        };
 
         // Deduplicate by mint — keep candidate with higher organic_score
         let mut deduped: HashMap<String, EdgeCandidate> = HashMap::new();
@@ -800,6 +838,10 @@ mod tests {
             wave_observation_secs: 5,
             wave_min_kol_pct: 15.0,
             wave_max_sniper_pct: 60.0,
+            scanner_micro_mode: false,
+            scanner_max_mcap_usd: 500_000.0,
+            scanner_max_age_hours: 2.0,
+            tier1_reserved_slots: 3,
         }
     }
 

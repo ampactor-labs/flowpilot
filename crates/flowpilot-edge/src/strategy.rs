@@ -105,6 +105,8 @@ pub struct EdgeStrategy {
     state: StrategyState,
     /// Unix timestamp of the most recent losing exit (for loss cooldown).
     last_loss_exit_at: Option<i64>,
+    /// Unix timestamp of the most recent wallet trade signal from PumpPortal.
+    last_wallet_trade_at: i64,
     /// Command receiver for remote control (Telegram /edge commands).
     command_rx: Option<tokio::sync::mpsc::UnboundedReceiver<EdgeCommand>>,
     /// PumpPortal graduated token receiver.
@@ -225,6 +227,7 @@ impl EdgeStrategy {
             last_daily_summary_date: None,
             state: StrategyState::Initializing,
             last_loss_exit_at: None,
+            last_wallet_trade_at: 0,
             command_rx: deps.command_rx,
             pumpfun_rx: deps.pumpfun_rx,
             wallet_trade_rx: deps.wallet_trade_rx,
@@ -4036,17 +4039,9 @@ impl EdgeStrategy {
         let dynamic_max = self.positions.dynamic_max_positions();
         let open_count = self.positions.open_count();
 
-        // Reserve 1 slot for real-time signals if none exist yet
-        let has_realtime = self.positions.open_positions().iter().any(|p| {
-            p.source_tag.as_deref().is_some_and(|s| {
-                s == "PumpFunGraduated" || s == "BondingCurveEntry" || s.starts_with("CopyTrade")
-            })
-        });
-        let scanner_max = if has_realtime || dynamic_max <= 1 {
-            dynamic_max
-        } else {
-            dynamic_max.saturating_sub(1)
-        };
+        // Reserve slots for Tier 1 signals (graduates, copy trades).
+        // Scanner candidates can only fill slots beyond this reservation.
+        let scanner_max = dynamic_max.saturating_sub(self.config.tier1_reserved_slots);
         let available_slots = scanner_max.saturating_sub(open_count);
         if available_slots == 0 {
             debug!(
@@ -4144,93 +4139,40 @@ impl EdgeStrategy {
         }
 
         // Add copy trade signals (if enabled) — enrich via DexScreener for symbol/price
-        match self.copy_trader.check_wallet_activity().await {
-            Ok(copy_signals) => {
-                if !copy_signals.is_empty() {
-                    let mints: Vec<String> = copy_signals.iter().map(|s| s.mint.clone()).collect();
-                    // Build mint→source map so enrichment drops don't misalign
-                    let source_map: HashMap<String, SignalSource> = copy_signals
-                        .iter()
-                        .map(|s| (s.mint.clone(), s.source.clone()))
-                        .collect();
-                    // Enrich via DexScreener to populate symbol, price, liquidity
-                    let enriched = self
-                        .scanner
-                        .enrich_mints(mints, SignalSource::JupiterRecent)
-                        .await;
-                    // Re-attach the original CopyTrade source by mint (not index)
-                    for mut candidate in enriched.into_iter() {
-                        if let Some(source) = source_map.get(&candidate.mint) {
-                            candidate.source = source.clone();
+        // Only poll Helius/SolanaTracker if PumpPortal wallet stream is unavailable or stale (>5min silence)
+        let pumpportal_wallet_active = self.wallet_trade_rx.is_some()
+            && (chrono::Utc::now().timestamp() - self.last_wallet_trade_at) < 300;
+        if !pumpportal_wallet_active {
+            match self.copy_trader.check_wallet_activity().await {
+                Ok(copy_signals) => {
+                    if !copy_signals.is_empty() {
+                        let mints: Vec<String> =
+                            copy_signals.iter().map(|s| s.mint.clone()).collect();
+                        // Build mint→source map so enrichment drops don't misalign
+                        let source_map: HashMap<String, SignalSource> = copy_signals
+                            .iter()
+                            .map(|s| (s.mint.clone(), s.source.clone()))
+                            .collect();
+                        // Enrich via DexScreener to populate symbol, price, liquidity
+                        let enriched = self
+                            .scanner
+                            .enrich_mints(mints, SignalSource::JupiterRecent)
+                            .await;
+                        // Re-attach the original CopyTrade source by mint (not index)
+                        for mut candidate in enriched.into_iter() {
+                            if let Some(source) = source_map.get(&candidate.mint) {
+                                candidate.source = source.clone();
+                            }
+                            candidate.signal_score = scoring::score_candidate_with_overrides(
+                                &candidate,
+                                &self.source_weight_overrides,
+                            );
+                            candidates.push(candidate);
                         }
-                        candidate.signal_score = scoring::score_candidate_with_overrides(
-                            &candidate,
-                            &self.source_weight_overrides,
-                        );
-                        candidates.push(candidate);
                     }
                 }
-            }
-            Err(e) => {
-                warn!(error = %e, "copy trader failed");
-            }
-        }
-
-        // Surface unclaimed smart_money_cache entries as copy candidates
-        {
-            let held_mints_pre: HashSet<String> = self
-                .positions
-                .open_positions()
-                .iter()
-                .map(|p| p.mint.clone())
-                .collect();
-            let candidate_mints: HashSet<String> =
-                candidates.iter().map(|c| c.mint.clone()).collect();
-            let unclaimed: Vec<(String, SmartMoneySignal)> = self
-                .smart_money_cache
-                .iter()
-                .filter(|(mint, _)| {
-                    !candidate_mints.contains(*mint)
-                        && !held_mints_pre.contains(*mint)
-                        && !self.recently_closed.contains_key(*mint)
-                })
-                .map(|(mint, sig)| (mint.clone(), sig.clone()))
-                .collect();
-            if !unclaimed.is_empty() {
-                let mints: Vec<String> = unclaimed.iter().map(|(m, _)| m.clone()).collect();
-                let sigs: Vec<SmartMoneySignal> = unclaimed.into_iter().map(|(_, s)| s).collect();
-                let enriched = self
-                    .scanner
-                    .enrich_mints(
-                        mints,
-                        SignalSource::CopyTrade {
-                            wallet: String::new(),
-                            wallet_label: "smart_money_cache".into(),
-                        },
-                    )
-                    .await;
-                let sm_source_map: HashMap<String, SignalSource> = sigs
-                    .iter()
-                    .map(|s| {
-                        (
-                            s.mint.clone(),
-                            SignalSource::CopyTrade {
-                                wallet: s.wallet.clone(),
-                                wallet_label: format!(
-                                    "pumpportal:{}",
-                                    &s.wallet[..8.min(s.wallet.len())]
-                                ),
-                            },
-                        )
-                    })
-                    .collect();
-                for mut c in enriched.into_iter() {
-                    if let Some(source) = sm_source_map.get(&c.mint) {
-                        c.source = source.clone();
-                    }
-                    c.signal_score =
-                        scoring::score_candidate_with_overrides(&c, &self.source_weight_overrides);
-                    candidates.push(c);
+                Err(e) => {
+                    warn!(error = %e, "copy trader failed");
                 }
             }
         }
@@ -4523,19 +4465,27 @@ impl EdgeStrategy {
             if self.config.wave_analysis_enabled
                 && let Some(ref wave) = self.wave_analyzer
             {
-                wave.subscribe(&candidate.mint).await;
-                tokio::time::sleep(Duration::from_secs(3)).await;
-                if let Some(snap) = wave.snapshot(&candidate.mint).await {
-                    if snap.sniper_pct > self.config.wave_max_sniper_pct {
-                        info!(
-                            symbol = %candidate.symbol,
-                            sniper_pct = snap.sniper_pct,
-                            trade_count = snap.trade_count,
-                            "scanner wave check: SKIP — sniper dominated"
-                        );
-                        wave.unsubscribe(&candidate.mint).await;
-                        continue;
-                    }
+                let is_time_critical = matches!(
+                    candidate.source,
+                    SignalSource::PumpFunGraduated
+                        | SignalSource::CopyTrade { .. }
+                        | SignalSource::BondingCurveEntry
+                );
+                if !is_time_critical {
+                    wave.subscribe(&candidate.mint).await;
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+                if let Some(snap) = wave.snapshot(&candidate.mint).await
+                    && snap.sniper_pct > self.config.wave_max_sniper_pct
+                {
+                    info!(
+                        symbol = %candidate.symbol,
+                        sniper_pct = snap.sniper_pct,
+                        trade_count = snap.trade_count,
+                        "scanner wave check: SKIP — sniper dominated"
+                    );
+                    wave.unsubscribe(&candidate.mint).await;
+                    continue;
                 }
                 // No unsubscribe on pass — keep subscription alive for exit tightening
             }
@@ -5177,6 +5127,7 @@ impl EdgeStrategy {
                 if trade.action != "buy" {
                     continue;
                 }
+                self.last_wallet_trade_at = chrono::Utc::now().timestamp();
 
                 let is_new = !self.smart_money_cache.contains_key(&trade.mint);
 

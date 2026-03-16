@@ -1484,13 +1484,30 @@ pub struct EdgeConfig {
     /// (first 10 buyers in the buy sequence), the entry is skipped.
     #[serde(default = "default_wave_max_sniper_pct")]
     pub wave_max_sniper_pct: f64,
+
+    // ── Micro-budget scanner mode ──
+    /// Skip established-token endpoints (Jupiter organic/top/recent), focus on
+    /// fresh micro-cap tokens with high upside potential (default: false).
+    #[serde(default)]
+    pub scanner_micro_mode: bool,
+    /// Maximum market cap (USD) for scanner candidates in micro mode (default: 500K).
+    #[serde(default = "default_scanner_max_mcap")]
+    pub scanner_max_mcap_usd: f64,
+    /// Maximum token age (hours) for scanner candidates in micro mode (default: 2.0).
+    #[serde(default = "default_scanner_max_age_hours")]
+    pub scanner_max_age_hours: f64,
+    /// Slots exclusively reserved for Tier 1 signals (graduates + copy trades).
+    /// Scanner candidates can only fill slots beyond this reservation (default: 3).
+    #[serde(default = "default_tier1_reserved_slots")]
+    pub tier1_reserved_slots: usize,
 }
 
 impl EdgeConfig {
     /// Compute optimal position sizing based on available budget.
     /// Returns (target_position_usd, max_positions).
     ///
-    /// Scaling tiers:
+    /// When `target_position_usd > 0`, uses that directly (explicit override).
+    /// Otherwise falls back to budget-based tiers:
     /// - <$100: target = min_position_usd ($5), slots = budget / target
     /// - $100-$500: target = $10, slots = budget / target
     /// - $500-$2000: target = $20, slots = budget / target
@@ -1502,7 +1519,9 @@ impl EdgeConfig {
         use rust_decimal::prelude::ToPrimitive;
         use rust_decimal_macros::dec;
 
-        let target = if budget_usd < dec!(100) {
+        let target = if self.target_position_usd > Decimal::ZERO {
+            self.target_position_usd
+        } else if budget_usd < dec!(100) {
             self.min_position_usd
         } else if budget_usd < dec!(500) {
             dec!(10)
@@ -1756,6 +1775,15 @@ fn default_wave_min_kol_pct() -> f64 {
 }
 fn default_wave_max_sniper_pct() -> f64 {
     60.0
+}
+fn default_scanner_max_mcap() -> f64 {
+    500_000.0
+}
+fn default_scanner_max_age_hours() -> f64 {
+    2.0
+}
+fn default_tier1_reserved_slots() -> usize {
+    3
 }
 
 impl AppConfig {
@@ -2248,6 +2276,22 @@ mod tests {
                 max_bundler_pct: 30.0,
                 copy_trade_poll_interval_secs: 60,
                 copy_trade_max_wallets_per_cycle: 5,
+                adaptive_drawdown_scaling: true,
+                kelly_enabled: false,
+                kelly_min_trades: 10,
+                adaptive_wallets: false,
+                adaptive_wallet_min_entries: 3,
+                adaptive_source_weights: false,
+                adaptive_source_min_trades: 20,
+                scout_pre_screen: true,
+                wave_analysis_enabled: false,
+                wave_observation_secs: 5,
+                wave_min_kol_pct: 15.0,
+                wave_max_sniper_pct: 60.0,
+                scanner_micro_mode: false,
+                scanner_max_mcap_usd: 500_000.0,
+                scanner_max_age_hours: 2.0,
+                tier1_reserved_slots: 3,
             }),
         }
     }

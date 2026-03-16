@@ -1508,6 +1508,10 @@ mod tests {
             wave_observation_secs: 5,
             wave_min_kol_pct: 15.0,
             wave_max_sniper_pct: 60.0,
+            scanner_micro_mode: false,
+            scanner_max_mcap_usd: 500_000.0,
+            scanner_max_age_hours: 2.0,
+            tier1_reserved_slots: 3,
         }
     }
 

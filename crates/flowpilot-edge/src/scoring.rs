@@ -471,6 +471,33 @@ fn time_of_week_score() -> f64 {
     day_bonus * 0.5 + hour_bonus * 0.5
 }
 
+/// Score a fresh pump.fun graduate where market data is unavailable.
+/// Uses source quality and intel results instead of liquidity/volume/organic metrics.
+///
+/// Weights: source quality (0.30) + intel quality (0.40) + freshness (0.30).
+pub fn score_fresh_graduate(candidate: &EdgeCandidate, intel_score: f64) -> f64 {
+    let source = source_quality_score(&candidate.source);
+    let intel = intel_score.clamp(0.0, 1.0);
+    let freshness = if candidate
+        .creation_timestamp
+        .is_some_and(|ts| chrono::Utc::now().timestamp() - ts < 600)
+    {
+        1.0 // < 10 min old = maximum freshness signal
+    } else {
+        0.5
+    };
+    let score = source * 0.30 + intel * 0.40 + freshness * 0.30;
+    debug!(
+        symbol = %candidate.symbol,
+        source_score = source,
+        intel_score = intel,
+        freshness,
+        total = score,
+        "score_fresh_graduate"
+    );
+    score
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
