@@ -1453,6 +1453,35 @@ pub struct EdgeConfig {
     /// Minimum trades per source before weight adjusts (default: 20).
     #[serde(default = "default_adaptive_source_min_trades")]
     pub adaptive_source_min_trades: u32,
+
+    // ── Wave analysis ──
+    /// Enable trade-stream wave analysis for entry timing and exit tightening.
+    ///
+    /// When enabled, the strategy subscribes to PumpPortal token trade streams per
+    /// mint, observes buyer cohort composition and volume acceleration, and uses
+    /// that signal to gate entries and tighten trailing stops. Defaults to `false`
+    /// because this is new functionality that has not yet been validated in production.
+    /// Explicitly set to `true` to enable.
+    #[serde(default)]
+    pub wave_analysis_enabled: bool,
+    /// Seconds to observe the trade stream before making an entry decision (default: 10).
+    ///
+    /// Two 5-second samples measure volume acceleration. Long enough to see the
+    /// cohort shift from bots → KOLs; short enough that price typically moves ≤15%.
+    #[serde(default = "default_wave_observation_secs")]
+    pub wave_observation_secs: u64,
+    /// Minimum KOL percentage to allow entry (default: 15.0).
+    ///
+    /// If fewer than this percentage of observed buyers are classified as smart money
+    /// (known copy-wallets or proven winners), the entry is skipped.
+    #[serde(default = "default_wave_min_kol_pct")]
+    pub wave_min_kol_pct: f64,
+    /// Maximum sniper percentage before skipping entry (default: 60.0).
+    ///
+    /// If more than this percentage of observed buyers are classified as snipers
+    /// (first 10 buyers in the buy sequence), the entry is skipped.
+    #[serde(default = "default_wave_max_sniper_pct")]
+    pub wave_max_sniper_pct: f64,
 }
 
 impl EdgeConfig {
@@ -1704,6 +1733,15 @@ fn default_adaptive_wallet_min_entries() -> u32 {
 }
 fn default_adaptive_source_min_trades() -> u32 {
     20
+}
+fn default_wave_observation_secs() -> u64 {
+    10
+}
+fn default_wave_min_kol_pct() -> f64 {
+    15.0
+}
+fn default_wave_max_sniper_pct() -> f64 {
+    60.0
 }
 
 impl AppConfig {

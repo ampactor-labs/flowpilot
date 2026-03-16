@@ -166,6 +166,11 @@ pub struct EdgeStrategy {
     source_perf: HashMap<String, SourcePerf>,
     /// Source weight overrides computed from source_perf.
     source_weight_overrides: HashMap<String, f64>,
+    /// Real-time trade stream wave analyzer (None when `wave_analysis_enabled = false`).
+    ///
+    /// Subscribes to PumpPortal per-mint trade streams to classify buyer cohorts
+    /// and measure volume dynamics. Used to gate entries and tighten trailing stops.
+    wave_analyzer: Option<crate::wave::WaveAnalyzer>,
 }
 
 /// Cached smart money signal for confirmation mode.
@@ -248,6 +253,7 @@ impl EdgeStrategy {
             wallet_keypair: deps.wallet_keypair,
             source_perf: HashMap::new(),
             source_weight_overrides: HashMap::new(),
+            wave_analyzer: None, // activated after init if wave_analysis_enabled
         }
     }
 
@@ -505,6 +511,48 @@ impl EdgeStrategy {
                 self.config.adaptive_source_min_trades, new_edge.adaptive_source_min_trades
             ));
             self.config.adaptive_source_min_trades = new_edge.adaptive_source_min_trades;
+        }
+
+        // ── Wave analysis ──
+        if self.config.wave_analysis_enabled != new_edge.wave_analysis_enabled {
+            changes.push(format!(
+                "wave_analysis_enabled: {} -> {}",
+                self.config.wave_analysis_enabled, new_edge.wave_analysis_enabled
+            ));
+            self.config.wave_analysis_enabled = new_edge.wave_analysis_enabled;
+            // Create or drop the wave analyzer based on the new setting
+            if self.config.wave_analysis_enabled {
+                self.wave_analyzer = Some(self.create_wave_analyzer());
+                info!("wave analysis enabled via hot-reload");
+            } else {
+                if let Some(wa) = self.wave_analyzer.take() {
+                    wa.shutdown();
+                }
+                info!("wave analysis disabled via hot-reload");
+            }
+        }
+        if (self.config.wave_observation_secs as i64 - new_edge.wave_observation_secs as i64).abs()
+            > 0
+        {
+            changes.push(format!(
+                "wave_observation_secs: {} -> {}",
+                self.config.wave_observation_secs, new_edge.wave_observation_secs
+            ));
+            self.config.wave_observation_secs = new_edge.wave_observation_secs;
+        }
+        if (self.config.wave_min_kol_pct - new_edge.wave_min_kol_pct).abs() > f64::EPSILON {
+            changes.push(format!(
+                "wave_min_kol_pct: {} -> {}",
+                self.config.wave_min_kol_pct, new_edge.wave_min_kol_pct
+            ));
+            self.config.wave_min_kol_pct = new_edge.wave_min_kol_pct;
+        }
+        if (self.config.wave_max_sniper_pct - new_edge.wave_max_sniper_pct).abs() > f64::EPSILON {
+            changes.push(format!(
+                "wave_max_sniper_pct: {} -> {}",
+                self.config.wave_max_sniper_pct, new_edge.wave_max_sniper_pct
+            ));
+            self.config.wave_max_sniper_pct = new_edge.wave_max_sniper_pct;
         }
 
         if changes.is_empty() {
@@ -2954,7 +3002,61 @@ impl EdgeStrategy {
             }
         }
 
-        // Software trailing stop pass — fallback when no on-chain trailing stop exists
+        // Software trailing stop pass — fallback when no on-chain trailing stop exists.
+        //
+        // Wave analysis (when enabled) can tighten the effective trail or trigger an
+        // immediate exit on whale dump detection. We compute the wave ceiling for each
+        // open position first, then apply it to the trailing stop check.
+
+        // Build per-mint wave ceilings (async, must happen before the sync filter below)
+        #[allow(clippy::type_complexity)]
+        let wave_ceilings: std::collections::HashMap<String, Option<Decimal>> =
+            if self.config.wave_analysis_enabled {
+                let open_mints_for_wave: Vec<(String, String)> = self
+                    .positions
+                    .open_positions()
+                    .iter()
+                    .map(|p| (p.id.clone(), p.mint.clone()))
+                    .collect();
+                let mut map = std::collections::HashMap::new();
+                if let Some(ref wave) = self.wave_analyzer {
+                    for (id, mint) in &open_mints_for_wave {
+                        let ceiling = if let Some(snap) = wave.snapshot(mint).await {
+                            // Whale dump → immediate exit
+                            if snap.largest_sell_pct > 2.0 {
+                                Some(Decimal::ZERO)
+                            } else {
+                                let mut trail_ceiling = dec!(100); // effectively no cap
+                                // Volume decelerating → halve the trail
+                                if snap.volume_accel < 0.0 {
+                                    trail_ceiling *= dec!(0.5);
+                                }
+                                // Heavy selling in last 10s → tighten further
+                                if snap.sell_ratio_10s > 3.0 {
+                                    trail_ceiling *= dec!(0.3);
+                                }
+                                // Smart money gone from an active stream → tighten
+                                if snap.kol_pct == 0.0 && snap.trade_count > 5 {
+                                    trail_ceiling *= dec!(0.5);
+                                }
+                                // Only apply if significantly tighter than uncapped (100%)
+                                if trail_ceiling < dec!(100) {
+                                    Some(trail_ceiling)
+                                } else {
+                                    None
+                                }
+                            }
+                        } else {
+                            None // No snapshot → no ceiling (wave is additive)
+                        };
+                        map.insert(id.clone(), ceiling);
+                    }
+                }
+                map
+            } else {
+                std::collections::HashMap::new()
+            };
+
         #[allow(clippy::type_complexity)]
         let soft_stop_ids: Vec<(
             String,
@@ -2969,7 +3071,11 @@ impl EdgeStrategy {
             .positions
             .open_positions()
             .iter()
-            .filter(|p| self.positions.software_trailing_stop_check(&p.id))
+            .filter(|p| {
+                let ceiling = wave_ceilings.get(&p.id).copied().flatten();
+                self.positions
+                    .software_trailing_stop_check_with_ceiling(&p.id, ceiling)
+            })
             .map(|p| {
                 (
                     p.id.clone(),
@@ -5381,6 +5487,50 @@ impl EdgeStrategy {
                 return Ok(());
             }
 
+            // 2c. Wave analysis gate (optional, runs after pre-screen and drawdown guard)
+            // Observes the trade stream for wave_observation_secs, classifies buyer
+            // cohort, and gates entry on sniper/KOL/acceleration thresholds.
+            // Failsafe: if snapshot returns None (no trades observed), proceed anyway —
+            // wave analysis is additive, not a hard blocker when data is absent.
+            if self.config.wave_analysis_enabled
+                && let Some(ref wave) = self.wave_analyzer
+            {
+                wave.subscribe(&mint).await;
+                tokio::time::sleep(Duration::from_secs(self.config.wave_observation_secs)).await;
+
+                if let Some(snap) = wave.snapshot(&mint).await {
+                    let dominated_by_snipers = snap.sniper_pct > self.config.wave_max_sniper_pct;
+                    let no_smart_money = snap.kol_pct == 0.0 && snap.trade_count > 20;
+                    let wave_dying = snap.volume_accel <= 0.0;
+
+                    if dominated_by_snipers || no_smart_money || wave_dying {
+                        debug!(
+                            mint = %mint,
+                            sniper_pct = snap.sniper_pct,
+                            kol_pct = snap.kol_pct,
+                            volume_accel = snap.volume_accel,
+                            trade_count = snap.trade_count,
+                            dominated_by_snipers,
+                            no_smart_money,
+                            wave_dying,
+                            "wave analysis: SKIP"
+                        );
+                        wave.unsubscribe(&mint).await;
+                        self.pending_entries.remove(&mint);
+                        return Ok(());
+                    }
+                    debug!(
+                        mint = %mint,
+                        sniper_pct = snap.sniper_pct,
+                        kol_pct = snap.kol_pct,
+                        volume_accel = snap.volume_accel,
+                        trade_count = snap.trade_count,
+                        "wave analysis: ENTER"
+                    );
+                }
+                // None = no trades observed → proceed (wave is additive)
+            }
+
             // Pre-screen passed — execute swap
             let swap_res = self.executor.execute_swap(&swap_order).await;
             (report, swap_res)
@@ -6175,6 +6325,29 @@ impl EdgeStrategy {
         }
     }
 
+    /// Create a `WaveAnalyzer` seeded with known KOL wallets and current wallet perf.
+    ///
+    /// The returned analyzer is ready to subscribe to mints and produce `WaveSnapshot`s.
+    /// It spawns an internal background task that connects to PumpPortal WebSocket.
+    fn create_wave_analyzer(&self) -> crate::wave::WaveAnalyzer {
+        use std::collections::HashSet;
+        use std::sync::Arc;
+        use tokio::sync::RwLock;
+
+        // Seed known KOLs from the copy_wallets config list
+        let known_kols: HashSet<String> = self.config.copy_wallets.iter().cloned().collect();
+
+        // Build a (wins, losses) map from existing wallet_perf data
+        let perf_snapshot: std::collections::HashMap<String, (u32, u32)> = self
+            .wallet_perf
+            .iter()
+            .map(|(wallet, perf)| (wallet.clone(), (perf.wins, perf.losses)))
+            .collect();
+        let wallet_perf = Arc::new(RwLock::new(perf_snapshot));
+
+        crate::wave::WaveAnalyzer::new(known_kols, wallet_perf)
+    }
+
     /// Build a summary of wallet performance for the status snapshot.
     /// Scan for newly-closed CopyTrade positions and record their outcomes.
     /// Called at each persist point to catch exits from all code paths (hard stop,
@@ -6831,6 +7004,13 @@ impl Strategy for EdgeStrategy {
         );
 
         self.state = StrategyState::Running;
+
+        // Initialize wave analyzer if enabled
+        if self.config.wave_analysis_enabled {
+            self.wave_analyzer = Some(self.create_wave_analyzer());
+            info!("wave analysis enabled — trade stream analyzer started");
+        }
+
         Ok(())
     }
 

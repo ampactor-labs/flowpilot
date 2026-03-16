@@ -31,6 +31,7 @@ pub mod strategy;
 pub mod trigger;
 pub mod types;
 pub mod wallet_discovery;
+pub mod wave;
 
 pub use config::EdgeConfig;
 pub use copy_trader::CopyTrader;
