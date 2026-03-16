@@ -1425,6 +1425,12 @@ pub struct EdgeConfig {
     #[serde(default = "default_dump_pattern_window")]
     pub dump_pattern_window_secs: u64,
 
+    // ── Scout hardening ──
+    /// Pre-screen scout entries with intel before buying (default: true).
+    /// Set false at Tier 2+ budgets where speed > accuracy.
+    #[serde(default = "default_true")]
+    pub scout_pre_screen: bool,
+
     // ── Adaptive feedback ──
     /// Progressive position reduction during session drawdowns (default: true).
     #[serde(default = "default_true")]

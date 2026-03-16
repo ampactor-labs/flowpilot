@@ -519,6 +519,7 @@ mod tests {
             adaptive_wallet_min_entries: 3,
             adaptive_source_weights: false,
             adaptive_source_min_trades: 20,
+            scout_pre_screen: true,
         }
     }
 

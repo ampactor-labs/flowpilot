@@ -273,6 +273,7 @@ impl EdgeStrategy {
     /// - max_position_age_hours, max_entries_per_scan
     /// - slippage_entry_bps, slippage_exit_bps, slippage_emergency_bps
     /// - min_liquidity_usd, min_volume_24h, min_price_change_1h
+    /// - scout_pre_screen
     ///
     /// NOT reloaded (require restart): paper_mode, seed_budget_usd, data_dir,
     /// API keys, scan_interval_secs, fast_tick_secs.
@@ -465,6 +466,15 @@ impl EdgeStrategy {
                 self.config.slippage_emergency_bps, new_edge.slippage_emergency_bps
             ));
             self.config.slippage_emergency_bps = new_edge.slippage_emergency_bps;
+        }
+
+        // ── Scout hardening ──
+        if self.config.scout_pre_screen != new_edge.scout_pre_screen {
+            changes.push(format!(
+                "scout_pre_screen: {} -> {}",
+                self.config.scout_pre_screen, new_edge.scout_pre_screen
+            ));
+            self.config.scout_pre_screen = new_edge.scout_pre_screen;
         }
 
         // ── Adaptive feedback ──
@@ -4905,7 +4915,7 @@ impl EdgeStrategy {
             .collect();
 
         for (idx, mint, symbol, received_at) in &snapshot {
-            if entries_made >= available_slots {
+            if entries_made >= self.config.max_entries_per_scan.min(available_slots) {
                 break;
             }
 
@@ -5294,7 +5304,7 @@ impl EdgeStrategy {
         // Mark mint as in-flight before swap to prevent TOCTOU duplicate entries
         self.pending_entries.insert(mint.clone());
 
-        // 2. Concurrently execute Jito Scout Buy && Gather Intel
+        // 2. Gather Intel and optionally pre-screen before buying
         let rpc_url = self
             .config
             .helius_api_key
@@ -5304,10 +5314,100 @@ impl EdgeStrategy {
         let rpc_url = rpc_url.as_str();
         let http_client = reqwest::Client::new();
         let st_ref = self.solana_tracker.as_deref();
-        let intel_fut = crate::intel::gather_intel(rpc_url, &mint, &http_client, st_ref);
-        let swap_fut = self.executor.execute_swap(&swap_order);
 
-        let (intel_result, swap_result) = tokio::join!(intel_fut, swap_fut);
+        // 2a. Pre-screen with intel BEFORE buying (scout_pre_screen=true, default).
+        // Fresh graduates skip the score gate (intel APIs return empty for 0-second-old tokens)
+        // but still hit the hard holder/dev gates.
+        // Exception: score == 0.0 (all sources empty) → let through — Shield is the backstop.
+        let (intel_result, swap_result) = if self.config.scout_pre_screen {
+            let report = crate::intel::gather_intel(rpc_url, &mint, &http_client, st_ref).await;
+            let pre_score = crate::scoring::score_pumpfun_candidate(&report);
+
+            // Hard gate: serial deployer
+            if report.creator_deploy_count_24h > self.config.max_creator_deploys_24h
+                && report.creator_deploy_count_24h > 0
+            {
+                debug!(
+                    mint = %mint,
+                    deploys = report.creator_deploy_count_24h,
+                    max = self.config.max_creator_deploys_24h,
+                    "pre-screen: serial deployer — skipping"
+                );
+                self.pending_entries.remove(&mint);
+                return Ok(());
+            }
+
+            // Hard gate: holder concentration
+            if report.top1_holder_pct > self.config.max_top1_holder_pct && report.holder_count > 0 {
+                debug!(
+                    mint = %mint,
+                    top1_pct = report.top1_holder_pct,
+                    max = self.config.max_top1_holder_pct,
+                    "pre-screen: top holder too concentrated — skipping"
+                );
+                self.pending_entries.remove(&mint);
+                return Ok(());
+            }
+
+            // Score gate: skip if score is known-bad; pass if score==0.0 (fresh grad, no data yet)
+            if pre_score > 0.0 && pre_score < self.config.min_signal_score {
+                debug!(
+                    mint = %mint,
+                    score = pre_score,
+                    min = self.config.min_signal_score,
+                    "pre-screen: score below threshold — skipping"
+                );
+                self.pending_entries.remove(&mint);
+                return Ok(());
+            }
+
+            debug!(mint = %mint, score = pre_score, "pre-screen passed");
+
+            // 2b. Drawdown guard (runs after pre-screen, before swap)
+            let drawdown_scale = self.positions.drawdown_scale_factor();
+            if drawdown_scale == Decimal::ZERO {
+                debug!(mint = %mint, "drawdown >20% — halting scout entries");
+                self.pending_entries.remove(&mint);
+                return Ok(());
+            }
+            let scaled_scout = (scout_usd * drawdown_scale).max(Decimal::ZERO);
+            if scaled_scout < self.config.min_position_usd {
+                debug!(
+                    mint = %mint,
+                    %drawdown_scale,
+                    "drawdown-scaled scout below minimum — skipping"
+                );
+                self.pending_entries.remove(&mint);
+                return Ok(());
+            }
+
+            // Pre-screen passed — execute swap
+            let swap_res = self.executor.execute_swap(&swap_order).await;
+            (report, swap_res)
+        } else {
+            // Concurrent path (legacy / Tier 2+): drawdown guard still applies before we commit
+            let drawdown_scale = self.positions.drawdown_scale_factor();
+            if drawdown_scale == Decimal::ZERO {
+                debug!(mint = %mint, "drawdown >20% — halting scout entries");
+                self.pending_entries.remove(&mint);
+                return Ok(());
+            }
+            let scaled_scout = (scout_usd * drawdown_scale).max(Decimal::ZERO);
+            if scaled_scout < self.config.min_position_usd {
+                debug!(
+                    mint = %mint,
+                    %drawdown_scale,
+                    "drawdown-scaled scout below minimum — skipping"
+                );
+                self.pending_entries.remove(&mint);
+                return Ok(());
+            }
+
+            // Gather intel and execute swap concurrently
+            let intel_fut = crate::intel::gather_intel(rpc_url, &mint, &http_client, st_ref);
+            let swap_fut = self.executor.execute_swap(&swap_order);
+            tokio::join!(intel_fut, swap_fut)
+        };
 
         let swap_res = match swap_result {
             Ok(r) => r,
@@ -5447,6 +5547,13 @@ impl EdgeStrategy {
                     }
                     Err(e) => {
                         warn!(mint = %mint, error = %e, "post-buy shield dump failed — creating stranded position");
+                        // Re-credit cached balance — dump failed, USDC wasn't actually spent
+                        if !self.config.paper_mode
+                            && let Some(ref mut bal) = self.cached_usdc_balance
+                        {
+                            *bal += scout_usd;
+                            warn!(%scout_usd, "re-credited cached balance after failed shield dump");
+                        }
                         let divisor = Decimal::from(10u64.pow(token_decimals as u32));
                         let token_amount = Decimal::from(token_amount_raw) / divisor;
                         let entry_price = if token_amount > Decimal::ZERO {
@@ -5543,6 +5650,13 @@ impl EdgeStrategy {
                 }
                 Err(e) => {
                     warn!(mint = %mint, error = %e, "intel-abort dump failed — creating stranded position for recovery");
+                    // Re-credit cached balance — dump failed, USDC wasn't actually spent
+                    if !self.config.paper_mode
+                        && let Some(ref mut bal) = self.cached_usdc_balance
+                    {
+                        *bal += scout_usd;
+                        warn!(%scout_usd, "re-credited cached balance after failed intel-abort dump");
+                    }
                     let divisor = Decimal::from(10u64.pow(token_decimals as u32));
                     let token_amount = Decimal::from(token_amount_raw) / divisor;
                     let entry_price = if token_amount > Decimal::ZERO {
@@ -6748,11 +6862,24 @@ impl Strategy for EdgeStrategy {
             fast_count += 1;
             if fast_count >= slow_every_n {
                 fast_count = 0;
-                if !cb_active
-                    && !self.paused
-                    && let Err(e) = self.slow_tick().await
-                {
-                    error!("edge slow_tick error: {e}");
+                if !cb_active && !self.paused {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(120),
+                        self.slow_tick(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => error!("edge slow_tick error: {e}"),
+                        Err(_) => {
+                            error!("edge slow_tick TIMED OUT after 120s — continuing fast loop");
+                            self.notify(Alert::warning(
+                                "EDGE TIMEOUT",
+                                "slow_tick timed out — scanner may be stalled",
+                            ))
+                            .await;
+                        }
+                    }
                 }
             }
 
