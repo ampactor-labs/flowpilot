@@ -1284,7 +1284,12 @@ pub struct EdgeConfig {
     pub gas_topup_runway_trades: u32,
 
     // ── Mode ──
-    /// Paper trading mode (default: true for safety).
+    /// Paper trading mode — derived from top-level `mode` field.
+    ///
+    /// Do NOT set this in `[edge]` TOML — it is overwritten by
+    /// `AppConfig::sync_paper_mode()` during config load. The top-level
+    /// `mode = "paper"` or `mode = "live"` is the single source of truth.
+    /// Default: true (safe fallback if sync is somehow skipped).
     #[serde(default = "default_true")]
     pub paper_mode: bool,
 
@@ -1787,6 +1792,16 @@ fn default_tier1_reserved_slots() -> usize {
 }
 
 impl AppConfig {
+    /// Sync `EdgeConfig.paper_mode` from `AppConfig.mode`.
+    ///
+    /// `AppConfig.mode` is the single source of truth for paper vs live.
+    /// Call after deserialization and after any CLI override of `mode`.
+    pub fn sync_paper_mode(&mut self) {
+        if let Some(ref mut edge) = self.edge {
+            edge.paper_mode = matches!(self.mode, TradingMode::Paper);
+        }
+    }
+
     /// Load config from a TOML file path, with environment variable interpolation.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, FlowpilotError> {
         // Load .env if present; give a helpful hint when missing
@@ -1808,7 +1823,10 @@ impl AppConfig {
         // Interpolate environment variables: ${VAR_NAME} -> env value
         let interpolated = Self::interpolate_env(&content)?;
 
-        let config: AppConfig = toml::from_str(&interpolated)?;
+        let mut config: AppConfig = toml::from_str(&interpolated)?;
+        // Single source of truth: AppConfig.mode drives edge paper_mode.
+        // Any paper_mode value in [edge] TOML is overwritten here.
+        config.sync_paper_mode();
         config.validate()?;
         Ok(config)
     }
