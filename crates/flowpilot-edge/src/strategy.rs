@@ -4517,6 +4517,29 @@ impl EdgeStrategy {
                 continue;
             }
 
+            // Wave analysis sniper check (scanner entries — shorter window than scouts)
+            // Skip tokens where >60% of recent buyers are first-10 snipers (bots).
+            // Does NOT check volume_accel or KOL % — those are too noisy for established tokens.
+            if self.config.wave_analysis_enabled
+                && let Some(ref wave) = self.wave_analyzer
+            {
+                wave.subscribe(&candidate.mint).await;
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                if let Some(snap) = wave.snapshot(&candidate.mint).await {
+                    if snap.sniper_pct > self.config.wave_max_sniper_pct {
+                        info!(
+                            symbol = %candidate.symbol,
+                            sniper_pct = snap.sniper_pct,
+                            trade_count = snap.trade_count,
+                            "scanner wave check: SKIP — sniper dominated"
+                        );
+                        wave.unsubscribe(&candidate.mint).await;
+                        continue;
+                    }
+                }
+                // No unsubscribe on pass — keep subscription alive for exit tightening
+            }
+
             // Risk gate check before entry
             let portfolio = self.build_portfolio();
             let risk_order = NewOrder {

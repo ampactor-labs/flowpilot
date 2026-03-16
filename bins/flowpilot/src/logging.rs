@@ -27,9 +27,22 @@ impl tracing::field::Visit for MessageVisitor<'_> {
 
 const RESET: &str = "\x1b[0m";
 
+/// GitHub Dark Colorblind palette (Protanopia & Deuteranopia safe).
+/// No red-green distinction. Uses blue, orange, purple, cyan, yellow.
+///
+/// | Semantic       | Color          | ANSI              |
+/// |----------------|----------------|-------------------|
+/// | ERROR          | bold orange    | 38;5;208 + bold   |
+/// | WARN           | yellow         | 33                |
+/// | ENTRY          | bright blue    | 38;5;75           |
+/// | EXIT/fill      | bright purple  | 38;5;141          |
+/// | trailing stop  | orange         | 38;5;208          |
+/// | heartbeat/tick | dim            | 2                 |
+/// | startup        | bold white     | 1;37              |
+/// | scanner/pump   | cyan           | 36                |
 fn detect_color(level: &Level, target: &str, message: &str) -> (&'static str, &'static str) {
     if *level == Level::ERROR {
-        return ("\x1b[1;33m", RESET); // bold yellow
+        return ("\x1b[1;38;5;208m", RESET); // bold orange
     }
     if *level == Level::WARN {
         return ("\x1b[33m", RESET); // yellow
@@ -37,13 +50,13 @@ fn detect_color(level: &Level, target: &str, message: &str) -> (&'static str, &'
 
     // Content-based detection (INFO/DEBUG/TRACE)
     if message.contains("ENTRY") {
-        return ("\x1b[95m", RESET); // bright magenta
+        return ("\x1b[38;5;75m", RESET); // bright blue (#58a6ff)
     }
     if message.contains("EXIT") || message.contains("trigger fill") {
-        return ("\x1b[96m", RESET); // bright cyan
+        return ("\x1b[38;5;141m", RESET); // bright purple (#d2a8ff)
     }
-    if message.contains("trailing stop") {
-        return ("\x1b[36m", RESET); // cyan
+    if message.contains("trailing stop") || message.contains("hard stop") {
+        return ("\x1b[38;5;208m", RESET); // orange (#d18616)
     }
     if message.contains("heartbeat") || message.starts_with("[tick") {
         return ("\x1b[2m", RESET); // dim
@@ -55,7 +68,7 @@ fn detect_color(level: &Level, target: &str, message: &str) -> (&'static str, &'
         return ("\x1b[1;37m", RESET); // bold white
     }
     if target.contains("scanner") || target.contains("copy_trader") || target.contains("pumpfun") {
-        return ("\x1b[94m", RESET); // blue
+        return ("\x1b[36m", RESET); // cyan
     }
 
     ("", "") // no color override
