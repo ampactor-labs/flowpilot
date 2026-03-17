@@ -11,11 +11,14 @@
 //!   discover tokens        enrich    rank       Shield+Audit    buy token    TP1/TP2/TP3 + stop-loss
 //! ```
 
+pub mod analytics;
 pub mod config;
 pub mod copy_trader;
 pub mod curve_tracker;
 pub mod dev_intel;
+pub mod entry_manager;
 pub mod executor;
+pub mod exit_manager;
 pub mod helius_stream;
 pub mod holder_intel;
 pub mod intel;
@@ -29,9 +32,11 @@ pub mod scanner;
 pub mod scoring;
 pub mod solana_tracker;
 pub mod strategy;
+pub mod telegram;
 pub mod trigger;
 pub mod types;
 pub mod wallet_discovery;
+pub mod wallet_perf;
 pub mod wave;
 
 pub use config::EdgeConfig;
