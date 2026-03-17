@@ -517,6 +517,7 @@ impl Orchestrator {
         };
 
         let subscribe_new_tokens = config.curve_trading_enabled;
+        let shared_wallets_for_helius = shared_wallets.clone();
         let streams = flowpilot_edge::pumpfun_stream::spawn_unified_stream(
             shared_wallets,
             subscribe_new_tokens,
@@ -529,8 +530,24 @@ impl Orchestrator {
         let token_subscribe_tx = streams.token_subscribe_tx;
         let dump_alert_rx = streams.dump_alert_rx;
 
-        // Spawn BondingCurveTracker when curve trading is enabled
-        let curve_signal_rx = if config.curve_trading_enabled {
+        // Spawn Helius Enhanced WebSocket for real-time copy wallet monitoring
+        let helius_wallet_trade_rx = if config.copy_trade_enabled
+            && config.helius_ws_enabled
+            && config.helius_api_key.is_some()
+        {
+            let streams = flowpilot_edge::helius_stream::spawn_helius_stream(
+                config.helius_api_key.clone().unwrap(),
+                shared_wallets_for_helius,
+            );
+            info!("helius enhanced ws spawned for copy wallet monitoring");
+            Some(streams.wallet_trade_rx)
+        } else {
+            None
+        };
+
+        // Spawn BondingCurveTracker when curve trading is enabled.
+        // When disabled, route token_trade_rx to EdgeDeps for RT price feed.
+        let (curve_signal_rx, edge_token_trade_rx) = if config.curve_trading_enabled {
             let new_token_rx = streams.new_token_rx;
             let safety_for_tracker = flowpilot_edge::EdgeSafetyGate::new(config.clone());
             let (tracker, signal_rx) = flowpilot_edge::curve_tracker::BondingCurveTracker::new(
@@ -542,12 +559,11 @@ impl Orchestrator {
             );
             tokio::spawn(tracker.run());
             info!("bonding curve tracker spawned");
-            Some(signal_rx)
+            (Some(signal_rx), None)
         } else {
             drop(streams.new_token_rx);
-            drop(token_trade_rx);
             drop(token_subscribe_tx);
-            None
+            (None, Some(token_trade_rx)) // → edge strategy for RT price feed
         };
 
         // Paper vs live: ONLY the executor and trigger differ.
@@ -596,6 +612,8 @@ impl Orchestrator {
             curve_signal_rx,
             held_mints: Some(held_mints),
             wallet_keypair: wallet_keypair_for_deps,
+            helius_wallet_trade_rx,
+            token_trade_rx: edge_token_trade_rx,
         };
         let mut strategy = flowpilot_edge::EdgeStrategy::new(config, positions, deps);
         if let Some(ref path) = self.config_path {

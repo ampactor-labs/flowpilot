@@ -29,17 +29,35 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         Command::Run {
             config,
-            paper,
+            mode,
             strategy,
-            fresh,
+            resume,
         } => {
-            let mut app_config = AppConfig::load(&config)?;
+            let actual_config = match config {
+                Some(c) => c,
+                None => match strategy {
+                    StrategyChoice::Edge => "config/edge.toml".to_string(),
+                    StrategyChoice::Grid => "config/grid.toml".to_string(),
+                    StrategyChoice::Arb => "config/arb.toml".to_string(),
+                    StrategyChoice::Lp => "config/lp.toml".to_string(),
+                    StrategyChoice::Dca => "config/dca.toml".to_string(),
+                    StrategyChoice::Alpha => "config/alpha.toml".to_string(),
+                    StrategyChoice::All => "config/default.toml".to_string(),
+                },
+            };
 
-            // Override to paper mode if flag is set
-            if paper {
-                app_config.mode = flowpilot_core::config::TradingMode::Paper;
-                app_config.sync_paper_mode();
+            let mut app_config = AppConfig::load(&actual_config)?;
+
+            // CLI --mode overrides config file mode. Always sync paper_mode.
+            match mode {
+                cli::RunMode::Paper => {
+                    app_config.mode = flowpilot_core::config::TradingMode::Paper;
+                }
+                cli::RunMode::Live => {
+                    app_config.mode = flowpilot_core::config::TradingMode::Live;
+                }
             }
+            app_config.sync_paper_mode();
 
             // Initialize logging with edge-aware colored output
             let filter = EnvFilter::try_from_default_env()
@@ -52,7 +70,7 @@ async fn main() -> anyhow::Result<()> {
             // Startup banner
             tracing::info!(
                 mode = ?app_config.mode,
-                config_path = %config,
+                config_path = %actual_config,
                 "flowpilot starting"
             );
             log_startup_banner(&app_config);
@@ -63,13 +81,13 @@ async fn main() -> anyhow::Result<()> {
                 .unwrap_or(std::path::Path::new("."));
             std::fs::create_dir_all(db_dir)?;
 
-            // --fresh: backup existing state files so strategy starts clean
-            if fresh {
+            // Default: start fresh. --resume to continue from existing state.
+            if !resume {
                 backup_state_files(&app_config)?;
             }
 
             let mut orchestrator = Orchestrator::new(app_config, strategy);
-            orchestrator.set_config_path(std::path::PathBuf::from(&config));
+            orchestrator.set_config_path(std::path::PathBuf::from(&actual_config));
             orchestrator.run().await?;
         }
 

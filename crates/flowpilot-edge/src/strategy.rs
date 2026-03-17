@@ -33,7 +33,7 @@ use solana_sdk::pubkey::Pubkey;
 use crate::config::EdgeConfig;
 use crate::copy_trader::CopyTrader;
 use crate::positions::EdgePositionManager;
-use crate::pumpfun_stream::{DumpAlert, GraduatedToken, WalletTrade};
+use crate::pumpfun_stream::{DumpAlert, GraduatedToken, TokenTrade, WalletTrade};
 use crate::scoring;
 use crate::solana_tracker::SolanaTrackerClient;
 use crate::types::{
@@ -41,6 +41,13 @@ use crate::types::{
     PositionStatus, SafetyGate, SignalSource, SourcePerf, SwapExecutor, SwapOrder, TokenScanner,
     TriggerManager, TriggerOrderStatus, USDC_MINT, WSOL_MINT, WalletRank,
 };
+
+/// Max token trade events to drain per fast tick (prevents blocking on high-volume tokens).
+const RT_PRICE_DRAIN_LIMIT: usize = 500;
+/// Real-time price cache eviction window (seconds). Stale RT prices fall back to REST.
+const RT_PRICE_STALE_SECS: i64 = 30;
+/// RT price freshness threshold for overlay on REST prices (seconds).
+const RT_PRICE_FRESH_SECS: i64 = 5;
 
 /// Injected dependencies for EdgeStrategy construction.
 pub struct EdgeDeps {
@@ -86,6 +93,12 @@ pub struct EdgeDeps {
     /// Provides a second source of real-time copy-wallet signals alongside
     /// PumpPortal.  Consumed in `drain_wallet_trades()` every fast tick.
     pub helius_wallet_trade_rx: Option<tokio::sync::mpsc::Receiver<WalletTrade>>,
+    /// PumpPortal token trade receiver for real-time price feed on held positions.
+    ///
+    /// Populated when `curve_trading_enabled = false` (otherwise BondingCurveTracker
+    /// owns it). Drained every fast tick to update `rt_price_cache` with sub-second
+    /// price awareness — trailing stops fire within 1 trade of crossing threshold.
+    pub token_trade_rx: Option<tokio::sync::mpsc::Receiver<TokenTrade>>,
 }
 
 /// Edge trading strategy with on-chain exits and multi-source scoring.
@@ -119,6 +132,8 @@ pub struct EdgeStrategy {
     pumpfun_rx: Option<tokio::sync::mpsc::Receiver<GraduatedToken>>,
     /// PumpPortal real-time wallet trade receiver.
     wallet_trade_rx: Option<tokio::sync::mpsc::Receiver<WalletTrade>>,
+    /// Helius Enhanced WebSocket wallet trade receiver.
+    helius_wallet_trade_rx: Option<tokio::sync::mpsc::Receiver<WalletTrade>>,
     /// PumpPortal dump alert receiver (emergency exits on large sells).
     dump_alert_rx: Option<tokio::sync::mpsc::Receiver<DumpAlert>>,
     /// Shared Solana Tracker API client.
@@ -179,6 +194,13 @@ pub struct EdgeStrategy {
     /// Subscribes to PumpPortal per-mint trade streams to classify buyer cohorts
     /// and measure volume dynamics. Used to gate entries and tighten trailing stops.
     wave_analyzer: Option<crate::wave::WaveAnalyzer>,
+    /// Real-time price cache from PumpPortal token trade stream.
+    /// Key: mint address, Value: (price_usd, unix_timestamp).
+    rt_price_cache: HashMap<String, (Decimal, i64)>,
+    /// SOL/USD price for trade-stream price derivation. Refreshed on slow tick.
+    cached_sol_usd: Decimal,
+    /// PumpPortal token trade receiver for real-time price feed.
+    token_trade_rx: Option<tokio::sync::mpsc::Receiver<TokenTrade>>,
 }
 
 /// Cached smart money signal for confirmation mode.
@@ -237,6 +259,7 @@ impl EdgeStrategy {
             command_rx: deps.command_rx,
             pumpfun_rx: deps.pumpfun_rx,
             wallet_trade_rx: deps.wallet_trade_rx,
+            helius_wallet_trade_rx: deps.helius_wallet_trade_rx,
             dump_alert_rx: deps.dump_alert_rx,
             solana_tracker: deps.solana_tracker,
             curve_signal_rx: deps.curve_signal_rx,
@@ -263,6 +286,9 @@ impl EdgeStrategy {
             source_perf: HashMap::new(),
             source_weight_overrides: HashMap::new(),
             wave_analyzer: None, // activated after init if wave_analysis_enabled
+            rt_price_cache: HashMap::new(),
+            cached_sol_usd: dec!(150), // reasonable initial estimate, refreshed on first slow tick
+            token_trade_rx: deps.token_trade_rx,
         }
     }
 
@@ -285,7 +311,7 @@ impl EdgeStrategy {
     /// - min_signal_score, trailing_stop_pct, pumpfun_trailing_stop_pct
     /// - hard_stop_loss_pct, take_profit_tier1/2/3_pct
     /// - stagnation_exit_after_mins, stagnation_exit_threshold_pct
-    /// - quick_profit_usd, quick_profit_min_age_secs
+    /// - quick_profit_pct, quick_profit_min_age_secs, scout_stagnation_secs
     /// - max_position_age_hours, max_entries_per_scan
     /// - slippage_entry_bps, slippage_exit_bps, slippage_emergency_bps
     /// - min_liquidity_usd, min_volume_24h, min_price_change_1h
@@ -444,12 +470,12 @@ impl EdgeStrategy {
             ));
             self.config.stagnation_exit_threshold_pct = new_edge.stagnation_exit_threshold_pct;
         }
-        if self.config.quick_profit_usd != new_edge.quick_profit_usd {
+        if self.config.quick_profit_pct != new_edge.quick_profit_pct {
             info!(
-                "♻️  quick_profit_usd: {} → {}",
-                self.config.quick_profit_usd, new_edge.quick_profit_usd
+                "♻️  quick_profit_pct: {}% → {}%",
+                self.config.quick_profit_pct, new_edge.quick_profit_pct
             );
-            self.config.quick_profit_usd = new_edge.quick_profit_usd;
+            self.config.quick_profit_pct = new_edge.quick_profit_pct;
         }
         if self.config.quick_profit_min_age_secs != new_edge.quick_profit_min_age_secs {
             info!(
@@ -457,6 +483,13 @@ impl EdgeStrategy {
                 self.config.quick_profit_min_age_secs, new_edge.quick_profit_min_age_secs
             );
             self.config.quick_profit_min_age_secs = new_edge.quick_profit_min_age_secs;
+        }
+        if self.config.scout_stagnation_secs != new_edge.scout_stagnation_secs {
+            info!(
+                "♻️  scout_stagnation_secs: {} → {}",
+                self.config.scout_stagnation_secs, new_edge.scout_stagnation_secs
+            );
+            self.config.scout_stagnation_secs = new_edge.scout_stagnation_secs;
         }
         if self.config.max_position_age_hours != new_edge.max_position_age_hours {
             changes.push(format!(
@@ -923,6 +956,43 @@ impl EdgeStrategy {
             warn!(error = %e, context, "cancel settlement check failed");
         }
         cancelled
+    }
+
+    /// Check if a position's remaining value is worth selling.
+    ///
+    /// Returns `true` if `remaining_tokens * current_price >= min_exit_order_usd`.
+    /// Positions below this threshold can't execute on Jupiter (hard $5 minimum)
+    /// and should be written off as dust rather than blocking a slot.
+    fn is_sellable(&self, p: &Position) -> bool {
+        p.remaining_tokens * p.current_price >= self.config.min_exit_order_usd
+    }
+
+    /// Close a dust position that's too small to sell on Jupiter.
+    ///
+    /// Records a zero-value exit, frees the slot, and notifies. Called by exit
+    /// paths when `!is_sellable()` instead of attempting a swap that will fail.
+    async fn close_dust_position(&mut self, p: &Position, reason: CloseReason) {
+        let remaining_value = p.remaining_tokens * p.current_price;
+        warn!(
+            symbol = %p.symbol,
+            position = %p.id,
+            remaining_value = %remaining_value,
+            min = %self.config.min_exit_order_usd,
+            reason = ?reason,
+            "closing dust position (below Jupiter minimum)"
+        );
+        // Cancel any open triggers to release escrow
+        let orders = self.positions.open_trigger_order_ids(&p.id);
+        let cancelled = self.cancel_and_settle(&orders, "dust close").await;
+        for oid in &cancelled {
+            self.positions.mark_trigger_order_cancelled(&p.id, oid);
+        }
+        self.positions
+            .record_market_exit(&p.id, Decimal::ZERO, String::new(), reason);
+        self.mark_recently_closed(&p.mint);
+        if let Err(e) = self.positions.save() {
+            error!(error = %e, "failed to save after dust close");
+        }
     }
 
     /// Force-close a position via market sell with up to 3 retries.
@@ -2017,6 +2087,7 @@ impl EdgeStrategy {
         }
 
         // 2. UPDATE TRAILING STOPS for positions at new highs
+        self.drain_token_trades(); // RT price cache BEFORE price update
         self.update_prices_and_trailing_stops().await;
 
         // 2b. PAPER TRIGGER SIMULATION: check simulated fills
@@ -2140,6 +2211,15 @@ impl EdgeStrategy {
             self.cached_usdc_balance = Some(balance);
             self.last_balance_refresh = Utc::now().timestamp();
             self.positions.reconcile_seed_budget(balance);
+        }
+
+        // Refresh SOL/USD price for RT price cache derivation
+        if let Ok(sol_price) = self.executor.price(WSOL_MINT).await {
+            if let Ok(sol_dec) = Decimal::try_from(sol_price) {
+                if sol_dec > Decimal::ZERO {
+                    self.cached_sol_usd = sol_dec;
+                }
+            }
         }
 
         // Token balance reconciliation (live mode, every 6th slow tick ~3 min)
@@ -2953,7 +3033,7 @@ impl EdgeStrategy {
 
         // Batch fetch all prices in a single API call, fall back to individual on failure
         let mint_list: Vec<String> = open_mints.iter().map(|(_, m, _, _)| m.clone()).collect();
-        let price_map = match self.executor.batch_prices(&mint_list).await {
+        let mut price_map = match self.executor.batch_prices(&mint_list).await {
             Ok(map) => map,
             Err(e) => {
                 warn!(error = %e, "batch price fetch failed, falling back to individual");
@@ -2966,6 +3046,16 @@ impl EdgeStrategy {
                 fallback
             }
         };
+        // Overlay fresher RT prices from PumpPortal trade stream.
+        // Only applied when RT data is < RT_PRICE_FRESH_SECS old — REST is fallback.
+        let now_ts = Utc::now().timestamp();
+        for (mint, (rt_price, ts)) in &self.rt_price_cache {
+            if now_ts - *ts < RT_PRICE_FRESH_SECS {
+                if let Some(f) = rt_price.to_f64() {
+                    price_map.insert(mint.clone(), f);
+                }
+            }
+        }
         for (mint, price) in &price_map {
             match Decimal::try_from(*price) {
                 Ok(price_dec) if price_dec > Decimal::ZERO => {
@@ -3139,6 +3229,16 @@ impl EdgeStrategy {
                 debug!(%id, "skipping software trailing stop — already closed this tick");
                 continue;
             }
+
+            // Dust guard: write off positions below Jupiter minimum
+            if let Some(pos) = self.positions.get_position(&id).cloned() {
+                if !self.is_sellable(&pos) {
+                    self.close_dust_position(&pos, CloseReason::TrailingStop)
+                        .await;
+                    continue;
+                }
+            }
+
             warn!(
                 %symbol,
                 position = %id,
@@ -3376,6 +3476,17 @@ impl EdgeStrategy {
                 debug!(%id, "skipping hard stop — already closed this tick");
                 continue;
             }
+
+            // Dust guard: if remaining value < Jupiter minimum, write off instead of attempting sell
+            if let Some(pos) = self.positions.get_position(&id).cloned() {
+                if !self.is_sellable(&pos) {
+                    self.close_dust_position(&pos, CloseReason::HardStopLoss)
+                        .await;
+                    self.last_loss_exit_at = Some(Utc::now().timestamp());
+                    continue;
+                }
+            }
+
             warn!(
                 %symbol,
                 position = %id,
@@ -3574,7 +3685,8 @@ impl EdgeStrategy {
         let default_threshold = self.config.stagnation_exit_threshold_pct;
         let profitable_age_secs: i64 = 90 * 60; // 90 minutes
         let profitable_threshold = dec!(2);
-        let min_position_age_secs: i64 = 15 * 60; // 15 minutes
+
+        let scout_secs = self.config.scout_stagnation_secs as i64;
 
         let stagnant_ids: Vec<(String, String, String, u8, Decimal, Decimal, i64)> = self
             .positions
@@ -3582,15 +3694,31 @@ impl EdgeStrategy {
             .iter()
             .filter_map(|p| {
                 let age_secs = now - p.opened_at;
-                // Skip young positions entirely
+
+                // Scout fast path: PumpFunGraduated positions with no partial exits
+                // get a much shorter stagnation window — pump tokens that haven't moved
+                // in 3 minutes are statistically dead.
+                let is_scout = scout_secs > 0
+                    && p.source_tag.as_deref() == Some("PumpFunGraduated")
+                    && p.partial_exits.is_empty();
+
+                // Per-path minimum age floor
+                let min_position_age_secs = if is_scout {
+                    // Scout: 1/3 of window, floor 30s (e.g. 180/3=60s)
+                    (scout_secs / 3).max(30)
+                } else {
+                    15 * 60 // standard 15-min floor
+                };
+
                 if age_secs < min_position_age_secs {
                     return None;
                 }
-                // Partially-exited positions: use 2x the default stagnation window.
-                // They've started working but may have reversed — don't lock capital forever.
+
                 let has_partial_exits = !p.partial_exits.is_empty();
-                // Adaptive: profitable positions get longer window, tighter threshold
-                let (min_age, threshold) = if has_partial_exits {
+                // Adaptive: scout fast, partial 2x, profitable 90min, default
+                let (min_age, threshold) = if is_scout {
+                    (scout_secs, default_threshold)
+                } else if has_partial_exits {
                     // 2x window for partially-exited, only if price has dropped below entry
                     if p.pnl_pct >= Decimal::ZERO {
                         return None; // Still above entry, trailing stop will handle it
@@ -3623,6 +3751,17 @@ impl EdgeStrategy {
                 debug!(%id, "skipping stagnation exit — already closed this tick");
                 continue;
             }
+
+            // Dust guard: write off positions below Jupiter minimum
+            if let Some(pos) = self.positions.get_position(&id).cloned() {
+                if !self.is_sellable(&pos) {
+                    self.close_dust_position(&pos, CloseReason::Stagnation)
+                        .await;
+                    self.last_loss_exit_at = Some(Utc::now().timestamp());
+                    continue;
+                }
+            }
+
             warn!(
                 %symbol,
                 position = %id,
@@ -3810,6 +3949,249 @@ impl EdgeStrategy {
         }
     }
 
+    /// Step 2d: Quick profit exit — lock in gains above `quick_profit_pct` before reversal.
+    ///
+    /// Fires when a position's unrealised P&L% >= `quick_profit_pct` AND:
+    /// - position is at least `quick_profit_min_age_secs` old
+    /// - estimated net gain after exit fee is positive (fee = half of `est_round_trip_fee_usd`)
+    /// - remaining position value >= `min_exit_order_usd` (Jupiter $5 minimum)
+    ///
+    /// Uses normal exit slippage (not emergency) — controlled, profitable exit.
+    /// Does NOT set `last_loss_exit_at` — this is a win.
+    async fn check_quick_profit_exit(&mut self) {
+        // Guard: disabled when threshold is zero
+        if self.config.quick_profit_pct == Decimal::ZERO {
+            return;
+        }
+
+        let now = Utc::now().timestamp();
+        let min_age = self.config.quick_profit_min_age_secs as i64;
+        // Exit fee estimate: half of round-trip (entry fee already paid)
+        let exit_fee = self.config.est_round_trip_fee_usd / dec!(2);
+
+        #[allow(clippy::type_complexity)]
+        let candidates: Vec<(
+            String,
+            String,
+            String,
+            u8,
+            Decimal,
+            Decimal,
+            Decimal,
+            Decimal,
+            i64,
+        )> = self
+            .positions
+            .open_positions()
+            .iter()
+            .filter_map(|p| {
+                let age_secs = now - p.opened_at;
+                if age_secs < min_age {
+                    return None;
+                }
+                // Percentage gate: must exceed configured minimum gain %
+                if p.pnl_pct < self.config.quick_profit_pct {
+                    return None;
+                }
+                let pnl_usd = p.entry_amount_usd * p.pnl_pct / dec!(100);
+                // Fee-aware: net gain after exit fee must be positive
+                if pnl_usd <= exit_fee {
+                    return None;
+                }
+                // Jupiter minimum: remaining value must be sellable
+                let remaining_value = p.remaining_tokens * p.current_price;
+                if remaining_value < self.config.min_exit_order_usd {
+                    return None;
+                }
+                Some((
+                    p.id.clone(),
+                    p.mint.clone(),
+                    p.symbol.clone(),
+                    p.token_decimals,
+                    p.pnl_pct,
+                    pnl_usd,
+                    p.entry_amount_usd,
+                    p.remaining_tokens,
+                    p.opened_at,
+                ))
+            })
+            .collect();
+
+        for (id, mint, symbol, pos_decimals, pnl_pct, pnl_usd, entry_usd, remaining, opened_at) in
+            candidates
+        {
+            // Guard: position may have been closed by a prior exit check this tick
+            if !self.positions.is_position_open(&id) {
+                debug!(%id, "skipping quick profit — already closed this tick");
+                continue;
+            }
+            info!(
+                %symbol,
+                position = %id,
+                %pnl_pct,
+                %pnl_usd,
+                net_after_fee = %(pnl_usd - exit_fee),
+                threshold_pct = %self.config.quick_profit_pct,
+                "quick profit exit triggered"
+            );
+
+            // Cancel all open trigger orders for this position
+            let orders = self.positions.open_trigger_order_ids(&id);
+            let cancelled = self.cancel_and_settle(&orders, "quick profit").await;
+            for oid in &cancelled {
+                self.positions.mark_trigger_order_cancelled(&id, oid);
+            }
+
+            if remaining > Decimal::ZERO {
+                let raw_amount = (remaining * Decimal::from(10u64.pow(pos_decimals as u32)))
+                    .to_u64()
+                    .unwrap_or(0);
+                if raw_amount == 0 {
+                    warn!(position = %id, "zero raw_amount for quick profit exit");
+                    self.positions.record_market_exit(
+                        &id,
+                        Decimal::ZERO,
+                        String::new(),
+                        CloseReason::QuickProfit,
+                    );
+                    self.mark_recently_closed(&mint);
+                    if let Err(e) = self.positions.save() {
+                        error!(error = %e, "failed to save after quick profit close");
+                    }
+                    continue;
+                }
+                let order = SwapOrder {
+                    input_mint: mint.clone(),
+                    output_mint: USDC_MINT.to_string(),
+                    amount_lamports: raw_amount,
+                    slippage_bps: Some(self.config.slippage_exit_bps),
+                    output_decimals: Some(6),
+                    input_decimals: Some(pos_decimals),
+                    pool_liquidity_usd: None,
+                };
+                match self.executor.execute_swap(&order).await {
+                    Ok(result) => {
+                        let usd_received: Decimal = result
+                            .out_amount
+                            .parse::<Decimal>()
+                            .unwrap_or(Decimal::ZERO)
+                            / dec!(1_000_000);
+                        info!(
+                            position = %id,
+                            %symbol,
+                            sig = %result.signature,
+                            %pnl_pct,
+                            %pnl_usd,
+                            usd_received = %usd_received,
+                            "quick profit exit executed"
+                        );
+                        let prior_exits: Decimal = self
+                            .positions
+                            .get_position(&id)
+                            .map(|p| p.partial_exits.iter().map(|e| e.usd_received).sum())
+                            .unwrap_or(Decimal::ZERO);
+                        let total_out = prior_exits + usd_received;
+                        let total_pnl = total_out - entry_usd;
+                        let held_str = format_held(opened_at);
+                        self.notify(Alert::info(
+                            "EDGE QUICK PROFIT",
+                            format!(
+                                "{symbol} quick profit {pnl_pct:+.1}% (${pnl_usd:.2})\n\
+                                 ${invested:.2} in → ${out:.2} out ({pnl:+.2})\n\
+                                 held {held} | sig: {sig}",
+                                symbol = symbol,
+                                pnl_pct = pnl_pct,
+                                pnl_usd = pnl_usd,
+                                invested = entry_usd,
+                                out = total_out,
+                                pnl = total_pnl,
+                                held = held_str,
+                                sig = result.signature,
+                            ),
+                        ))
+                        .await;
+
+                        self.positions.record_market_exit(
+                            &id,
+                            usd_received,
+                            result.signature.clone(),
+                            CloseReason::QuickProfit,
+                        );
+                        self.executor.credit_balance(usd_received);
+                        if self.config.paper_mode {
+                            self.wallet_depleted = false;
+                        }
+                        if !self.config.paper_mode
+                            && let Some(ref mut bal) = self.cached_usdc_balance
+                        {
+                            *bal = (*bal + usd_received).max(Decimal::ZERO);
+                        }
+                        // Track mint for re-entry cooldown
+                        self.mark_recently_closed(&mint);
+                        // Do NOT set last_loss_exit_at — this is a win
+                        if let Err(e) = self.positions.save() {
+                            error!(error = %e, "failed to save after quick profit close");
+                        }
+                        let exit_price = if remaining > Decimal::ZERO {
+                            usd_received / remaining
+                        } else {
+                            Decimal::ZERO
+                        };
+                        let trade = Trade {
+                            id: result.signature,
+                            order_id: format!("edge-quick-profit-{}", id),
+                            pair: TradePair::new("TOKEN", "USDC"),
+                            side: OrderSide::Sell,
+                            price: exit_price,
+                            quantity: remaining,
+                            fee: Decimal::ZERO,
+                            fee_asset: "USDC".into(),
+                            timestamp: Utc::now(),
+                            strategy: "edge".into(),
+                        };
+                        self.risk_gate.write().await.record_trade(&trade);
+                        self.record_trade(
+                            &symbol,
+                            "USDC",
+                            "sell",
+                            exit_price,
+                            remaining,
+                            Decimal::ZERO,
+                        );
+                    }
+                    Err(e) => {
+                        let retries = self.positions.increment_market_sell_retry(&id);
+                        if retries > 5 {
+                            warn!(position = %id, %symbol, retries, "quick profit sell failed 5x — escalating to force_close");
+                            if let Some(pos) = self.positions.get_position(&id).cloned() {
+                                self.force_close_position(&pos, CloseReason::QuickProfit)
+                                    .await;
+                            }
+                        } else {
+                            let err_str = e.to_string();
+                            if err_str.contains("Insufficient funds") {
+                                warn!(position = %id, %symbol, retries, "quick profit: Insufficient funds — escrow settling, will retry");
+                            } else {
+                                error!(position = %id, error = %e, retries, "quick profit sell failed, will retry next tick");
+                            }
+                        }
+                    }
+                }
+            } else {
+                self.positions.record_market_exit(
+                    &id,
+                    Decimal::ZERO,
+                    String::new(),
+                    CloseReason::QuickProfit,
+                );
+                self.mark_recently_closed(&mint);
+                if let Err(e) = self.positions.save() {
+                    error!(error = %e, "failed to save after quick profit close");
+                }
+            }
+        }
+    }
+
     /// Step 3: Force-close positions past max age.
     async fn check_age_expired(&mut self) {
         let expired_ids: Vec<(String, String, String, u8, i64)> = self
@@ -3834,6 +4216,16 @@ impl EdgeStrategy {
                 debug!(%id, "skipping age expiry — already closed this tick");
                 continue;
             }
+
+            // Dust guard: write off positions below Jupiter minimum
+            if let Some(pos) = self.positions.get_position(&id).cloned() {
+                if !self.is_sellable(&pos) {
+                    self.close_dust_position(&pos, CloseReason::AgeExpired)
+                        .await;
+                    continue;
+                }
+            }
+
             // Cancel all open trigger orders for this position
             let orders = self.positions.open_trigger_order_ids(&id);
             let cancelled = self.cancel_and_settle(&orders, "age expiry").await;
@@ -5134,6 +5526,52 @@ impl EdgeStrategy {
     /// Drain real-time wallet trade events from PumpPortal into smart_money_cache.
     /// Called every fast_tick (~5s) to keep the cache fresh.
     /// Returns new buy signals that should trigger immediate entry.
+    /// Drain PumpPortal token trade events into the real-time price cache.
+    ///
+    /// Called every fast tick BEFORE `update_prices_and_trailing_stops()`.
+    /// Converts raw `sol_amount / token_amount * sol_usd` into a USD price
+    /// for each held pump.fun token, giving sub-second price awareness.
+    fn drain_token_trades(&mut self) {
+        let Some(rx) = self.token_trade_rx.as_mut() else {
+            return;
+        };
+        let open_mints: HashSet<&str> = self
+            .positions
+            .open_positions()
+            .iter()
+            .map(|p| p.mint.as_str())
+            .collect();
+        let now = Utc::now().timestamp();
+        let sol_usd_f64 = self.cached_sol_usd.to_f64().unwrap_or(150.0);
+        let mut count = 0usize;
+        while let Ok(trade) = rx.try_recv() {
+            count += 1;
+            if count > RT_PRICE_DRAIN_LIMIT {
+                break;
+            }
+            if !open_mints.contains(trade.mint.as_str()) {
+                continue;
+            }
+            if trade.token_amount <= 0.0 || trade.sol_amount <= 0.0 {
+                continue;
+            }
+            // Only pump.fun tokens (SOL-denominated pairs)
+            if !crate::types::is_token2022(&trade.mint) {
+                continue;
+            }
+            let sol_per_token = trade.sol_amount / trade.token_amount;
+            let price_usd = sol_per_token * sol_usd_f64;
+            if let Ok(price) = Decimal::try_from(price_usd) {
+                if price > Decimal::ZERO {
+                    self.rt_price_cache.insert(trade.mint.clone(), (price, now));
+                }
+            }
+        }
+        // Evict stale entries
+        self.rt_price_cache
+            .retain(|_, (_, ts)| now - *ts < RT_PRICE_STALE_SECS);
+    }
+
     fn drain_wallet_trades(&mut self) -> Vec<SmartMoneySignal> {
         let cache_ttl = self.config.smart_money_cache_ttl_secs as i64;
 
@@ -5173,6 +5611,42 @@ impl EdgeStrategy {
                 };
 
                 // New signal (not already cached) — candidate for immediate entry
+                if is_new {
+                    new_signals.push(signal.clone());
+                }
+
+                self.smart_money_cache.insert(signal.mint.clone(), signal);
+            }
+        }
+
+        // Drain Helius Enhanced WebSocket trades (same processing as PumpPortal)
+        if let Some(ref mut rx) = self.helius_wallet_trade_rx {
+            while let Ok(trade) = rx.try_recv() {
+                if trade.action != "buy" {
+                    continue;
+                }
+                self.last_wallet_trade_at = chrono::Utc::now().timestamp();
+
+                let is_new = !self.smart_money_cache.contains_key(&trade.mint);
+
+                debug!(
+                    wallet = &trade.wallet[..8.min(trade.wallet.len())],
+                    mint = &trade.mint[..8.min(trade.mint.len())],
+                    sol = trade.sol_amount,
+                    symbol = %trade.symbol,
+                    source = "helius",
+                    is_new,
+                    "smart money buy cached for confirmation"
+                );
+
+                let signal = SmartMoneySignal {
+                    wallet: trade.wallet,
+                    mint: trade.mint,
+                    sol_amount: trade.sol_amount,
+                    symbol: trade.symbol,
+                    received_at: trade.received_at,
+                };
+
                 if is_new {
                     new_signals.push(signal.clone());
                 }
@@ -5664,7 +6138,7 @@ impl EdgeStrategy {
                     output_mint: crate::types::USDC_MINT.to_string(),
                     amount_lamports: token_amount_raw,
                     slippage_bps: Some(self.config.slippage_emergency_bps),
-                    output_decimals: None,
+                    output_decimals: Some(6), // USDC always 6 decimals on Solana
                     input_decimals: Some(token_decimals),
                     pool_liquidity_usd: None,
                 };
@@ -5765,7 +6239,7 @@ impl EdgeStrategy {
                 output_mint: crate::types::USDC_MINT.to_string(),
                 amount_lamports: token_amount_raw,
                 slippage_bps: Some(self.config.slippage_exit_bps),
-                output_decimals: None,
+                output_decimals: Some(6), // USDC always 6 decimals on Solana
                 input_decimals: Some(token_decimals),
                 pool_liquidity_usd: None,
             };
@@ -6150,7 +6624,7 @@ impl EdgeStrategy {
                     output_mint: USDC_MINT.to_string(),
                     amount_lamports: token_amount_raw,
                     slippage_bps: Some(self.config.slippage_emergency_bps),
-                    output_decimals: None,
+                    output_decimals: Some(6), // USDC always 6 decimals on Solana
                     input_decimals: Some(token_decimals),
                     pool_liquidity_usd: None,
                 };

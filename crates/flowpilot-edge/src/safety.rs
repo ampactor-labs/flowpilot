@@ -602,6 +602,10 @@ mod tests {
             scanner_max_mcap_usd: 500_000.0,
             scanner_max_age_hours: 2.0,
             tier1_reserved_slots: 3,
+            quick_profit_pct: dec!(15.0),
+            quick_profit_min_age_secs: 120,
+            scout_stagnation_secs: 180,
+            helius_ws_enabled: false,
         }
     }
 

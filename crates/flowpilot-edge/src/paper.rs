@@ -85,7 +85,21 @@ impl SwapExecutor for PaperExecutor {
 
         let in_amount_dec = Decimal::from(order.amount_lamports);
 
-        let out_decimals = order.output_decimals.unwrap_or(9);
+        // USDC is always 6 decimals on Solana (immutable mint property).
+        // Standard SPL tokens are typically 9 decimals, pump.fun tokens are 6.
+        // Callers SHOULD provide output_decimals; fall back defensively.
+        let out_decimals = match order.output_decimals {
+            Some(d) => d,
+            None => {
+                let fallback: u8 = if order.output_mint == USDC_MINT { 6 } else { 9 };
+                debug!(
+                    output_mint = %order.output_mint,
+                    fallback,
+                    "paper: output_decimals not provided, using fallback"
+                );
+                fallback
+            }
+        };
 
         if order.input_mint == USDC_MINT {
             // Buying token with USDC.
@@ -528,6 +542,10 @@ mod tests {
             scanner_max_mcap_usd: 500_000.0,
             scanner_max_age_hours: 2.0,
             tier1_reserved_slots: 3,
+            quick_profit_pct: dec!(15.0),
+            quick_profit_min_age_secs: 120,
+            scout_stagnation_secs: 180,
+            helius_ws_enabled: false,
         }
     }
 

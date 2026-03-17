@@ -15,21 +15,21 @@ pub struct Cli {
 pub enum Command {
     /// Run the trading bot
     Run {
-        /// Path to TOML config file
-        #[arg(short, long, default_value = "config/default.toml")]
-        config: String,
+        /// Path to TOML config file (auto-selected by strategy if omitted)
+        #[arg(short, long)]
+        config: Option<String>,
 
-        /// Run in paper trading mode (overrides config)
+        /// Trading mode (paper or live) — always required, no default
         #[arg(long)]
-        paper: bool,
+        mode: RunMode,
 
         /// Which strategy to run
         #[arg(short, long, default_value = "all")]
         strategy: StrategyChoice,
 
-        /// Start fresh: backup existing state and begin with no positions
+        /// Continue from existing state instead of starting fresh
         #[arg(long)]
-        fresh: bool,
+        resume: bool,
     },
 
     /// Show trade history and P&L summary from the database
@@ -210,6 +210,12 @@ pub enum LpSubcommand {
 
     /// Show all LP positions
     Positions,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum RunMode {
+    Live,
+    Paper,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]

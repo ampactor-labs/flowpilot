@@ -1337,11 +1337,16 @@ pub struct EdgeConfig {
     /// Minimum P&L% required to avoid stagnation exit.
     #[serde(default = "default_edge_stagnation_threshold")]
     pub stagnation_exit_threshold_pct: Decimal,
+    /// Fast stagnation for PumpFunGraduated positions (seconds). 0 = use normal timer.
+    /// Pump tokens that haven't gained `stagnation_exit_threshold_pct` within this window
+    /// are statistically dead. Default: 180 (3 minutes).
+    #[serde(default = "default_scout_stagnation_secs")]
+    pub scout_stagnation_secs: u64,
 
     // ── Quick profit exit ──
-    /// Minimum USD profit to trigger immediate exit. 0 = disabled (default: 0.50).
-    #[serde(default = "default_quick_profit_usd")]
-    pub quick_profit_usd: Decimal,
+    /// Minimum % gain to trigger immediate exit. 0 = disabled (default: 15.0).
+    #[serde(default = "default_quick_profit_pct")]
+    pub quick_profit_pct: Decimal,
     /// Minimum position age (seconds) before quick profit activates (default: 120).
     #[serde(default = "default_quick_profit_min_age_secs")]
     pub quick_profit_min_age_secs: u64,
@@ -1597,16 +1602,16 @@ fn default_edge_max_risk_score() -> u32 {
     30
 }
 fn default_edge_trailing_stop() -> Decimal {
-    rust_decimal_macros::dec!(15.0)
+    rust_decimal_macros::dec!(10.0)
 }
 fn default_edge_pumpfun_trailing_stop() -> Decimal {
-    rust_decimal_macros::dec!(20.0)
+    rust_decimal_macros::dec!(15.0)
 }
 fn default_edge_tp1() -> Decimal {
-    rust_decimal_macros::dec!(30.0)
+    rust_decimal_macros::dec!(20.0)
 }
 fn default_edge_tp2() -> Decimal {
-    rust_decimal_macros::dec!(80.0)
+    rust_decimal_macros::dec!(50.0)
 }
 fn default_edge_tp3() -> Decimal {
     rust_decimal_macros::dec!(200.0)
@@ -1615,13 +1620,13 @@ fn default_edge_max_age() -> u64 {
     48
 }
 fn default_edge_hard_stop_loss() -> Decimal {
-    rust_decimal_macros::dec!(25.0)
+    rust_decimal_macros::dec!(15.0)
 }
 fn default_edge_daily_summary_hour() -> u8 {
     0
 }
 fn default_edge_circuit_breaker() -> Decimal {
-    rust_decimal_macros::dec!(35.0)
+    rust_decimal_macros::dec!(25.0)
 }
 fn default_edge_slippage_entry() -> u16 {
     100
@@ -1661,7 +1666,7 @@ fn default_edge_telegram_summary_ticks() -> u64 {
     150 // 150 × 2s = 5 min
 }
 fn default_edge_min_position_usd() -> Decimal {
-    rust_decimal_macros::dec!(10.00)
+    rust_decimal_macros::dec!(20.00)
 }
 fn default_edge_max_position_usd() -> Decimal {
     rust_decimal_macros::dec!(500.00)
@@ -1676,7 +1681,7 @@ fn default_edge_max_positions_cap() -> usize {
     20
 }
 fn default_edge_min_exit_order_usd() -> Decimal {
-    rust_decimal_macros::dec!(5.00)
+    rust_decimal_macros::dec!(10.00)
 }
 fn default_edge_min_token_age_hours() -> f64 {
     0.25
@@ -1691,13 +1696,16 @@ fn default_edge_gas_topup_runway() -> u32 {
     5
 }
 fn default_edge_stagnation_after_mins() -> u64 {
-    60
+    30
 }
 fn default_edge_stagnation_threshold() -> Decimal {
     rust_decimal_macros::dec!(3.0)
 }
-fn default_quick_profit_usd() -> Decimal {
-    rust_decimal_macros::dec!(0.50)
+fn default_scout_stagnation_secs() -> u64 {
+    180
+}
+fn default_quick_profit_pct() -> Decimal {
+    rust_decimal_macros::dec!(15.0)
 }
 fn default_quick_profit_min_age_secs() -> u64 {
     120
@@ -1718,7 +1726,7 @@ fn default_jito_max_retries() -> u32 {
     3
 }
 fn default_scout_buy_usd() -> Decimal {
-    rust_decimal_macros::dec!(2.00)
+    rust_decimal_macros::dec!(5.00)
 }
 fn default_max_creator_deploys() -> u32 {
     5
@@ -1727,7 +1735,7 @@ fn default_max_top1_holder_pct() -> f64 {
     30.0
 }
 fn default_edge_est_round_trip_fee() -> Decimal {
-    rust_decimal_macros::dec!(0.90)
+    rust_decimal_macros::dec!(1.50)
 }
 fn default_smart_money_multiplier() -> f64 {
     1.5
@@ -2329,6 +2337,10 @@ mod tests {
                 scanner_max_mcap_usd: 500_000.0,
                 scanner_max_age_hours: 2.0,
                 tier1_reserved_slots: 3,
+                quick_profit_pct: dec!(15.0),
+                scout_stagnation_secs: 180,
+                quick_profit_min_age_secs: 120,
+                helius_ws_enabled: false,
             }),
         }
     }

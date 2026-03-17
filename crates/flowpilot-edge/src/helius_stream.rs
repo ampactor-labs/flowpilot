@@ -140,17 +140,16 @@ async fn connect_and_stream(
 
         // Capture subscription ID from the acknowledgement response
         // {"jsonrpc":"2.0","result":<subscription_id>,"id":1}
-        if subscription_id.is_none() {
-            if let Some(result) = json.get("result") {
-                if let Some(id) = result.as_u64() {
-                    subscription_id = Some(id);
-                    info!(
-                        subscription_id = id,
-                        "helius: transaction subscription confirmed"
-                    );
-                    continue;
-                }
-            }
+        if subscription_id.is_none()
+            && let Some(result) = json.get("result")
+            && let Some(id) = result.as_u64()
+        {
+            subscription_id = Some(id);
+            info!(
+                subscription_id = id,
+                "helius: transaction subscription confirmed"
+            );
+            continue;
         }
 
         // Handle transactionNotification
@@ -330,10 +329,10 @@ fn token_balance_amount(entry: &Value) -> Option<f64> {
     let ui = entry.get("uiTokenAmount")?;
 
     // Prefer the string form (exact) over the float form (may be rounded)
-    if let Some(s) = ui.get("uiAmountString").and_then(|v| v.as_str()) {
-        if let Ok(parsed) = s.parse::<f64>() {
-            return Some(parsed);
-        }
+    if let Some(s) = ui.get("uiAmountString").and_then(|v| v.as_str())
+        && let Ok(parsed) = s.parse::<f64>()
+    {
+        return Some(parsed);
     }
 
     ui.get("uiAmount").and_then(|v| v.as_f64())
