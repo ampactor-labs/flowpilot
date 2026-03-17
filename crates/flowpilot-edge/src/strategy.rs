@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{Timelike, Utc};
+use chrono::Utc;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal_macros::dec;
@@ -24,8 +24,7 @@ use tracing::{debug, error, info, warn};
 use flowpilot_core::error::FlowpilotError;
 use flowpilot_core::traits::{Notifier, RiskGate, Strategy};
 use flowpilot_core::types::{
-    Alert, NewOrder, OrderSide, OrderType, Portfolio, RiskDecision, RiskProfile, StrategyState,
-    Trade, TradePair,
+    Alert, OrderSide, Portfolio, RiskProfile, StrategyState, Trade, TradePair,
 };
 use flowpilot_solana::SolanaClient;
 use solana_sdk::pubkey::Pubkey;
@@ -34,18 +33,13 @@ use crate::config::EdgeConfig;
 use crate::copy_trader::CopyTrader;
 use crate::positions::EdgePositionManager;
 use crate::pumpfun_stream::{DumpAlert, GraduatedToken, TokenTrade, WalletTrade};
-use crate::scoring;
 use crate::solana_tracker::SolanaTrackerClient;
 use crate::types::{
-    CloseReason, EdgeCandidate, EdgeCommand, EdgeStatusSnapshot, EntryRejection, NewPosition,
-    Position, PositionStatus, SafetyGate, SignalSource, SourcePerf, SwapExecutor, SwapOrder,
-    TokenScanner, TriggerManager, TriggerOrderStatus, USDC_MINT, WSOL_MINT, WalletRank,
+    CloseReason, EdgeCommand, EntryRejection, Position, PositionStatus, SafetyGate, SignalSource,
+    SourcePerf, SwapExecutor, SwapOrder, TokenScanner, TriggerManager, TriggerOrderStatus,
+    USDC_MINT, WSOL_MINT,
 };
 
-/// Max token trade events to drain per fast tick (prevents blocking on high-volume tokens).
-pub(crate) const RT_PRICE_DRAIN_LIMIT: usize = 500;
-/// Real-time price cache eviction window (seconds). Stale RT prices fall back to REST.
-pub(crate) const RT_PRICE_STALE_SECS: i64 = 30;
 /// RT price freshness threshold for overlay on REST prices (seconds).
 pub(crate) const RT_PRICE_FRESH_SECS: i64 = 5;
 
@@ -139,7 +133,8 @@ pub struct EdgeStrategy {
     /// Shared Solana Tracker API client.
     pub(crate) solana_tracker: Option<Arc<SolanaTrackerClient>>,
     /// Bonding curve entry signal receiver (from BondingCurveTracker).
-    pub(crate) curve_signal_rx: Option<tokio::sync::mpsc::Receiver<crate::curve_tracker::CurveEntrySignal>>,
+    pub(crate) curve_signal_rx:
+        Option<tokio::sync::mpsc::Receiver<crate::curve_tracker::CurveEntrySignal>>,
     /// Smart money signal cache — mint → signal for confirmation mode.
     pub(crate) smart_money_cache: HashMap<String, SmartMoneySignal>,
     /// When true, skip scan_and_enter but still run exits/stops/age checks.
