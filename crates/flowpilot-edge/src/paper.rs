@@ -722,6 +722,7 @@ mod tests {
             market_sell_retry_count: 0,
             pnl_accumulated: false,
             source_tag: None,
+            signal_score: None,
             stranded_tokens: false,
         };
 

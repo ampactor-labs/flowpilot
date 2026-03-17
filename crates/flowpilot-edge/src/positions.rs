@@ -1154,7 +1154,7 @@ impl EdgePositionManager {
 
         // Conviction multiplier: 0.75x at score=0.3, 1.0x at score=0.65, 1.25x at score=1.0+
         // Narrowed from [0.5, 1.5] to [0.75, 1.25] to reduce outsized bets on extreme scores.
-        let conviction = (0.75 + (signal_score - 0.3) * 0.7143).clamp(0.75, 1.25);
+        let conviction = (0.75 + (signal_score - 0.3) / 1.4).clamp(0.75, 1.25);
         let mut size = base_size * Decimal::try_from(conviction).unwrap_or(Decimal::ONE);
         size = size.max(self.config.min_position_usd); // prevent sub-$5 Jupiter rejections
 
@@ -1788,8 +1788,8 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let mgr = EdgePositionManager::new(make_config(4, &tmp));
 
-        // No open positions: 4 slots, $100 available -> $25 each
-        let size = mgr.calculate_position_size(dec!(100.00), None, 0.6);
+        // No open positions: 4 slots, $100 available -> $25 base, score 0.65 -> conviction 1.0x
+        let size = mgr.calculate_position_size(dec!(100.00), None, 0.65);
         assert_eq!(size, dec!(25.00));
     }
 
@@ -2048,8 +2048,8 @@ mod tests {
         config.seed_budget_usd = dec!(100.00);
         let mgr = EdgePositionManager::new(config);
 
-        // $100 - 25% reserve = $75 deployable, $75 / $5 = 15 → clamped at cap (20) → 15
-        assert_eq!(mgr.dynamic_max_positions(), 15);
+        // $100 - 10% reserve = $90 deployable, $90 / $5 = 18 → clamped at cap (20) → 18
+        assert_eq!(mgr.dynamic_max_positions(), 18);
     }
 
     #[test]
@@ -2189,6 +2189,7 @@ mod tests {
             market_sell_retry_count: 0,
             pnl_accumulated: false,
             source_tag: None,
+            signal_score: None,
             stranded_tokens: false,
         };
         // Add a NeedsExitPlacement position
@@ -2212,6 +2213,7 @@ mod tests {
             market_sell_retry_count: 0,
             pnl_accumulated: false,
             source_tag: None,
+            signal_score: None,
             stranded_tokens: false,
         };
         mgr.positions.push(open_pos);
