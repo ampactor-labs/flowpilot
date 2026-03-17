@@ -1081,7 +1081,6 @@ impl EdgeStrategy {
     ///
     /// Tiered max fee percentage: <$8 allows 25%, <$15 allows 18%, $15+ requires ≤12%.
     /// Prevents entering positions where round-trip fees eat an unacceptable fraction of capital.
-    #[allow(dead_code)]
     fn fee_rate_ok(&self, position_usd: Decimal) -> bool {
         let max_fee_pct = if position_usd < dec!(8) {
             dec!(25)
@@ -1100,13 +1099,14 @@ impl EdgeStrategy {
     /// paths when `!is_sellable()` instead of attempting a swap that will fail.
     async fn close_dust_position(&mut self, p: &Position, reason: CloseReason) {
         let remaining_value = p.remaining_tokens * p.current_price;
-        warn!(
-            symbol = %p.symbol,
+        info!(
             position = %p.id,
+            symbol = %p.symbol,
+            entry_usd = %p.entry_amount_usd,
+            pnl_pct = %p.pnl_pct,
             remaining_value = %remaining_value,
-            min = %self.config.min_exit_order_usd,
             reason = ?reason,
-            "closing dust position (below Jupiter minimum)"
+            "EXIT"
         );
         // Cancel any open triggers to release escrow
         let orders = self.positions.open_trigger_order_ids(&p.id);
@@ -1151,7 +1151,7 @@ impl EdgeStrategy {
         .unwrap_or(0);
 
         if raw_amount == 0 {
-            // No tokens left — use record_market_exit to properly accumulate PnL
+            info!(position = %pos.id, symbol = %pos.symbol, reason = ?reason, "EXIT");
             self.positions.record_market_exit(
                 &pos.id,
                 Decimal::ZERO,
@@ -1159,6 +1159,9 @@ impl EdgeStrategy {
                 reason.clone(),
             );
             self.mark_recently_closed(&pos.mint.clone());
+            if self.config.paper_mode {
+                self.wallet_depleted = false;
+            }
             if let Err(e) = self.positions.save() {
                 error!(error = %e, "failed to save after force-close");
             }
@@ -3707,7 +3710,7 @@ impl EdgeStrategy {
                     .to_u64()
                     .unwrap_or(0);
                 if raw_amount == 0 {
-                    warn!(position = %id, "computed zero raw_amount for hard stop close");
+                    info!(position = %id, symbol = %symbol, reason = "hard_stop_zero_tokens", "EXIT");
                     self.positions.record_market_exit(
                         &id,
                         Decimal::ZERO,
@@ -3715,6 +3718,9 @@ impl EdgeStrategy {
                         CloseReason::HardStopLoss,
                     );
                     self.mark_recently_closed(&mint);
+                    if self.config.paper_mode {
+                        self.wallet_depleted = false;
+                    }
                     if let Err(e) = self.positions.save() {
                         error!(error = %e, "failed to save after hard stop close");
                     }
@@ -3998,7 +4004,7 @@ impl EdgeStrategy {
                     .to_u64()
                     .unwrap_or(0);
                 if raw_amount == 0 {
-                    warn!(position = %id, "zero raw_amount for stagnation exit");
+                    info!(position = %id, symbol = %symbol, reason = "stagnation_zero_tokens", "EXIT");
                     self.positions.record_market_exit(
                         &id,
                         Decimal::ZERO,
@@ -4006,6 +4012,9 @@ impl EdgeStrategy {
                         CloseReason::Stagnation,
                     );
                     self.mark_recently_closed(&mint);
+                    if self.config.paper_mode {
+                        self.wallet_depleted = false;
+                    }
                     if let Err(e) = self.positions.save() {
                         error!(error = %e, "failed to save after stagnation close");
                     }
@@ -4477,7 +4486,7 @@ impl EdgeStrategy {
                     .to_u64()
                     .unwrap_or(0);
                 if raw_amount == 0 {
-                    warn!(position = %id, "computed zero raw_amount for age-expired close, closing without sell");
+                    info!(position = %id, symbol = %symbol, reason = "age_expired_zero_tokens", "EXIT");
                     self.positions.record_market_exit(
                         &id,
                         Decimal::ZERO,
@@ -4485,6 +4494,9 @@ impl EdgeStrategy {
                         CloseReason::AgeExpired,
                     );
                     self.mark_recently_closed(&mint);
+                    if self.config.paper_mode {
+                        self.wallet_depleted = false;
+                    }
                     if let Err(e) = self.positions.save() {
                         error!(error = %e, "failed to save after age-expired close");
                     }
@@ -5051,7 +5063,6 @@ impl EdgeStrategy {
             self.push_rejection(r);
         }
 
-
         info!(
             candidates = candidates.len(),
             slots = available_slots,
@@ -5223,11 +5234,10 @@ impl EdgeStrategy {
                 continue;
             }
 
-            // Fee gate: skip entries where total round-trip cost exceeds 25% of position.
-            // Generous threshold allows small bankrolls to trade while blocking positions
-            // where fees consume the expected profit margin.
-            let fee_pct = self.config.est_round_trip_fee_usd / position_size;
-            if fee_pct > dec!(0.25) {
+            // Fee gate: tiered max fee — <$8: 25%, $8-15: 18%, $15+: 12%.
+            // Tighter at larger sizes where fee-to-profit ratio matters more.
+            if !self.fee_rate_ok(position_size) {
+                let fee_pct = self.config.est_round_trip_fee_usd / position_size;
                 info!(
                     mint = %candidate.mint,
                     symbol = %candidate.symbol,
@@ -6262,10 +6272,9 @@ impl EdgeStrategy {
             return Ok(());
         }
 
-        // Fee gate: skip if fees would dominate the position (25% threshold)
-        let fee_pct = self.config.est_round_trip_fee_usd / scout_usd;
-        if fee_pct > dec!(0.25) {
-            debug!(scout_usd = %scout_usd, fee_pct = %fee_pct, "scout: fees too high vs position size, skipping");
+        // Fee gate: tiered max fee — <$8: 25%, $8-15: 18%, $15+: 12%.
+        if !self.fee_rate_ok(scout_usd) {
+            debug!(scout_usd = %scout_usd, "scout: fees too high vs position size, skipping");
             return Ok(());
         }
 
