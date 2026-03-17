@@ -1703,13 +1703,16 @@ impl EdgeStrategy {
                 return Ok(());
             }
 
-            // Score gate: skip if score is known-bad; pass if score==0.0 (fresh grad, no data yet)
-            if pre_score > 0.0 && pre_score < self.config.min_signal_score {
-                debug!(
+            // Score gate: reject if below threshold (including 0.0 — which means a hard-reject
+            // gate fired in score_pumpfun_candidate: serial deployer ≥5, top1 holder >30%, etc.)
+            if pre_score < self.config.min_signal_score {
+                info!(
                     mint = %mint,
                     score = pre_score,
                     min = self.config.min_signal_score,
-                    "pre-screen: score below threshold — skipping"
+                    source = ?source,
+                    reason = "pre-screen score below threshold",
+                    "ENTRY REJECTED"
                 );
                 self.pending_entries.remove(&mint);
                 return Ok(());
