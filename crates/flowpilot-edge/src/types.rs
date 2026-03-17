@@ -247,6 +247,8 @@ pub struct NewPosition {
     pub token_decimals: u8,
     /// Signal source that originated this position (for slot reservation logic).
     pub source_tag: Option<String>,
+    /// Multi-factor signal score at entry time (0.0–1.0). None for manual entries.
+    pub signal_score: Option<f64>,
 }
 
 /// A tracked trading position with graduated exit orders.
@@ -295,6 +297,9 @@ pub struct Position {
     /// Signal source that originated this position (for slot reservation logic).
     #[serde(default)]
     pub source_tag: Option<String>,
+    /// Multi-factor signal score at entry time (0.0–1.0). None for manual entries.
+    #[serde(default)]
+    pub signal_score: Option<f64>,
     /// Whether tokens are stranded on-chain after failed sell attempts.
     #[serde(default)]
     pub stranded_tokens: bool,
@@ -419,6 +424,25 @@ pub struct SourcePerf {
 
 // ── Remote command types ──
 
+/// Record of a rejected entry attempt, for /rejections command.
+#[derive(Debug, Clone)]
+pub struct EntryRejection {
+    /// Token mint address.
+    pub mint: String,
+    /// Token symbol.
+    pub symbol: String,
+    /// Signal source key (e.g. "copy", "grad", "scan").
+    pub source: String,
+    /// Signal score at rejection time.
+    pub score: f64,
+    /// Score threshold that was not met.
+    pub threshold: f64,
+    /// Human-readable rejection reason.
+    pub reason: String,
+    /// Unix timestamp of rejection.
+    pub timestamp: i64,
+}
+
 /// Commands sent from Telegram to the running EdgeStrategy.
 pub enum EdgeCommand {
     /// Query current status (positions, PnL, budget). Response via oneshot.
@@ -441,6 +465,10 @@ pub enum EdgeCommand {
     Wallets(oneshot::Sender<String>),
     /// Reset positions + PnL (after manual cleanup).
     Reset,
+    /// Drill down into a specific position by symbol. Response via oneshot.
+    PositionDetail(String, oneshot::Sender<String>),
+    /// Show last N entry rejections. Response via oneshot.
+    Rejections(usize, oneshot::Sender<String>),
 }
 
 /// Summary of a single open position for the Telegram status command.
@@ -481,6 +509,16 @@ pub struct EdgeStatusSnapshot {
     pub win_rate: f64,
     /// Copy-trade wallet performance summaries: (wallet_short, entries, wins, losses, pnl).
     pub wallet_perf: Vec<(String, u32, u32, u32, Decimal)>,
+    /// Current session drawdown percentage (0.0–100.0).
+    pub drawdown_pct: f64,
+    /// Maximum allowed drawdown percentage from config.
+    pub max_drawdown_pct: f64,
+    /// Session uptime in seconds since initialize().
+    pub session_uptime_secs: i64,
+    /// Available (uninvested) budget.
+    pub available_budget: Decimal,
+    /// Trading mode string: "PAPER" or "LIVE".
+    pub mode: String,
 }
 
 // ── Traits ──
@@ -706,6 +744,7 @@ mod tests {
             market_sell_retry_count: 0,
             pnl_accumulated: false,
             source_tag: None,
+            signal_score: None,
             stranded_tokens: false,
         }
     }

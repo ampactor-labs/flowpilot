@@ -720,13 +720,31 @@ impl TriggerManager for EdgeTriggerManager {
         &self,
         position: &Position,
     ) -> anyhow::Result<Vec<TriggerOrder>> {
-        let tp1_pct = self.config.take_profit_tier1_pct;
-        let tp2_pct = self.config.take_profit_tier2_pct;
-        let tp3_pct = self.config.take_profit_tier3_pct;
+        // Pump.fun tokens get tighter TP tiers — they move faster and dump harder.
+        // All tiers include a fee buffer to ensure net profit after PumpSwap fees.
+        let (tp1_pct, tp2_pct, tp3_pct) = if crate::types::is_token2022(&position.mint) {
+            (
+                self.config.pump_take_profit_tier1_pct,
+                self.config.pump_take_profit_tier2_pct,
+                self.config.pump_take_profit_tier3_pct,
+            )
+        } else {
+            (
+                self.config.take_profit_tier1_pct,
+                self.config.take_profit_tier2_pct,
+                self.config.take_profit_tier3_pct,
+            )
+        };
+        // Apply fee buffer: effective threshold = nominal * (1 + buffer/100)
+        // Ensures net gain exceeds nominal after round-trip fees (~3% for PumpSwap).
+        let fee_buf = Decimal::ONE + self.config.tp_fee_buffer_pct / dec!(100);
+        let tp1_effective = tp1_pct * fee_buf;
+        let tp2_effective = tp2_pct * fee_buf;
+        let tp3_effective = tp3_pct * fee_buf;
 
-        let tier1_price = position.entry_price * (dec!(1) + tp1_pct / dec!(100));
-        let tier2_price = position.entry_price * (dec!(1) + tp2_pct / dec!(100));
-        let tier3_price = position.entry_price * (dec!(1) + tp3_pct / dec!(100));
+        let tier1_price = position.entry_price * (dec!(1) + tp1_effective / dec!(100));
+        let tier2_price = position.entry_price * (dec!(1) + tp2_effective / dec!(100));
+        let tier3_price = position.entry_price * (dec!(1) + tp3_effective / dec!(100));
 
         let decimals = position.token_decimals;
         let raw_total = position.remaining_tokens * Decimal::from(10u64.pow(decimals as u32));
@@ -746,10 +764,12 @@ impl TriggerManager for EdgeTriggerManager {
             ));
         }
 
+        let is_pump = crate::types::is_token2022(&position.mint);
         debug!(
             mint = %position.mint,
             %tier1_price, %tier2_price, %tier3_price,
             tier1_amount, tier2_amount, tier3_amount,
+            is_pump,
             "placing graduated exit orders"
         );
 

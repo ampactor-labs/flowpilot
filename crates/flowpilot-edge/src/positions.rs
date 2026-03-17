@@ -225,6 +225,7 @@ impl EdgePositionManager {
             market_sell_retry_count: 0,
             pnl_accumulated: false,
             source_tag: entry.source_tag,
+            signal_score: entry.signal_score,
             stranded_tokens: false,
         };
         self.positions.push(position.clone());
@@ -1151,9 +1152,11 @@ impl EdgePositionManager {
 
         let base_size = available_usdc / Decimal::from(remaining_slots as u64);
 
-        // Conviction multiplier: 0.5x at score=0.3, 1.0x at score=0.6, 1.5x at score=0.9+
-        let conviction = (0.5 + (signal_score - 0.3) / 0.6).clamp(0.5, 1.5);
+        // Conviction multiplier: 0.75x at score=0.3, 1.0x at score=0.65, 1.25x at score=1.0+
+        // Narrowed from [0.5, 1.5] to [0.75, 1.25] to reduce outsized bets on extreme scores.
+        let conviction = (0.75 + (signal_score - 0.3) * 0.7143).clamp(0.75, 1.25);
         let mut size = base_size * Decimal::try_from(conviction).unwrap_or(Decimal::ONE);
+        size = size.max(self.config.min_position_usd); // prevent sub-$5 Jupiter rejections
 
         // Adaptive drawdown scaling
         let drawdown_scale = self.drawdown_scale_factor();
@@ -1430,6 +1433,7 @@ mod tests {
             max_positions_cap: 20,
             min_exit_order_usd: dec!(5.00),
             min_signal_score: 0.3,
+            scanner_min_signal_score: 0.70,
             min_liquidity_usd: 10_000.0,
             min_volume_24h: 5_000.0,
             min_price_change_1h: 2.0,
@@ -1439,6 +1443,10 @@ mod tests {
             take_profit_tier1_pct: dec!(30.0),
             take_profit_tier2_pct: dec!(80.0),
             take_profit_tier3_pct: dec!(200.0),
+            pump_take_profit_tier1_pct: dec!(50),
+            pump_take_profit_tier2_pct: dec!(150),
+            pump_take_profit_tier3_pct: dec!(400),
+            tp_fee_buffer_pct: dec!(3),
             max_position_age_hours: 48,
             hard_stop_loss_pct: dec!(20.0),
             daily_summary_hour_utc: 0,
@@ -1471,10 +1479,10 @@ mod tests {
             max_top1_holder_pct: 30.0,
             stagnation_exit_after_mins: 120,
             stagnation_exit_threshold_pct: dec!(5.0),
-            deploy_reserve_pct: dec!(25.0),
+            deploy_reserve_pct: dec!(10),
             max_entries_per_scan: 2,
             loss_cooldown_secs: 120,
-            est_round_trip_fee_usd: dec!(0.90),
+            est_round_trip_fee_usd: dec!(1.50),
             smart_money_confirmation_multiplier: 1.5,
             smart_money_cache_ttl_secs: 600,
             wallet_discovery_timeframe: 7,
@@ -1537,6 +1545,7 @@ mod tests {
             trigger_orders,
             token_decimals,
             source_tag: None,
+            signal_score: None,
         }
     }
 

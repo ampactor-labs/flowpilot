@@ -4,8 +4,16 @@
 
 use std::sync::Arc;
 
+/// Escape HTML special characters for Telegram HTML parse mode.
+fn html_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 use rust_decimal::Decimal;
 use teloxide::prelude::*;
+use teloxide::types::ParseMode;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, error, info};
 
@@ -288,10 +296,10 @@ async fn handle_edge_message(
                 let _ = command_tx.send(EdgeCommand::CloseAll);
                 "Closing all positions...".to_string()
             } else if target.is_empty() {
-                "Usage: /edge close <symbol> or /edge close all".to_string()
+                "Usage: /edge close &lt;symbol&gt; or /edge close all".to_string()
             } else {
                 let _ = command_tx.send(EdgeCommand::CloseBySymbol(target.to_string()));
-                format!("Closing {}...", target)
+                format!("Closing {}...", html_escape(target))
             }
         }
         "pause" => {
@@ -310,8 +318,27 @@ async fn handle_edge_message(
             let _ = command_tx.send(EdgeCommand::Reset);
             "Resetting positions and PnL...".to_string()
         }
+        "position" => {
+            let sym = parts.get(1).copied().unwrap_or("");
+            if sym.is_empty() {
+                "Usage: /edge position &lt;SYMBOL&gt;".to_string()
+            } else {
+                handle_edge_position_detail(&command_tx, sym).await
+            }
+        }
+        "rejections" => {
+            let n: usize = parts
+                .get(1)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(5)
+                .min(20);
+            handle_edge_rejections(&command_tx, n).await
+        }
         "help" => format_edge_help(),
-        _ => format!("Unknown command '{}'. Use /edge help.", subcommand),
+        _ => format!(
+            "Unknown command '{}'. Use /edge help.",
+            html_escape(subcommand)
+        ),
     };
 
     let response = if response.len() > 4000 {
@@ -320,7 +347,11 @@ async fn handle_edge_message(
         response
     };
 
-    if let Err(e) = bot.send_message(msg.chat.id, &response).await {
+    if let Err(e) = bot
+        .send_message(msg.chat.id, &response)
+        .parse_mode(ParseMode::Html)
+        .await
+    {
         error!(error = %e, "failed to send edge Telegram message");
     }
 
@@ -397,27 +428,48 @@ async fn handle_edge_wallets(tx: &mpsc::UnboundedSender<EdgeCommand>) -> String 
     }
 }
 
-/// Format the edge status snapshot for Telegram.
+/// Format the edge status snapshot for Telegram (HTML).
 fn format_edge_status(snap: &EdgeStatusSnapshot) -> String {
-    let mut lines = Vec::new();
-    let status = if snap.paused { "PAUSED" } else { "RUNNING" };
-    lines.push(format!("Edge Strategy: {}", status));
-    lines.push(format!(
-        "Budget: ${} | Invested: ${}",
-        snap.effective_budget.round_dp(2),
-        snap.total_invested.round_dp(2),
-    ));
-    lines.push(format!(
-        "Realized PnL: ${} | Win Rate: {:.0}% ({} trades)",
-        snap.realized_pnl.round_dp(2),
-        snap.win_rate * 100.0,
-        snap.closed_count,
-    ));
+    let mode = &snap.mode;
+    let status = if snap.paused { "PAUSED" } else { mode.as_str() };
+
+    let uptime_secs = snap.session_uptime_secs;
+    let uptime_str = if uptime_secs >= 3600 {
+        format!("{}h{}m", uptime_secs / 3600, (uptime_secs % 3600) / 60)
+    } else {
+        format!("{}m", uptime_secs / 60)
+    };
+
+    let pnl_sign = if snap.realized_pnl >= Decimal::ZERO {
+        "+"
+    } else {
+        ""
+    };
+    let wins = (snap.win_rate * snap.closed_count as f64).round() as usize;
+
+    let mut out = format!(
+        "<b>EDGE \u{00b7} {status}</b>  uptime {uptime}\n\n\
+         Budget: <code>${budget}</code> \u{00b7} <code>${deployed}</code> deployed \u{00b7} <code>${free}</code> free\n\
+         P&amp;L: <code>{pnl_s}${pnl:.2}</code> realized \u{00b7} {wr:.0}% win ({wins}/{total})\n\
+         Drawdown: <code>{dd:.1}%</code> / {max_dd:.0}%\n",
+        status = html_escape(status),
+        uptime = uptime_str,
+        budget = snap.effective_budget.round_dp(2),
+        deployed = snap.total_invested.round_dp(2),
+        free = snap.available_budget.round_dp(2),
+        pnl_s = pnl_sign,
+        pnl = snap.realized_pnl,
+        wr = snap.win_rate * 100.0,
+        wins = wins,
+        total = snap.closed_count,
+        dd = snap.drawdown_pct,
+        max_dd = snap.max_drawdown_pct,
+    );
 
     if snap.positions.is_empty() {
-        lines.push("No open positions.".to_string());
+        out.push_str("\n<i>No open positions.</i>");
     } else {
-        lines.push(format!("\nOpen Positions ({}):", snap.positions.len()));
+        out.push_str(&format!("\n<b>Open ({})</b>\n<code>", snap.positions.len()));
         for p in &snap.positions {
             let pnl_sign = if p.pnl_pct >= Decimal::ZERO { "+" } else { "" };
             let held_secs = chrono::Utc::now().timestamp() - p.opened_at;
@@ -426,7 +478,6 @@ fn format_edge_status(snap: &EdgeStatusSnapshot) -> String {
             } else {
                 format!("{}m", held_secs / 60)
             };
-            // Show source tag shortened: "CopyTrade:WalletXYZ" -> "copy" etc.
             let source_short = if p.source_tag.starts_with("CopyTrade") {
                 "copy"
             } else if p.source_tag == "PumpFunGraduated" {
@@ -436,54 +487,70 @@ fn format_edge_status(snap: &EdgeStatusSnapshot) -> String {
             } else {
                 "scan"
             };
-            lines.push(format!(
-                "  {} ${:.2} | {}{:.1}% | {source_short} | {held}",
-                p.symbol, p.entry_usd, pnl_sign, p.pnl_pct,
+            out.push_str(&format!(
+                "{sym:<8} ${entry:.0}  {sign}{pnl:.1}%  {src}  {held}\n",
+                sym = p.symbol,
+                entry = p.entry_usd,
+                sign = pnl_sign,
+                pnl = p.pnl_pct,
+                src = source_short,
+                held = held,
             ));
         }
+        out.push_str("</code>");
     }
 
-    // Wallet performance section (only if any wallets have stats)
-    if !snap.wallet_perf.is_empty() {
-        lines.push(format!(
-            "\nWallet Performance ({}):",
-            snap.wallet_perf.len()
-        ));
-        for (wallet_short, entries, wins, losses, pnl) in &snap.wallet_perf {
-            let win_pct = if *entries > 0 {
-                (*wins as f64 / *entries as f64) * 100.0
-            } else {
-                0.0
-            };
-            let pnl_sign = if *pnl >= Decimal::ZERO { "+" } else { "" };
-            let skip_tag = if (*entries >= 3 && win_pct < 20.0) || *pnl < Decimal::new(-5, 0) {
-                " [SKIP]"
-            } else {
-                ""
-            };
-            lines.push(format!(
-                "  {} {}/{}/{} {:.0}% {}{:.2}{}",
-                wallet_short, entries, wins, losses, win_pct, pnl_sign, pnl, skip_tag,
-            ));
-        }
-    }
-
-    lines.join("\n")
+    out
 }
 
-/// Help text for /edge commands.
+/// Query position detail via oneshot channel.
+async fn handle_edge_position_detail(
+    tx: &mpsc::UnboundedSender<EdgeCommand>,
+    symbol: &str,
+) -> String {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if tx
+        .send(EdgeCommand::PositionDetail(symbol.to_uppercase(), reply_tx))
+        .is_err()
+    {
+        return "Edge strategy not running.".to_string();
+    }
+
+    match tokio::time::timeout(std::time::Duration::from_secs(5), reply_rx).await {
+        Ok(Ok(msg)) => msg,
+        Ok(Err(_)) => "Edge strategy dropped the response.".to_string(),
+        Err(_) => "Timed out waiting for position detail.".to_string(),
+    }
+}
+
+/// Query last N entry rejections via oneshot channel.
+async fn handle_edge_rejections(tx: &mpsc::UnboundedSender<EdgeCommand>, n: usize) -> String {
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if tx.send(EdgeCommand::Rejections(n, reply_tx)).is_err() {
+        return "Edge strategy not running.".to_string();
+    }
+
+    match tokio::time::timeout(std::time::Duration::from_secs(5), reply_rx).await {
+        Ok(Ok(msg)) => msg,
+        Ok(Err(_)) => "Edge strategy dropped the response.".to_string(),
+        Err(_) => "Timed out waiting for rejections.".to_string(),
+    }
+}
+
+/// Help text for /edge commands (HTML).
 fn format_edge_help() -> String {
-    "\
-/edge or /edge status — Show positions, PnL, budget
-/edge stats — Analytics: source breakdown, Kelly, expectancy
-/edge wallets — Full wallet ranking with adaptive tiers
-/edge close <symbol> — Force-close position by symbol
-/edge close all — Force-close all positions
-/edge pause — Stop new entries (exits still run)
-/edge resume — Resume full operation
-/edge config — Show key config values
-/edge gas — Show SOL balance + runway
-/edge reset — Reset positions + PnL
-/edge help — This message"
+    "<b>Edge Commands</b>\n\n\
+     <code>/edge              Portfolio overview\n\
+/edge stats        Analytics + by-source breakdown\n\
+/edge wallets      Wallet rankings + adaptive tiers\n\
+/edge config       Active configuration\n\
+/edge gas          SOL balance + runway\n\
+/edge position SYMBOL  Detailed position view\n\
+/edge rejections [N]   Last N entry rejections\n\
+/edge close SYMBOL     Force-close position\n\
+/edge close all        Force-close all\n\
+/edge pause        Pause new entries\n\
+/edge resume       Resume entries\n\
+/edge reset        Reset state (after cleanup)</code>"
         .to_string()
 }

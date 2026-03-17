@@ -242,6 +242,11 @@ async fn main() -> anyhow::Result<()> {
             fmt().with_target(false).with_ansi(true).init();
             run_reset(strategy, &config)?;
         }
+
+        Command::EdgeStatus { config } => {
+            fmt().with_target(false).with_ansi(false).init();
+            run_edge_status(&config)?;
+        }
     }
 
     Ok(())
@@ -887,6 +892,86 @@ async fn run_cleanup(config_path: &str, sell: bool, force: bool) -> anyhow::Resu
     println!("Orders cancelled: {}", open_orders.len());
     println!("Tokens sold: {sold_count}");
     println!("USDC recovered: ${total_usdc_recovered:.4}");
+
+    Ok(())
+}
+
+/// Load edge position state from disk and print a formatted summary.
+fn run_edge_status(config_path: &str) -> anyhow::Result<()> {
+    let app_config = AppConfig::load(config_path)?;
+    let edge_cfg = app_config
+        .edge
+        .ok_or_else(|| anyhow::anyhow!("no [edge] section in config {}", config_path))?;
+
+    let positions_file = std::path::Path::new(&edge_cfg.data_dir).join("edge_positions.json");
+
+    if !positions_file.exists() {
+        println!("No position data found ({})", positions_file.display());
+        return Ok(());
+    }
+
+    let mut pm = flowpilot_edge::EdgePositionManager::new(edge_cfg.clone());
+    pm.load()
+        .map_err(|e| anyhow::anyhow!("failed to load positions: {}", e))?;
+
+    let mode_str = match app_config.mode {
+        flowpilot_core::config::TradingMode::Paper => "PAPER",
+        flowpilot_core::config::TradingMode::Live => "LIVE",
+    };
+
+    let effective_budget = pm.effective_budget();
+    let total_invested = pm.total_invested();
+    let available = effective_budget - total_invested;
+    let (realized_pnl, open_count, closed_count, win_rate) = pm.summary();
+
+    println!("=== edge strategy status ({}) ===", mode_str);
+    println!();
+    println!("Budget");
+    println!("  Effective:   ${:.2}", effective_budget);
+    println!("  Invested:    ${:.2}", total_invested);
+    println!("  Available:   ${:.2}", available);
+    println!();
+
+    let open = pm.open_positions();
+    if open.is_empty() {
+        println!("Open Positions: none");
+    } else {
+        println!(
+            "Open Positions: {} / {}",
+            open_count, edge_cfg.max_positions
+        );
+        println!(
+            "  {:<12}  {:>10}  {:>8}  {:>6}  Source",
+            "Symbol", "Entry $", "PnL %", "Age"
+        );
+        println!("  {}", "-".repeat(60));
+        let now = chrono::Utc::now().timestamp();
+        for pos in &open {
+            let age_mins = (now - pos.opened_at) / 60;
+            let age_str = if age_mins < 60 {
+                format!("{}m", age_mins)
+            } else {
+                format!("{}h{}m", age_mins / 60, age_mins % 60)
+            };
+            let source = pos
+                .source_tag
+                .as_deref()
+                .unwrap_or("-")
+                .chars()
+                .take(20)
+                .collect::<String>();
+            println!(
+                "  {:<12}  {:>10.4}  {:>7.1}%  {:>6}  {}",
+                pos.symbol, pos.entry_amount_usd, pos.pnl_pct, age_str, source,
+            );
+        }
+    }
+
+    println!();
+    println!("Closed Trades");
+    println!("  Count:       {}", closed_count);
+    println!("  Win rate:    {:.1}%", win_rate * 100.0);
+    println!("  Realized P&L: ${:+.4}", realized_pnl);
 
     Ok(())
 }

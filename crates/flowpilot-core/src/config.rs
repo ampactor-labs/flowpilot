@@ -1183,6 +1183,11 @@ pub struct EdgeConfig {
     /// Minimum multi-factor signal score (0.0 - 1.0) to consider a candidate.
     #[serde(default = "default_edge_min_signal_score")]
     pub min_signal_score: f64,
+    /// Minimum signal score for scanner/noise sources (JupiterRecent, JupiterTopTraded,
+    /// DexScreenerNewListing, DexScreenerBoosted). Higher bar than min_signal_score
+    /// since these are lagging indicators that frequently surface low-quality tokens.
+    #[serde(default = "default_scanner_min_signal_score")]
+    pub scanner_min_signal_score: f64,
     /// Minimum liquidity in USD.
     #[serde(default = "default_edge_min_liquidity")]
     pub min_liquidity_usd: f64,
@@ -1212,6 +1217,18 @@ pub struct EdgeConfig {
     /// Take-profit tier 3: sell all remaining at this % gain.
     #[serde(default = "default_edge_tp3")]
     pub take_profit_tier3_pct: Decimal,
+    /// Pump.fun token TP tier 1 — faster profit-locking for volatile pump graduates.
+    #[serde(default = "default_pump_tp1")]
+    pub pump_take_profit_tier1_pct: Decimal,
+    /// Pump.fun token TP tier 2.
+    #[serde(default = "default_pump_tp2")]
+    pub pump_take_profit_tier2_pct: Decimal,
+    /// Pump.fun token TP tier 3.
+    #[serde(default = "default_pump_tp3")]
+    pub pump_take_profit_tier3_pct: Decimal,
+    /// Fee buffer percentage added to TP thresholds to ensure net profit after fees.
+    #[serde(default = "default_tp_fee_buffer_pct")]
+    pub tp_fee_buffer_pct: Decimal,
     /// Maximum hours to hold a position before force-closing.
     #[serde(default = "default_edge_max_age")]
     pub max_position_age_hours: u64,
@@ -1589,6 +1606,9 @@ fn default_edge_seed_budget() -> Decimal {
 fn default_edge_min_signal_score() -> f64 {
     0.3
 }
+fn default_scanner_min_signal_score() -> f64 {
+    0.70
+}
 fn default_edge_min_liquidity() -> f64 {
     10_000.0
 }
@@ -1615,6 +1635,18 @@ fn default_edge_tp2() -> Decimal {
 }
 fn default_edge_tp3() -> Decimal {
     rust_decimal_macros::dec!(200.0)
+}
+fn default_pump_tp1() -> Decimal {
+    rust_decimal_macros::dec!(50)
+}
+fn default_pump_tp2() -> Decimal {
+    rust_decimal_macros::dec!(150)
+}
+fn default_pump_tp3() -> Decimal {
+    rust_decimal_macros::dec!(400)
+}
+fn default_tp_fee_buffer_pct() -> Decimal {
+    rust_decimal_macros::dec!(3)
 }
 fn default_edge_max_age() -> u64 {
     48
@@ -2036,6 +2068,26 @@ impl AppConfig {
                     "edge min_signal_score must be between 0.0 and 1.0".into(),
                 ));
             }
+            if !(0.0..=1.0).contains(&edge.scanner_min_signal_score) {
+                return Err(FlowpilotError::Config(
+                    "edge scanner_min_signal_score must be between 0.0 and 1.0".into(),
+                ));
+            }
+            if edge.pump_take_profit_tier1_pct <= Decimal::ZERO
+                || edge.pump_take_profit_tier2_pct <= Decimal::ZERO
+                || edge.pump_take_profit_tier3_pct <= Decimal::ZERO
+            {
+                return Err(FlowpilotError::Config(
+                    "edge pump_take_profit tiers must all be positive".into(),
+                ));
+            }
+            if edge.pump_take_profit_tier1_pct >= edge.pump_take_profit_tier2_pct
+                || edge.pump_take_profit_tier2_pct >= edge.pump_take_profit_tier3_pct
+            {
+                return Err(FlowpilotError::Config(
+                    "edge pump_take_profit tiers must be tier1 < tier2 < tier3".into(),
+                ));
+            }
             if edge.trailing_stop_pct <= Decimal::ZERO
                 || edge.trailing_stop_pct >= Decimal::ONE_HUNDRED
             {
@@ -2252,6 +2304,7 @@ mod tests {
                 max_positions_cap: 20,
                 min_exit_order_usd: dec!(5.00),
                 min_signal_score: 0.3,
+                scanner_min_signal_score: 0.70,
                 min_liquidity_usd: 10_000.0,
                 min_volume_24h: 5_000.0,
                 min_price_change_1h: 2.0,
@@ -2261,6 +2314,10 @@ mod tests {
                 take_profit_tier1_pct: dec!(30.0),
                 take_profit_tier2_pct: dec!(80.0),
                 take_profit_tier3_pct: dec!(200.0),
+                pump_take_profit_tier1_pct: dec!(50),
+                pump_take_profit_tier2_pct: dec!(150),
+                pump_take_profit_tier3_pct: dec!(400),
+                tp_fee_buffer_pct: dec!(3),
                 max_position_age_hours: 48,
                 hard_stop_loss_pct: dec!(20.0),
                 daily_summary_hour_utc: 0,
@@ -2296,10 +2353,10 @@ mod tests {
                 max_top1_holder_pct: 30.0,
                 stagnation_exit_after_mins: 120,
                 stagnation_exit_threshold_pct: rust_decimal_macros::dec!(5.0),
-                deploy_reserve_pct: rust_decimal_macros::dec!(25.0),
+                deploy_reserve_pct: rust_decimal_macros::dec!(10.0),
                 max_entries_per_scan: default_edge_max_entries(),
                 loss_cooldown_secs: default_edge_loss_cooldown(),
-                est_round_trip_fee_usd: dec!(0.90),
+                est_round_trip_fee_usd: dec!(1.50),
                 smart_money_confirmation_multiplier: 1.5,
                 smart_money_cache_ttl_secs: 600,
                 wallet_discovery_timeframe: 7,

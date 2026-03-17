@@ -138,6 +138,13 @@ pub enum Command {
         config: String,
     },
 
+    /// View edge strategy portfolio status without running the bot.
+    EdgeStatus {
+        /// Path to edge config file.
+        #[arg(short, long, default_value = "config/edge.toml")]
+        config: String,
+    },
+
     /// Generate tax report for a given year
     TaxReport {
         /// Tax year to generate report for

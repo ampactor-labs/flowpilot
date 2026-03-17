@@ -234,12 +234,17 @@ impl Orchestrator {
                 ) {
                     Ok(edge_strategy) => {
                         strategies.push(edge_strategy);
-                        info!(
-                            budget = %edge_config.seed_budget_usd,
-                            max_positions = edge_config.max_positions,
-                            paper = edge_config.paper_mode,
-                            "edge strategy enabled"
-                        );
+                        let mode_label = if edge_config.paper_mode {
+                            "PAPER"
+                        } else {
+                            "LIVE"
+                        };
+                        info!("============================================");
+                        info!("  EDGE STRATEGY — {} MODE", mode_label);
+                        info!("--------------------------------------------");
+                        info!("  Budget:    ${:.2}", edge_config.seed_budget_usd);
+                        info!("  Max slots: {}", edge_config.max_positions);
+                        info!("============================================");
                     }
                     Err(e) => {
                         error!(error = %e, "failed to initialize edge strategy");
