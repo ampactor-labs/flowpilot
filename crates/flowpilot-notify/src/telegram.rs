@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use teloxide::prelude::*;
-use teloxide::types::ChatId;
+use teloxide::types::{ChatId, ParseMode};
 use tracing::{debug, error, info};
 
 use flowpilot_core::config::TelegramConfig;
@@ -42,6 +42,7 @@ impl TelegramNotifier {
     async fn send_message(&self, text: &str) -> Result<(), FlowpilotError> {
         self.bot
             .send_message(self.chat_id, text)
+            .parse_mode(ParseMode::Html)
             .await
             .map_err(|e| FlowpilotError::Notification(e.to_string()))?;
         debug!("telegram message sent");
