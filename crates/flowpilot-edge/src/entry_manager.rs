@@ -293,15 +293,6 @@ impl EdgeStrategy {
                 base_min
             };
             if c.signal_score < min_score {
-                info!(
-                    mint = %c.mint,
-                    symbol = %c.symbol,
-                    score = c.signal_score,
-                    threshold = min_score,
-                    source = ?c.source,
-                    reason = "score below threshold",
-                    "ENTRY REJECTED"
-                );
                 pre_filter_rejections.push(EntryRejection {
                     mint: c.mint.clone(),
                     symbol: c.symbol.clone(),
@@ -319,16 +310,6 @@ impl EdgeStrategy {
             if c.signal_score == 0.0 {
                 let age = now_reject_ts - c.discovered_at;
                 if age > 300 {
-                    info!(
-                        mint = %c.mint,
-                        symbol = %c.symbol,
-                        score = 0.0f64,
-                        threshold = min_score,
-                        source = ?c.source,
-                        age_secs = age,
-                        reason = "stale zero-score",
-                        "ENTRY REJECTED"
-                    );
                     pre_filter_rejections.push(EntryRejection {
                         mint: c.mint.clone(),
                         symbol: c.symbol.clone(),
@@ -361,17 +342,6 @@ impl EdgeStrategy {
                         | SignalSource::BondingCurveEntry
                 )
             {
-                info!(
-                    mint = %c.mint,
-                    symbol = %c.symbol,
-                    score = c.signal_score,
-                    threshold = 0.0f64,
-                    source = ?c.source,
-                    change_1h = c.price_change_1h,
-                    min_change = self.config.min_price_change_1h,
-                    reason = "momentum below threshold",
-                    "ENTRY REJECTED"
-                );
                 pre_filter_rejections.push(EntryRejection {
                     mint: c.mint.clone(),
                     symbol: c.symbol.clone(),
@@ -392,17 +362,6 @@ impl EdgeStrategy {
                         | SignalSource::BondingCurveEntry
                 )
             {
-                info!(
-                    mint = %c.mint,
-                    symbol = %c.symbol,
-                    score = c.signal_score,
-                    threshold = 0.0f64,
-                    source = ?c.source,
-                    liquidity_usd = c.liquidity_usd,
-                    min_liquidity = self.config.min_liquidity_usd,
-                    reason = "liquidity below threshold",
-                    "ENTRY REJECTED"
-                );
                 pre_filter_rejections.push(EntryRejection {
                     mint: c.mint.clone(),
                     symbol: c.symbol.clone(),
@@ -417,6 +376,18 @@ impl EdgeStrategy {
             retained.push(c);
         }
         candidates = retained;
+        // Batch log rejections — one compact line instead of N verbose lines
+        if !pre_filter_rejections.is_empty() {
+            let summary: Vec<String> = pre_filter_rejections
+                .iter()
+                .map(|r| format!("{} {:.2}/{:.2}", r.symbol, r.score, r.threshold,))
+                .collect();
+            info!(
+                count = pre_filter_rejections.len(),
+                "ENTRY REJECTED [{}]",
+                summary.join(" | ")
+            );
+        }
         for r in pre_filter_rejections {
             self.push_rejection(r);
         }
@@ -1707,12 +1678,11 @@ impl EdgeStrategy {
             // gate fired in score_pumpfun_candidate: serial deployer ≥5, top1 holder >30%, etc.)
             if pre_score < self.config.min_signal_score {
                 info!(
-                    mint = %mint,
-                    score = pre_score,
+                    mint = &mint[..8.min(mint.len())],
+                    score = format_args!("{pre_score:.2}"),
                     min = self.config.min_signal_score,
                     source = ?source,
-                    reason = "pre-screen score below threshold",
-                    "ENTRY REJECTED"
+                    "ENTRY REJECTED pre-screen"
                 );
                 self.pending_entries.remove(&mint);
                 return Ok(());
