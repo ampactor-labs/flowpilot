@@ -145,25 +145,33 @@ impl<S: Strategy> Strategy for ComposedStrategy<S> {
     ) -> Result<(), FlowpilotError> {
         self.state.state = StrategyState::Running;
 
-        // Check before_tick modifiers
-        let action = self.run_before_tick();
-        match action {
-            ModifierAction::Stop => {
-                self.state.state = StrategyState::Stopped;
-                return Ok(());
-            }
-            ModifierAction::Pause => {
-                self.paused_by_modifier = true;
-                self.state.state = StrategyState::Paused;
-                // In a real implementation, we would wait and retry
-                // For now, we still call the inner run but set paused state
-            }
-            ModifierAction::Continue => {
-                self.paused_by_modifier = false;
+        // Poll modifiers until we get Continue or Stop (or shutdown)
+        loop {
+            let action = self.run_before_tick();
+            match action {
+                ModifierAction::Stop => {
+                    self.state.state = StrategyState::Stopped;
+                    return Ok(());
+                }
+                ModifierAction::Pause => {
+                    self.paused_by_modifier = true;
+                    self.state.state = StrategyState::Paused;
+                    // Check shutdown while paused
+                    if *shutdown.borrow() {
+                        self.state.state = StrategyState::Stopped;
+                        return Ok(());
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    continue;
+                }
+                ModifierAction::Continue => {
+                    self.paused_by_modifier = false;
+                    break;
+                }
             }
         }
 
-        // Run the inner strategy
+        // Run the inner strategy only when not paused
         let result = self.inner.run(shutdown).await;
 
         // Check after_tick modifiers
