@@ -129,8 +129,9 @@ impl RiskGate for RiskManager {
             return pos;
         }
 
-        // 5. Stop losses
+        // 5. Stop losses — evaluate current drawdown, then check
         for sl in &self.stop_losses {
+            sl.evaluate(portfolio);
             if sl.is_triggered() {
                 debug!(order_id = %order.client_order_id, "order rejected: stop-loss triggered");
                 return RiskDecision::Rejected {
@@ -157,17 +158,20 @@ impl RiskGate for RiskManager {
             "recording trade in risk manager"
         );
 
+        // Capture avg entry BEFORE record_trade — full close removes it from the tracker
+        let avg_entry = if trade.side == OrderSide::Sell {
+            self.position_tracker.avg_entry_price(&trade.pair.base)
+        } else {
+            Decimal::ZERO
+        };
+
         self.position_tracker.record_trade(trade);
 
         // Track losses for daily limit
-        // For sells, if we sold below our avg entry, that's a loss
-        if trade.side == OrderSide::Sell {
-            let avg_entry = self.position_tracker.avg_entry_price(&trade.pair.base);
-            if avg_entry > Decimal::ZERO && trade.price < avg_entry {
-                let loss = (avg_entry - trade.price) * trade.quantity;
-                self.limit_checker.record_loss(loss);
-                warn!(loss = %loss, "realized loss recorded");
-            }
+        if trade.side == OrderSide::Sell && avg_entry > Decimal::ZERO && trade.price < avg_entry {
+            let loss = (avg_entry - trade.price) * trade.quantity;
+            self.limit_checker.record_loss(loss);
+            warn!(loss = %loss, "realized loss recorded");
         }
     }
 
@@ -313,5 +317,36 @@ mod tests {
     fn test_circuit_breaker_not_active_initially() {
         let rm = RiskManager::new(&test_config());
         assert!(!rm.is_circuit_breaker_active());
+    }
+
+    #[test]
+    fn test_full_close_records_loss() {
+        // C1: buy at 50k, full-close sell at 40k → daily_loss must be 10k
+        let mut rm = RiskManager::new(&test_config());
+        let buy = test_trade(OrderSide::Buy, dec!(50000), dec!(1.0));
+        rm.record_trade(&buy);
+        assert_eq!(rm.limits().daily_loss(), dec!(0));
+
+        let sell = test_trade(OrderSide::Sell, dec!(40000), dec!(1.0));
+        rm.record_trade(&sell);
+        assert_eq!(rm.limits().daily_loss(), dec!(10000));
+    }
+
+    #[tokio::test]
+    async fn test_stop_loss_evaluate_called_in_check_order() {
+        // C6: 5% stop-loss, 6% drawdown → check_order must reject
+        let mut rm = RiskManager::new(&test_config());
+        rm.add_stop_loss(dec!(5));
+
+        let order = test_order();
+        let mut portfolio = test_portfolio();
+        portfolio.current_drawdown_pct = dec!(6);
+
+        match rm.check_order(&order, &portfolio).await {
+            RiskDecision::Rejected { reason } => {
+                assert!(reason.contains("stop-loss"));
+            }
+            other => panic!("expected Rejected from stop-loss, got {:?}", other),
+        }
     }
 }

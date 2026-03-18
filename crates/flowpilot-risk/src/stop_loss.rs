@@ -1,14 +1,28 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use rust_decimal::Decimal;
 
 use flowpilot_core::types::{Portfolio, RiskDecision};
 
 /// Per-strategy stop-loss evaluation.
-#[derive(Debug, Clone)]
+///
+/// Uses `AtomicBool` for `triggered` so that `evaluate` can be called from
+/// `&self` contexts (e.g., `RiskGate::check_order`) while remaining `Sync`.
+#[derive(Debug)]
 pub struct StopLoss {
     /// Stop-loss threshold as a percentage of entry value.
     threshold_pct: Decimal,
     /// Whether this stop-loss has been triggered.
-    triggered: bool,
+    triggered: AtomicBool,
+}
+
+impl Clone for StopLoss {
+    fn clone(&self) -> Self {
+        Self {
+            threshold_pct: self.threshold_pct,
+            triggered: AtomicBool::new(self.triggered.load(Ordering::Relaxed)),
+        }
+    }
 }
 
 impl StopLoss {
@@ -17,20 +31,21 @@ impl StopLoss {
     pub fn new(threshold_pct: Decimal) -> Self {
         Self {
             threshold_pct,
-            triggered: false,
+            triggered: AtomicBool::new(false),
         }
     }
 
     /// Evaluate whether the stop-loss should be triggered based on portfolio drawdown.
-    pub fn evaluate(&mut self, portfolio: &Portfolio) -> RiskDecision {
-        if self.triggered {
+    /// Uses `AtomicBool` interior mutability so this works from `&self`.
+    pub fn evaluate(&self, portfolio: &Portfolio) -> RiskDecision {
+        if self.triggered.load(Ordering::Relaxed) {
             return RiskDecision::Rejected {
                 reason: "stop-loss already triggered",
             };
         }
 
         if portfolio.current_drawdown_pct >= self.threshold_pct {
-            self.triggered = true;
+            self.triggered.store(true, Ordering::Relaxed);
             return RiskDecision::Rejected {
                 reason: "stop-loss triggered: drawdown exceeds threshold",
             };
@@ -41,12 +56,12 @@ impl StopLoss {
 
     /// Check if stop-loss has been triggered.
     pub fn is_triggered(&self) -> bool {
-        self.triggered
+        self.triggered.load(Ordering::Relaxed)
     }
 
     /// Reset the stop-loss (e.g., after manual review).
     pub fn reset(&mut self) {
-        self.triggered = false;
+        self.triggered.store(false, Ordering::Relaxed);
     }
 
     /// Get the threshold percentage.
@@ -68,7 +83,7 @@ mod tests {
 
     #[test]
     fn test_stop_loss_not_triggered() {
-        let mut sl = StopLoss::new(dec!(5));
+        let sl = StopLoss::new(dec!(5));
         let portfolio = portfolio_with_drawdown(dec!(3));
         match sl.evaluate(&portfolio) {
             RiskDecision::Approved => {}
@@ -79,7 +94,7 @@ mod tests {
 
     #[test]
     fn test_stop_loss_triggered() {
-        let mut sl = StopLoss::new(dec!(5));
+        let sl = StopLoss::new(dec!(5));
         let portfolio = portfolio_with_drawdown(dec!(6));
         match sl.evaluate(&portfolio) {
             RiskDecision::Rejected { reason } => {
@@ -92,7 +107,7 @@ mod tests {
 
     #[test]
     fn test_stop_loss_stays_triggered() {
-        let mut sl = StopLoss::new(dec!(5));
+        let sl = StopLoss::new(dec!(5));
         let portfolio = portfolio_with_drawdown(dec!(6));
         sl.evaluate(&portfolio);
         // Even if drawdown recovers, still triggered
@@ -123,7 +138,7 @@ mod tests {
 
     #[test]
     fn test_stop_loss_exact_threshold() {
-        let mut sl = StopLoss::new(dec!(5));
+        let sl = StopLoss::new(dec!(5));
         let portfolio = portfolio_with_drawdown(dec!(5));
         match sl.evaluate(&portfolio) {
             RiskDecision::Rejected { reason } => {
