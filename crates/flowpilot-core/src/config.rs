@@ -2198,6 +2198,18 @@ impl AppConfig {
                 "max_drawdown_pct must be between 0 and 100".into(),
             ));
         }
+        if self.risk.max_position_pct <= Decimal::ZERO
+            || self.risk.max_position_pct > Decimal::ONE_HUNDRED
+        {
+            return Err(FlowpilotError::Config(
+                "max_position_pct must be between 0 and 100".into(),
+            ));
+        }
+        if self.risk.daily_loss_limit_usd <= Decimal::ZERO {
+            return Err(FlowpilotError::Config(
+                "daily_loss_limit_usd must be positive".into(),
+            ));
+        }
 
         // Non-fatal warnings for suboptimal configs
         if let Some(grid) = &self.grid {

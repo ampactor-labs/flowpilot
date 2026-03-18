@@ -3,7 +3,9 @@ use solana_sdk::{
     pubkey::Pubkey,
     signer::{Signer, keypair::Keypair},
 };
-use spl_associated_token_account::get_associated_token_address;
+use spl_associated_token_account::{
+    get_associated_token_address, get_associated_token_address_with_program_id,
+};
 use std::path::Path;
 use tracing::info;
 
@@ -39,14 +41,29 @@ impl Wallet {
         &self.keypair
     }
 
-    /// Derive the associated token account (ATA) address for a given mint.
+    /// Derive the associated token account (ATA) address for a given mint (standard SPL).
     pub fn ata(&self, mint: &Pubkey) -> Pubkey {
         get_associated_token_address(&self.pubkey(), mint)
     }
 
-    /// Derive the ATA for an arbitrary owner and mint.
+    /// Derive the ATA for a given mint with an explicit token program ID.
+    /// Use this for Token2022 mints (e.g., pump.fun tokens).
+    pub fn ata_with_program(&self, mint: &Pubkey, token_program_id: &Pubkey) -> Pubkey {
+        get_associated_token_address_with_program_id(&self.pubkey(), mint, token_program_id)
+    }
+
+    /// Derive the ATA for an arbitrary owner and mint (standard SPL).
     pub fn ata_for(owner: &Pubkey, mint: &Pubkey) -> Pubkey {
         get_associated_token_address(owner, mint)
+    }
+
+    /// Derive the ATA for an arbitrary owner and mint with explicit token program.
+    pub fn ata_for_with_program(
+        owner: &Pubkey,
+        mint: &Pubkey,
+        token_program_id: &Pubkey,
+    ) -> Pubkey {
+        get_associated_token_address_with_program_id(owner, mint, token_program_id)
     }
 }
 

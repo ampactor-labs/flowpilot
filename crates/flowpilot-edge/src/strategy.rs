@@ -3184,6 +3184,20 @@ impl Strategy for EdgeStrategy {
             }
         }
 
+        // Fetch live SOL/USD price at startup — the dec!(150) init fallback is stale
+        if let Ok(sol_price) = self.executor.price(WSOL_MINT).await
+            && let Ok(sol_dec) = Decimal::try_from(sol_price)
+            && sol_dec > Decimal::ZERO
+        {
+            info!(sol_usd = %sol_dec, "fetched SOL/USD price at startup");
+            self.cached_sol_usd = sol_dec;
+        } else {
+            warn!(
+                fallback = %self.cached_sol_usd,
+                "failed to fetch SOL/USD at startup — using fallback"
+            );
+        }
+
         // Reconcile token balances: detect phantom positions (live mode only)
         if !self.config.paper_mode
             && let (Some(client), Some(pubkey)) = (&self.sol_client, &self.wallet_pubkey)

@@ -46,7 +46,7 @@ impl TokenHelper {
 
     /// Create an instruction to create an associated token account if it doesn't exist.
     /// Uses `spl_associated_token_account::instruction::create_associated_token_account_idempotent`
-    /// which is a no-op if the ATA already exists.
+    /// which is a no-op if the ATA already exists. Defaults to standard SPL token program.
     pub fn create_ata_instruction_idempotent(
         payer: &Pubkey,
         owner: &Pubkey,
@@ -57,6 +57,23 @@ impl TokenHelper {
             owner,
             mint,
             &spl_token::id(),
+        )
+    }
+
+    /// Create an ATA instruction with explicit token program ID.
+    /// Use this for Token2022 mints (e.g., pump.fun tokens use
+    /// `TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb`).
+    pub fn create_ata_instruction_idempotent_with_program(
+        payer: &Pubkey,
+        owner: &Pubkey,
+        mint: &Pubkey,
+        token_program_id: &Pubkey,
+    ) -> Instruction {
+        spl_associated_token_account::instruction::create_associated_token_account_idempotent(
+            payer,
+            owner,
+            mint,
+            token_program_id,
         )
     }
 
