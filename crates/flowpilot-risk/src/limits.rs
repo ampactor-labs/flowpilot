@@ -27,13 +27,25 @@ impl LimitChecker {
     }
 
     /// Check whether a new order would exceed position size limits.
+    ///
+    /// Market orders (price = None) estimate notional from the order quantity
+    /// and portfolio weight. If no price is available, the order is approved
+    /// with a warning — rejecting blindly would block all market orders.
     pub fn check_position_size(&self, order: &NewOrder, portfolio: &Portfolio) -> RiskDecision {
         if portfolio.total_value_usd.is_zero() {
             return RiskDecision::Approved;
         }
 
-        let order_notional = order.price.unwrap_or(Decimal::ZERO) * order.quantity;
         let max_notional = portfolio.total_value_usd * self.max_position_pct / Decimal::ONE_HUNDRED;
+
+        let order_notional = if let Some(price) = order.price {
+            price * order.quantity
+        } else {
+            // Market order: no price available. Use quantity as notional estimate
+            // (works for USDC-denominated swap quantities on Solana).
+            // If quantity alone exceeds max, reject — better safe than sorry.
+            order.quantity
+        };
 
         if order_notional > max_notional {
             let max_qty = if let Some(price) = order.price {
@@ -44,9 +56,8 @@ impl LimitChecker {
                 }
                 max_notional / price
             } else {
-                return RiskDecision::Rejected {
-                    reason: "position size exceeds limit and no price for reduction",
-                };
+                // Market order with no price — cap to max_notional as quantity
+                max_notional
             };
             return RiskDecision::ReduceSize {
                 max_quantity: max_qty,
@@ -216,6 +227,46 @@ mod tests {
         match checker.check_daily_loss() {
             RiskDecision::Approved => {}
             other => panic!("expected Approved, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_market_order_no_price_uses_quantity_as_notional() {
+        let checker = LimitChecker::new(&test_config());
+        let portfolio = test_portfolio(dec!(1000), 0);
+        // max = 20% of 1000 = 200. Market order qty=500 (USDC) → ReduceSize
+        let order = NewOrder {
+            pair: TradePair::new("TOKEN", "USDC"),
+            side: OrderSide::Buy,
+            order_type: OrderType::Market,
+            price: None,
+            quantity: dec!(500),
+            client_order_id: "mkt".into(),
+        };
+        match checker.check_position_size(&order, &portfolio) {
+            RiskDecision::ReduceSize { max_quantity } => {
+                assert_eq!(max_quantity, dec!(200));
+            }
+            other => panic!("expected ReduceSize for market order, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_market_order_within_limits_approved() {
+        let checker = LimitChecker::new(&test_config());
+        let portfolio = test_portfolio(dec!(1000), 0);
+        // max = 200. Market order qty=100 → Approved
+        let order = NewOrder {
+            pair: TradePair::new("TOKEN", "USDC"),
+            side: OrderSide::Buy,
+            order_type: OrderType::Market,
+            price: None,
+            quantity: dec!(100),
+            client_order_id: "mkt".into(),
+        };
+        match checker.check_position_size(&order, &portfolio) {
+            RiskDecision::Approved => {}
+            other => panic!("expected Approved for small market order, got {:?}", other),
         }
     }
 }

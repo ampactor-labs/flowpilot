@@ -1498,13 +1498,13 @@ pub struct EdgeConfig {
     pub adaptive_source_min_trades: u32,
 
     // ── Wave analysis ──
-    /// Enable trade-stream wave analysis for entry timing and exit tightening (default: true).
+    /// Enable trade-stream wave analysis for entry timing and exit tightening (default: false).
     ///
     /// When enabled, the strategy subscribes to PumpPortal token trade streams per
     /// mint, observes buyer cohort composition and volume acceleration, and uses
     /// that signal to gate entries and tighten trailing stops. Graceful degradation:
     /// if PumpPortal disconnects, trailing stop continues at time-decay tiers.
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub wave_analysis_enabled: bool,
     /// Seconds to observe the trade stream before making an entry decision (default: 5).
     ///

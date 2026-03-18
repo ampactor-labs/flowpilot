@@ -454,15 +454,16 @@ impl EdgeStrategy {
             // Wallet performance gate: skip CopyTrade signals from toxic/demoted wallets
             if let SignalSource::CopyTrade { ref wallet, .. } = candidate.source {
                 if self.should_skip_wallet(wallet) {
-                    let perf = &self.wallet_perf[wallet];
-                    info!(
-                        wallet = &wallet[..8.min(wallet.len())],
-                        symbol = %candidate.symbol,
-                        entries = perf.entries,
-                        wins = perf.wins,
-                        pnl = %perf.total_pnl_usd,
-                        "skipping toxic wallet in scanner — poor performance history"
-                    );
+                    if let Some(perf) = self.wallet_perf.get(wallet) {
+                        info!(
+                            wallet = &wallet[..8.min(wallet.len())],
+                            symbol = %candidate.symbol,
+                            entries = perf.entries,
+                            wins = perf.wins,
+                            pnl = %perf.total_pnl_usd,
+                            "skipping toxic wallet in scanner — poor performance history"
+                        );
+                    }
                     continue;
                 }
                 // Adaptive wallets: skip demoted wallets (0x allocation)

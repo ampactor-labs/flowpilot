@@ -1459,8 +1459,9 @@ impl EdgeStrategy {
                     let key = (wallet_pre.clone(), mint_pre);
                     let now_ts = chrono::Utc::now().timestamp();
                     // Suppress repeated logs for the same wallet+mint pair (5-min TTL)
-                    if !self.toxic_wallet_seen.contains_key(&key) {
-                        let perf = &self.wallet_perf[&signal.wallet];
+                    if !self.toxic_wallet_seen.contains_key(&key)
+                        && let Some(perf) = self.wallet_perf.get(&signal.wallet)
+                    {
                         info!(
                             wallet = %wallet_pre,
                             entries = perf.entries,

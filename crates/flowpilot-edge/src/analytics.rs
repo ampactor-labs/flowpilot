@@ -246,7 +246,9 @@ impl EdgeStrategy {
         let bot_start = eligible.len().saturating_sub(3);
 
         for (i, (wallet, _, streak)) in eligible.iter().enumerate() {
-            let perf = self.wallet_perf.get_mut(wallet).unwrap();
+            let Some(perf) = self.wallet_perf.get_mut(wallet) else {
+                continue;
+            };
 
             // Determine base rank from position
             let mut rank = if i < top_n {
