@@ -26,8 +26,11 @@ impl EdgeStrategy {
         let Some(perf) = self.wallet_perf.get(wallet) else {
             return false;
         };
-        // Skip if 3+ entries and win rate < 20%
-        if perf.entries >= 3 && (perf.wins as f64 / perf.entries as f64) < 0.2 {
+        // Skip if 3+ closed outcomes and win rate < 20%
+        // Uses closed trades (wins + losses) as denominator — open/pending entries
+        // with no outcome yet should not condemn a wallet.
+        let closed = perf.wins + perf.losses;
+        if closed >= 3 && (perf.wins as f64 / closed as f64) < 0.2 {
             return true;
         }
         // Skip if net PnL is worse than -$5

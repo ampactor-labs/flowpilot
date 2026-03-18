@@ -23,6 +23,7 @@ flowpilot-paper = { workspace = true }
 flowpilot-pnl = { workspace = true }
 flowpilot-risk = { workspace = true }
 flowpilot-solana = { workspace = true }
+flowpilot-tui = { workspace = true }
 flowpilot-web = { workspace = true }
 reqwest = { workspace = true }
 anyhow = { workspace = true }

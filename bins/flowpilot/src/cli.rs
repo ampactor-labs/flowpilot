@@ -30,6 +30,10 @@ pub enum Command {
         /// Continue from existing state instead of starting fresh
         #[arg(long)]
         resume: bool,
+
+        /// Launch TUI dashboard instead of log output
+        #[arg(long)]
+        tui: bool,
     },
 
     /// Show trade history and P&L summary from the database

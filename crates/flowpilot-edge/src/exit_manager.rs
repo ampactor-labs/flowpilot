@@ -457,6 +457,7 @@ impl EdgeStrategy {
                         self.mark_recently_closed(&mint);
                         // Hard stop is always a loss — update cooldown timestamp
                         self.last_loss_exit_at = Some(Utc::now().timestamp());
+                        self.mark_session_loss(&mint);
 
                         if let Err(e) = self.positions.save() {
                             error!(error = %e, "failed to save after hard stop close");
@@ -748,6 +749,7 @@ impl EdgeStrategy {
                         // Track loss timestamp for cooldown (only if actually at a loss)
                         if pnl_pct < Decimal::ZERO {
                             self.last_loss_exit_at = Some(Utc::now().timestamp());
+                            self.mark_session_loss(&mint);
                         }
                         if let Err(e) = self.positions.save() {
                             error!(error = %e, "failed to save after stagnation close");

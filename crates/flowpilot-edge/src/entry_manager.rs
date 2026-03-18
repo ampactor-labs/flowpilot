@@ -201,9 +201,19 @@ impl EdgeStrategy {
             }
         }
 
-        // Smart money confirmation: boost candidates also seen in wallet cache
+        // Smart money confirmation: boost candidates also seen in wallet cache.
+        // Skip boost when the confirming wallet is toxic — prevents wash-trading
+        // bots from gaming the confirmation multiplier.
         for candidate in &mut candidates {
             if let Some(sig) = self.smart_money_cache.get(&candidate.mint) {
+                if self.should_skip_wallet(&sig.wallet) {
+                    debug!(
+                        symbol = %candidate.symbol,
+                        wallet = &sig.wallet[..8.min(sig.wallet.len())],
+                        "skipping confirmation boost — toxic wallet"
+                    );
+                    continue;
+                }
                 let old = candidate.signal_score;
                 candidate.signal_score =
                     (old * self.config.smart_money_confirmation_multiplier).min(1.0);
@@ -333,6 +343,14 @@ impl EdgeStrategy {
                 );
                 continue;
             }
+            if self.session_loss_mints.contains(&c.mint) {
+                debug!(
+                    mint = %c.mint,
+                    symbol = %c.symbol,
+                    "skipping session loss mint (already lost money this session)"
+                );
+                continue;
+            }
             // Enforce min momentum -- skip flat/declining tokens
             if c.price_change_1h < self.config.min_price_change_1h
                 && !matches!(
@@ -376,17 +394,35 @@ impl EdgeStrategy {
             retained.push(c);
         }
         candidates = retained;
-        // Batch log rejections — one compact line instead of N verbose lines
+        // Batch log rejections — suppress if identical to previous tick
         if !pre_filter_rejections.is_empty() {
-            let summary: Vec<String> = pre_filter_rejections
+            let mut symbols: Vec<&str> = pre_filter_rejections
                 .iter()
-                .map(|r| format!("{} {:.2}/{:.2}", r.symbol, r.score, r.threshold,))
+                .map(|r| r.symbol.as_str())
                 .collect();
-            info!(
-                count = pre_filter_rejections.len(),
-                "ENTRY REJECTED [{}]",
-                summary.join(" | ")
-            );
+            symbols.sort_unstable();
+            let summary_key = symbols.join(",");
+            let is_repeat = self
+                .last_rejection_summary
+                .as_ref()
+                .is_some_and(|prev| prev == &summary_key);
+            if is_repeat {
+                debug!(
+                    count = pre_filter_rejections.len(),
+                    "ENTRY REJECTED (repeated)"
+                );
+            } else {
+                let summary: Vec<String> = pre_filter_rejections
+                    .iter()
+                    .map(|r| format!("{} {:.2}/{:.2}", r.symbol, r.score, r.threshold))
+                    .collect();
+                info!(
+                    count = pre_filter_rejections.len(),
+                    "ENTRY REJECTED [{}]",
+                    summary.join(" | ")
+                );
+            }
+            self.last_rejection_summary = Some(summary_key);
         }
         for r in pre_filter_rejections {
             self.push_rejection(r);
@@ -526,8 +562,12 @@ impl EdgeStrategy {
                     candidate.signal_score,
                 )
             };
-            // Smart money confirmation: upsize confirmed entries
-            if self.smart_money_cache.contains_key(&candidate.mint) {
+            // Smart money confirmation: upsize confirmed entries (skip toxic wallets)
+            if self
+                .smart_money_cache
+                .get(&candidate.mint)
+                .is_some_and(|sig| !self.should_skip_wallet(&sig.wallet))
+            {
                 let mult = Decimal::try_from(self.config.smart_money_confirmation_multiplier)
                     .unwrap_or(dec!(1.5));
                 position_size = (position_size * mult)
@@ -1308,6 +1348,9 @@ impl EdgeStrategy {
 
     pub(crate) fn drain_wallet_trades(&mut self) -> Vec<SmartMoneySignal> {
         let cache_ttl = self.config.smart_money_cache_ttl_secs as i64;
+        // Minimum SOL to count as a real signal. Wash-trading bots spam 0.01 SOL
+        // micro-buys to generate fake volume — filter them out of the smart money cache.
+        const MIN_SIGNAL_SOL: f64 = 0.1;
 
         // Prune expired entries
         let now = chrono::Utc::now().timestamp();
@@ -1321,6 +1364,10 @@ impl EdgeStrategy {
             while let Ok(trade) = rx.try_recv() {
                 // Only cache buy signals — sells are irrelevant for confirmation
                 if trade.action != "buy" {
+                    continue;
+                }
+                // Filter dust buys — micro-transactions are wash-trading noise
+                if trade.sol_amount < MIN_SIGNAL_SOL {
                     continue;
                 }
                 self.last_wallet_trade_at = chrono::Utc::now().timestamp();
@@ -1357,6 +1404,9 @@ impl EdgeStrategy {
         if let Some(ref mut rx) = self.helius_wallet_trade_rx {
             while let Ok(trade) = rx.try_recv() {
                 if trade.action != "buy" {
+                    continue;
+                }
+                if trade.sol_amount < MIN_SIGNAL_SOL {
                     continue;
                 }
                 self.last_wallet_trade_at = chrono::Utc::now().timestamp();
@@ -1451,6 +1501,12 @@ impl EdgeStrategy {
         // Guard: prevent duplicate entry for same mint
         if self.positions.has_position(&mint) || self.pending_entries.contains(&mint) {
             debug!(mint = %mint, "already held or pending, skipping scout");
+            return Ok(());
+        }
+
+        // Pre-filter: skip mints that already lost money this session (permanent blacklist).
+        if self.session_loss_mints.contains(&mint) {
+            debug!(mint = %mint, "pre-filter: session loss mint, skipping scout buy");
             return Ok(());
         }
 

@@ -32,6 +32,7 @@ async fn main() -> anyhow::Result<()> {
             mode,
             strategy,
             resume,
+            tui,
         } => {
             let actual_config = match config {
                 Some(c) => c,
@@ -59,13 +60,21 @@ async fn main() -> anyhow::Result<()> {
             }
             app_config.sync_paper_mode();
 
-            // Initialize logging with edge-aware colored output
+            // Initialize logging — TUI mode routes logs to stderr so they don't
+            // interfere with the terminal UI; normal mode uses colored output.
             let filter = EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| EnvFilter::new(&app_config.log_level));
-            tracing_subscriber::registry()
-                .with(filter)
-                .with(logging::edge_log_layer())
-                .init();
+            if tui {
+                tracing_subscriber::registry()
+                    .with(filter)
+                    .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+                    .init();
+            } else {
+                tracing_subscriber::registry()
+                    .with(filter)
+                    .with(logging::edge_log_layer())
+                    .init();
+            }
 
             // Startup banner
             tracing::info!(
@@ -88,6 +97,9 @@ async fn main() -> anyhow::Result<()> {
 
             let mut orchestrator = Orchestrator::new(app_config, strategy);
             orchestrator.set_config_path(std::path::PathBuf::from(&actual_config));
+            if tui {
+                orchestrator.set_tui_mode(true);
+            }
             orchestrator.run().await?;
         }
 

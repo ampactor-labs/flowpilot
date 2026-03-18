@@ -1,0 +1,16 @@
+[package]
+name = "flowpilot-tui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+flowpilot-edge = { workspace = true }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+rust_decimal = { workspace = true }
+crossterm = { version = "0.28", features = ["event-stream"] }
+ratatui = "0.29"
+
+[lints]
+workspace = true

@@ -93,6 +93,10 @@ pub struct EdgeDeps {
     /// owns it). Drained every fast tick to update `rt_price_cache` with sub-second
     /// price awareness — trailing stops fire within 1 trade of crossing threshold.
     pub token_trade_rx: Option<tokio::sync::mpsc::Receiver<TokenTrade>>,
+    /// TUI state publisher (watch channel sender). None when --tui is not active.
+    pub tui_state_tx: Option<tokio::sync::watch::Sender<crate::types::TuiState>>,
+    /// TUI event emitter (bounded mpsc sender). None when --tui is not active.
+    pub tui_event_tx: Option<tokio::sync::mpsc::Sender<crate::types::TuiEvent>>,
 }
 
 /// Edge trading strategy with on-chain exits and multi-source scoring.
@@ -165,6 +169,10 @@ pub struct EdgeStrategy {
     /// Mints that scored 0.0 and were dumped — prevents re-buying from other signal sources.
     /// Key: mint address, Value: rejection unix timestamp.
     pub(crate) recently_rejected_mints: HashMap<String, i64>,
+    /// Mints that exited at a loss this session — permanent blacklist (no re-entry).
+    /// Prevents the pattern of buying a losing token repeatedly because the score
+    /// oscillates above/below threshold.
+    pub(crate) session_loss_mints: HashSet<String>,
     /// Shared set of held mints — updated for PumpPortal dump detection subscriptions.
     pub(crate) held_mints_shared: Option<crate::pumpfun_stream::SharedMintSet>,
     /// SQLite connection for trade logging (None if db init failed).
@@ -206,6 +214,16 @@ pub struct EdgeStrategy {
     pub(crate) last_summary_realized_pnl: Decimal,
     /// Unix timestamp of last portfolio summary send.
     pub(crate) last_summary_sent_at: i64,
+    /// Previous batch rejection summary — suppresses repeated identical logs.
+    pub(crate) last_rejection_summary: Option<String>,
+    /// Recently-seen toxic wallet+mint pairs — suppresses repeated "skipping toxic wallet" logs.
+    /// Key: (wallet_prefix, mint_prefix), Value: unix timestamp of first occurrence.
+    pub(crate) toxic_wallet_seen: HashMap<(String, String), i64>,
+    /// TUI state publisher — sends snapshot every tick. None when TUI is inactive.
+    pub(crate) tui_state_tx: Option<tokio::sync::watch::Sender<crate::types::TuiState>>,
+    /// TUI event emitter — sends structured events for the event log panel.
+    #[allow(dead_code)] // wired but callers added when entry/exit events are emitted
+    pub(crate) tui_event_tx: Option<tokio::sync::mpsc::Sender<crate::types::TuiEvent>>,
 }
 
 /// Cached smart money signal for confirmation mode.
@@ -288,6 +306,7 @@ impl EdgeStrategy {
             pending_entries: HashSet::new(),
             deployer_blacklist: HashMap::new(),
             recently_rejected_mints: HashMap::new(),
+            session_loss_mints: HashSet::new(),
             held_mints_shared: deps.held_mints,
             db,
             config_path: None,
@@ -306,6 +325,10 @@ impl EdgeStrategy {
             last_summary_open_count: 0,
             last_summary_realized_pnl: Decimal::ZERO,
             last_summary_sent_at: 0,
+            last_rejection_summary: None,
+            toxic_wallet_seen: HashMap::new(),
+            tui_state_tx: deps.tui_state_tx,
+            tui_event_tx: deps.tui_event_tx,
         }
     }
 
@@ -1337,6 +1360,13 @@ impl EdgeStrategy {
         self.safety.invalidate_cache(mint);
     }
 
+    /// Mark a mint as a session loss — permanent blacklist for the rest of this session.
+    /// Prevents the pattern of repeatedly buying a token that oscillates near the score
+    /// threshold but consistently dumps after entry.
+    pub(crate) fn mark_session_loss(&mut self, mint: &str) {
+        self.session_loss_mints.insert(mint.to_string());
+    }
+
     /// Sync the shared held-mints set so PumpPortal subscribes to dump detection
     /// for currently open positions.
     async fn sync_held_mints(&self) {
@@ -1419,16 +1449,29 @@ impl EdgeStrategy {
                 if is_held || self.recently_closed.contains_key(&signal.mint) {
                     continue;
                 }
+                if self.session_loss_mints.contains(&signal.mint) {
+                    continue;
+                }
                 // Wallet performance gate: skip toxic/demoted wallets
                 if self.should_skip_wallet(&signal.wallet) {
-                    let perf = &self.wallet_perf[&signal.wallet];
-                    info!(
-                        wallet = &signal.wallet[..8.min(signal.wallet.len())],
-                        entries = perf.entries,
-                        wins = perf.wins,
-                        pnl = %perf.total_pnl_usd,
-                        "skipping toxic wallet — poor performance history"
-                    );
+                    let wallet_pre = signal.wallet[..8.min(signal.wallet.len())].to_string();
+                    let mint_pre = signal.mint[..8.min(signal.mint.len())].to_string();
+                    let key = (wallet_pre.clone(), mint_pre);
+                    let now_ts = chrono::Utc::now().timestamp();
+                    // Suppress repeated logs for the same wallet+mint pair (5-min TTL)
+                    if !self.toxic_wallet_seen.contains_key(&key) {
+                        let perf = &self.wallet_perf[&signal.wallet];
+                        info!(
+                            wallet = %wallet_pre,
+                            entries = perf.entries,
+                            wins = perf.wins,
+                            pnl = %perf.total_pnl_usd,
+                            "skipping toxic wallet — poor performance history"
+                        );
+                    }
+                    self.toxic_wallet_seen.insert(key, now_ts);
+                    // Evict entries older than 5 minutes
+                    self.toxic_wallet_seen.retain(|_, ts| now_ts - *ts < 300);
                     continue;
                 }
                 // Adaptive wallets: skip demoted wallets (0x allocation)
@@ -2890,6 +2933,7 @@ impl EdgeStrategy {
                         self.mark_recently_closed(&mint);
                         if pnl_pct < Decimal::ZERO {
                             self.last_loss_exit_at = Some(Utc::now().timestamp());
+                            self.session_loss_mints.insert(mint.clone());
                         }
 
                         if let Err(e) = self.positions.save() {
@@ -3390,6 +3434,7 @@ impl Strategy for EdgeStrategy {
             // Heartbeat + Telegram summary
             let secs_until_scan = (slow_every_n - fast_count) * fast_secs;
             self.log_heartbeat(cb_active, secs_until_scan);
+            self.publish_tui_state(cb_active);
             self.send_portfolio_summary().await;
             self.maybe_send_daily_summary().await;
 

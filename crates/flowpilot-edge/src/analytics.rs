@@ -327,4 +327,136 @@ impl EdgeStrategy {
         }
         self.source_weight_overrides = overrides;
     }
+
+    /// Publish current strategy state to the TUI via watch channel.
+    ///
+    /// Called every fast tick. Builds a `TuiState` snapshot from current positions,
+    /// wallet performance, and rejection buffer. No-op when TUI is inactive.
+    pub(crate) fn publish_tui_state(&self, cb_active: bool) {
+        let tx = match &self.tui_state_tx {
+            Some(tx) => tx,
+            None => return,
+        };
+
+        let now_ts = Utc::now().timestamp();
+        let invested = self.positions.total_invested();
+        let available = if !self.config.paper_mode {
+            if let Some(wallet) = self.cached_usdc_balance {
+                wallet
+            } else {
+                (self.positions.effective_budget() - invested).max(Decimal::ZERO)
+            }
+        } else {
+            (self.positions.effective_budget() - invested).max(Decimal::ZERO)
+        };
+
+        let (realized_pnl, _open_count, closed_count, win_rate) = self.positions.summary();
+
+        let positions: Vec<crate::types::TuiPosition> = self
+            .positions
+            .open_positions()
+            .iter()
+            .map(|p| {
+                let entry_f64 = p.entry_amount_usd.to_string().parse::<f64>().unwrap_or(0.0);
+                let pnl_f64 = p.pnl_pct.to_string().parse::<f64>().unwrap_or(0.0);
+                let highest_pct = if p.entry_price > Decimal::ZERO {
+                    let ratio = p.highest_price / p.entry_price - Decimal::ONE;
+                    (ratio * dec!(100))
+                        .to_string()
+                        .parse::<f64>()
+                        .unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                crate::types::TuiPosition {
+                    symbol: if p.symbol.is_empty() {
+                        p.mint[..8.min(p.mint.len())].to_string()
+                    } else {
+                        p.symbol.clone()
+                    },
+                    entry_usd: entry_f64,
+                    pnl_pct: pnl_f64,
+                    age_secs: now_ts - p.opened_at,
+                    source: p.source_tag.clone().unwrap_or_default(),
+                    highest_pct,
+                }
+            })
+            .collect();
+
+        let wallets: Vec<crate::types::TuiWallet> = self
+            .wallet_perf
+            .iter()
+            .map(|(name, wp)| crate::types::TuiWallet {
+                name: name.clone(),
+                entries: wp.entries,
+                wins: wp.wins,
+                losses: wp.losses,
+                pnl_usd: wp.total_pnl_usd.to_string().parse::<f64>().unwrap_or(0.0),
+                rank: format!("{:?}", wp.rank),
+            })
+            .collect();
+
+        let rejections: Vec<crate::types::TuiRejection> = self
+            .rejection_buffer
+            .iter()
+            .rev()
+            .take(10)
+            .map(|r| crate::types::TuiRejection {
+                symbol: r.symbol.clone(),
+                source: r.source.clone(),
+                reason: r.reason.clone(),
+                ago_secs: now_ts - r.timestamp,
+            })
+            .collect();
+
+        let budget = self.positions.effective_budget();
+        let drawdown_pct = if budget > Decimal::ZERO {
+            let session_pnl = realized_pnl + invested - budget;
+            if session_pnl < Decimal::ZERO {
+                let pct = (session_pnl.abs() / budget) * dec!(100);
+                pct.to_string().parse::<f64>().unwrap_or(0.0)
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        let state = crate::types::TuiState {
+            mode: if self.config.paper_mode {
+                "PAPER".to_string()
+            } else {
+                "LIVE".to_string()
+            },
+            tick: self.tick_count,
+            uptime_secs: now_ts - self.session_start_time,
+            paused: self.paused,
+            cb_active,
+            budget,
+            invested,
+            available,
+            realized_pnl,
+            drawdown_pct,
+            sol_balance: 0.0, // populated later when gas check is wired
+            positions,
+            closed_count: closed_count as u32,
+            win_rate,
+            wallets,
+            rejections,
+        };
+
+        // Ignore send errors — TUI may have been dropped
+        let _ = tx.send(state);
+    }
+
+    /// Emit a structured event to the TUI event log.
+    ///
+    /// Uses `try_send` to avoid blocking the strategy loop. Events are dropped
+    /// silently when the channel is full or TUI is inactive.
+    #[allow(dead_code)] // wired but callers added when entry/exit events are emitted
+    pub(crate) fn emit_tui_event(&self, event: crate::types::TuiEvent) {
+        if let Some(ref tx) = self.tui_event_tx {
+            let _ = tx.try_send(event);
+        }
+    }
 }

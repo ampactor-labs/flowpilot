@@ -18,12 +18,20 @@ use solana_sdk::signer::Signer;
 use crate::cli::StrategyChoice;
 use crate::lp_strategy::LpStrategy;
 
+/// Receivers returned from `create_edge_strategy` when TUI mode is active.
+struct TuiHandles {
+    state_rx: watch::Receiver<flowpilot_edge::TuiState>,
+    event_rx: tokio::sync::mpsc::Receiver<flowpilot_edge::TuiEvent>,
+}
+
 /// Main orchestrator that initializes and runs trading strategies.
 pub struct Orchestrator {
     config: AppConfig,
     strategy_choice: StrategyChoice,
     /// Path to the TOML config file (for hot-reload support).
     config_path: Option<std::path::PathBuf>,
+    /// When true, spawn a TUI dashboard alongside the edge strategy.
+    tui: bool,
 }
 
 impl Orchestrator {
@@ -32,12 +40,19 @@ impl Orchestrator {
             config,
             strategy_choice,
             config_path: None,
+            tui: false,
         }
     }
 
     /// Set the config file path to enable hot-reload in strategies that support it.
     pub fn set_config_path(&mut self, path: std::path::PathBuf) {
         self.config_path = Some(path);
+    }
+
+    /// Enable TUI dashboard mode. When set, TUI channels are created and the
+    /// dashboard is spawned alongside the edge strategy.
+    pub fn set_tui_mode(&mut self, tui: bool) {
+        self.tui = tui;
     }
 
     /// Run the orchestrator: initialize services and start strategies.
@@ -88,6 +103,31 @@ impl Orchestrator {
         let _trade_store = flowpilot_pnl::persistence::TradeStore::open(&self.config.db_path)
             .map_err(|e| anyhow::anyhow!("failed to open trade store: {}", e))?;
         info!(db_path = %self.config.db_path, "trade store initialized");
+
+        // Set up shutdown channel early so TUI can receive it
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        // Signal handler (SIGINT + SIGTERM)
+        let shutdown_tx_clone = shutdown_tx.clone();
+        let notifier_clone = notifier.clone();
+        tokio::spawn(async move {
+            let mut sigterm =
+                signal(SignalKind::terminate()).expect("failed to listen for SIGTERM");
+            let signal_name = tokio::select! {
+                _ = tokio::signal::ctrl_c() => "SIGINT",
+                _ = sigterm.recv() => "SIGTERM",
+            };
+            info!("received {signal_name}, initiating graceful shutdown");
+            if let Some(ref n) = notifier_clone {
+                n.send_alert(Alert::warning(
+                    "Shutting Down",
+                    format!("{signal_name} received"),
+                ))
+                .await
+                .ok();
+            }
+            let _ = shutdown_tx_clone.send(true);
+        });
 
         // Collect strategies to run
         let mut strategies: Vec<Box<dyn Strategy>> = Vec::new();
@@ -218,7 +258,7 @@ impl Orchestrator {
             }
         }
 
-        // Edge strategy
+        // Edge strategy — command channel created here so Telegram and TUI can share it
         if matches!(
             self.strategy_choice,
             StrategyChoice::Edge | StrategyChoice::All
@@ -226,13 +266,27 @@ impl Orchestrator {
             && edge_config.enabled
         {
             if let Some(ref sol_config) = self.config.solana {
+                // Create the actual command channel for strategy consumption
+                let (command_tx, command_rx) = tokio::sync::mpsc::unbounded_channel();
+
+                // Spawn Telegram command listener with a clone of the tx
+                if let Some(ref tg_config) = self.config.telegram {
+                    crate::telegram_bot::spawn_edge_command_listener(
+                        tg_config.bot_token.clone(),
+                        tg_config.chat_id,
+                        command_tx.clone(),
+                    );
+                    info!("edge Telegram command listener spawned");
+                }
+
                 match self.create_edge_strategy(
                     edge_config,
                     sol_config,
                     risk_gate.clone(),
                     notifier.clone(),
+                    Some(command_rx),
                 ) {
-                    Ok(edge_strategy) => {
+                    Ok((edge_strategy, tui_handles)) => {
                         strategies.push(edge_strategy);
                         let mode_label = if edge_config.paper_mode {
                             "PAPER"
@@ -245,6 +299,25 @@ impl Orchestrator {
                         info!("  Budget:    ${:.2}", edge_config.seed_budget_usd);
                         info!("  Max slots: {}", edge_config.max_positions);
                         info!("============================================");
+
+                        // If TUI mode, spawn the TUI dashboard
+                        if let Some(handles) = tui_handles {
+                            let tui_command_tx = command_tx.clone();
+                            let tui_shutdown_rx = shutdown_rx.clone();
+                            tokio::spawn(async move {
+                                if let Err(e) = flowpilot_tui::run_tui(
+                                    handles.state_rx,
+                                    handles.event_rx,
+                                    tui_command_tx,
+                                    tui_shutdown_rx,
+                                )
+                                .await
+                                {
+                                    tracing::error!(error = %e, "TUI exited with error");
+                                }
+                            });
+                            info!("TUI dashboard spawned");
+                        }
                     }
                     Err(e) => {
                         error!(error = %e, "failed to initialize edge strategy");
@@ -272,31 +345,6 @@ impl Orchestrator {
                 anyhow::anyhow!("failed to initialize strategy {}: {}", strategy.name(), e)
             })?;
         }
-
-        // Set up shutdown channel
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-        // Signal handler (SIGINT + SIGTERM)
-        let shutdown_tx_clone = shutdown_tx.clone();
-        let notifier_clone = notifier.clone();
-        tokio::spawn(async move {
-            let mut sigterm =
-                signal(SignalKind::terminate()).expect("failed to listen for SIGTERM");
-            let signal_name = tokio::select! {
-                _ = tokio::signal::ctrl_c() => "SIGINT",
-                _ = sigterm.recv() => "SIGTERM",
-            };
-            info!("received {signal_name}, initiating graceful shutdown");
-            if let Some(ref n) = notifier_clone {
-                n.send_alert(Alert::warning(
-                    "Shutting Down",
-                    format!("{signal_name} received"),
-                ))
-                .await
-                .ok();
-            }
-            let _ = shutdown_tx_clone.send(true);
-        });
 
         // Spawn each strategy as a tokio task
         let mut handles = Vec::new();
@@ -426,13 +474,18 @@ impl Orchestrator {
     }
 
     /// Create the edge signal-driven strategy with on-chain exits.
+    ///
+    /// The command channel is created by the caller so Telegram and TUI can
+    /// share the same sender. Returns optional `TuiHandles` when TUI mode
+    /// is active.
     fn create_edge_strategy(
         &self,
         edge_config: &flowpilot_core::config::EdgeConfig,
         sol_config: &flowpilot_core::config::SolanaConfig,
         risk_gate: Arc<RwLock<dyn RiskGate>>,
         notifier: Option<Arc<dyn Notifier>>,
-    ) -> Result<Box<dyn Strategy>, anyhow::Error> {
+        command_rx: Option<tokio::sync::mpsc::UnboundedReceiver<flowpilot_edge::EdgeCommand>>,
+    ) -> Result<(Box<dyn Strategy>, Option<TuiHandles>), anyhow::Error> {
         let keypair = solana_sdk::signer::keypair::read_keypair_file(&sol_config.keypair_path)
             .map_err(|e| anyhow::anyhow!("failed to load Solana keypair: {}", e))?;
 
@@ -448,18 +501,17 @@ impl Orchestrator {
             }
         };
 
-        // Create command channel for Telegram /edge commands
-        let command_rx = if let Some(ref tg_config) = self.config.telegram {
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-            crate::telegram_bot::spawn_edge_command_listener(
-                tg_config.bot_token.clone(),
-                tg_config.chat_id,
-                tx,
-            );
-            info!("edge Telegram command listener spawned");
-            Some(rx)
+        // Create TUI channels when TUI mode is active
+        let (tui_state_tx, tui_event_tx, tui_handles) = if self.tui {
+            let (state_tx, state_rx) = watch::channel(flowpilot_edge::TuiState::default());
+            let (event_tx, event_rx) = tokio::sync::mpsc::channel(1000);
+            (
+                Some(state_tx),
+                Some(event_tx),
+                Some(TuiHandles { state_rx, event_rx }),
+            )
         } else {
-            None
+            (None, None, None)
         };
 
         let keypair = std::sync::Arc::new(keypair);
@@ -619,12 +671,14 @@ impl Orchestrator {
             wallet_keypair: wallet_keypair_for_deps,
             helius_wallet_trade_rx,
             token_trade_rx: edge_token_trade_rx,
+            tui_state_tx,
+            tui_event_tx,
         };
         let mut strategy = flowpilot_edge::EdgeStrategy::new(config, positions, deps);
         if let Some(ref path) = self.config_path {
             strategy.set_config_path(path.clone());
         }
-        Ok(Box::new(strategy))
+        Ok((Box::new(strategy), tui_handles))
     }
 
     /// Create the LP monitoring strategy.

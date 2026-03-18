@@ -521,6 +521,170 @@ pub struct EdgeStatusSnapshot {
     pub mode: String,
 }
 
+// ── TUI display types ──
+
+/// Snapshot of edge strategy state, published every tick via `watch` channel.
+///
+/// Display-only struct — uses `f64` for percentages and display metrics,
+/// `Decimal` for money fields. Built from strategy state in `publish_tui_state()`.
+#[derive(Debug, Clone)]
+pub struct TuiState {
+    /// Trading mode: "PAPER" or "LIVE".
+    pub mode: String,
+    /// Current fast tick count.
+    pub tick: u64,
+    /// Session uptime in seconds.
+    pub uptime_secs: i64,
+    /// Whether new entries are paused.
+    pub paused: bool,
+    /// Whether the circuit breaker is active.
+    pub cb_active: bool,
+    /// Effective budget (seed + compounded profits).
+    pub budget: Decimal,
+    /// Total USD currently invested in open positions.
+    pub invested: Decimal,
+    /// Available (uninvested) budget.
+    pub available: Decimal,
+    /// Total realized PnL across all closed trades.
+    pub realized_pnl: Decimal,
+    /// Session drawdown percentage (0.0–100.0).
+    pub drawdown_pct: f64,
+    /// SOL balance for gas runway display.
+    pub sol_balance: f64,
+    /// Open position summaries for the positions table.
+    pub positions: Vec<TuiPosition>,
+    /// Number of closed trades this session.
+    pub closed_count: u32,
+    /// Win rate (0.0–1.0).
+    pub win_rate: f64,
+    /// Copy-trade wallet summaries (refreshed on slow tick).
+    pub wallets: Vec<TuiWallet>,
+    /// Recent entry rejections (last 10).
+    pub rejections: Vec<TuiRejection>,
+}
+
+impl Default for TuiState {
+    fn default() -> Self {
+        Self {
+            mode: "PAPER".to_string(),
+            tick: 0,
+            uptime_secs: 0,
+            paused: false,
+            cb_active: false,
+            budget: Decimal::ZERO,
+            invested: Decimal::ZERO,
+            available: Decimal::ZERO,
+            realized_pnl: Decimal::ZERO,
+            drawdown_pct: 0.0,
+            sol_balance: 0.0,
+            positions: Vec::new(),
+            closed_count: 0,
+            win_rate: 0.0,
+            wallets: Vec::new(),
+            rejections: Vec::new(),
+        }
+    }
+}
+
+/// Single open position summary for TUI display.
+#[derive(Debug, Clone)]
+pub struct TuiPosition {
+    /// Token symbol.
+    pub symbol: String,
+    /// USD invested at entry.
+    pub entry_usd: f64,
+    /// Current PnL percentage.
+    pub pnl_pct: f64,
+    /// Seconds since position was opened.
+    pub age_secs: i64,
+    /// Signal source tag.
+    pub source: String,
+    /// Highest PnL percentage seen (peak from entry).
+    pub highest_pct: f64,
+}
+
+/// Copy-trade wallet summary for TUI display.
+#[derive(Debug, Clone)]
+pub struct TuiWallet {
+    /// Short wallet name or address prefix.
+    pub name: String,
+    /// Total entries from this wallet.
+    pub entries: u32,
+    /// Winning trades.
+    pub wins: u32,
+    /// Losing trades.
+    pub losses: u32,
+    /// Total PnL in USD.
+    pub pnl_usd: f64,
+    /// Adaptive rank label (Top/Middle/Bottom/Demoted).
+    pub rank: String,
+}
+
+/// Entry rejection summary for TUI display.
+#[derive(Debug, Clone)]
+pub struct TuiRejection {
+    /// Token symbol.
+    pub symbol: String,
+    /// Signal source key.
+    pub source: String,
+    /// Human-readable rejection reason.
+    pub reason: String,
+    /// Seconds since rejection.
+    pub ago_secs: i64,
+}
+
+/// Structured events for the TUI event log panel.
+///
+/// Each variant represents a distinct event type displayed in the scrollable
+/// event log. Events are emitted by the strategy and drained by the TUI.
+#[derive(Debug, Clone)]
+pub enum TuiEvent {
+    /// A new position was opened.
+    Entry {
+        /// Token symbol.
+        symbol: String,
+        /// USD amount invested.
+        usd: String,
+        /// Signal source tag.
+        source: String,
+    },
+    /// A position was closed.
+    Exit {
+        /// Token symbol.
+        symbol: String,
+        /// PnL percentage at close.
+        pnl_pct: String,
+        /// Exit reason (trailing stop, take profit, age, etc.).
+        reason: String,
+    },
+    /// A pump.fun token graduated to Raydium.
+    Graduated {
+        /// Mint address prefix for display.
+        mint_prefix: String,
+    },
+    /// A copy-trade wallet made a trade.
+    SmartMoney {
+        /// Wallet address prefix.
+        wallet_prefix: String,
+        /// Mint address prefix.
+        mint_prefix: String,
+    },
+    /// Batch of entry rejections (compacted).
+    Rejected {
+        /// Symbols of rejected tokens.
+        symbols: Vec<String>,
+        /// Total count rejected.
+        count: usize,
+    },
+    /// System alert (errors, warnings, CB triggers).
+    Alert {
+        /// Severity level.
+        level: String,
+        /// Alert message.
+        message: String,
+    },
+}
+
 // ── Traits ──
 
 /// Scans for tradeable token candidates from multiple data sources.
