@@ -273,34 +273,20 @@ use crate::intel::IntelReport;
 /// Unlike `score_candidate` which uses price momentum, this scorer evaluates
 /// the fundamentals that predict whether a pump.fun token will pump or rug.
 ///
+/// 99.99% of pump.fun tokens are bot-deployed bundled Jito launches with fake
+/// multi-wallet buyers. Social presence (twitter, website, telegram) is the
+/// primary discriminator — bots don't create real social accounts.
+///
 /// Returns 0.0 - 1.0 where:
-/// - 0.0 - 0.3: almost certainly a scam/rug
-/// - 0.3 - 0.5: risky, missing key signals
-/// - 0.5 - 0.7: decent candidate, worth a scout buy
-/// - 0.7 - 1.0: strong candidate, scale in aggressively
+/// - 0.0 - 0.15: bot garbage, no social, serial deployer
+/// - 0.15 - 0.35: suspicious, some metrics OK but no social proof
+/// - 0.35 - 0.55: marginal, has some social but weak fundamentals
+/// - 0.55 - 0.80: real project with community — worth a scout buy
 pub fn score_pumpfun_candidate(report: &IntelReport) -> f64 {
-    // ── Hard reject gates ──
-    // These are instant disqualifiers that no weighted sum can overcome.
-    // A token failing any of these is almost certainly a rug or untradeable.
-
-    // Single whale holds >30% — will dump on you.
-    // But skip this check if holder_count==0: that means RPC failed, not an actual whale.
-    if report.top1_holder_pct > 30.0 && report.holder_count > 0 {
-        tracing::debug!(
-            top1_pct = report.top1_holder_pct,
-            "pumpfun hard reject: top1 holder > 30%"
-        );
-        return 0.0;
-    }
-
-    // Serial deployer — 5+ tokens in 24h is a rug factory
-    if report.creator_deploy_count_24h >= 5 {
-        tracing::debug!(
-            deploys = report.creator_deploy_count_24h,
-            "pumpfun hard reject: serial deployer (5+ in 24h)"
-        );
-        return 0.0;
-    }
+    // Hard-reject gates removed — entry_manager.rs applies config-driven gates
+    // (max_creator_deploys_24h, max_top1_holder_pct) before calling this scorer.
+    // The scorer produces graduated penalties so the composite score expresses
+    // quality differences rather than collapsing everything to 0.0.
 
     let dev = dev_quality_score(report);
     let holder = holder_fairness_score(report);
@@ -308,23 +294,28 @@ pub fn score_pumpfun_candidate(report: &IntelReport) -> f64 {
     let social = social_presence_score(report);
     let time = time_of_week_score();
 
-    // Weighted composite (weights sum to 1.0).
-    let score = dev * 0.25 + holder * 0.25 + liq * 0.20 + social * 0.15 + time * 0.15;
+    // Social-dominant weighting (sum = 1.0).
+    // Social is THE primary filter: bots don't create twitter/website/telegram.
+    // Holder count and wallet age are trivially gamed with bundled Jito wallets.
+    // Liquidity is similar across all graduates (~$12K). Time is noise.
+    let score = social * 0.35 + dev * 0.20 + holder * 0.20 + liq * 0.15 + time * 0.10;
+
+    // No-social floor: zero social presence = almost certainly a bot deploy.
+    // Even with perfect dev/holder/liq/time, max possible without social is
+    // ~0.61 * 0.25 = 0.15 — can never pass min_signal_score.
+    if !report.has_website && !report.has_twitter && !report.has_telegram {
+        return (score * 0.25).clamp(0.0, 1.0);
+    }
 
     score.clamp(0.0, 1.0)
 }
 
 /// Dev wallet quality (0.0 - 1.0).
-/// - Serial deployer (5+ deploys in 24h) = 0.0
 /// - Previous rugs detected = 0.0
 /// - New wallet (< 24h) = 0.3
 /// - Clean wallet (< 3 deploys, no rugs, > 24h old) = 1.0
+/// - Deploy count has graduated penalty (entry_manager has config-driven hard gate)
 fn dev_quality_score(report: &IntelReport) -> f64 {
-    // Serial deployer is an instant reject.
-    if report.creator_deploy_count_24h >= 5 {
-        return 0.0;
-    }
-
     // Previous rug patterns.
     if report.creator_prev_rug_count > 0 {
         return 0.0;
@@ -346,25 +337,28 @@ fn dev_quality_score(report: &IntelReport) -> f64 {
             1.0 // established wallet
         };
 
-    // Deploy count penalty (even below the hard reject threshold).
+    // Deploy count graduated penalty.
+    // Entry_manager's config gate (max_creator_deploys_24h) catches truly excessive deployers.
+    // The scorer produces meaningful non-zero scores for tokens that pass the gate.
     let deploy_penalty = match report.creator_deploy_count_24h {
         0 => 1.0,
         1 => 0.9,
         2 => 0.7,
         3 => 0.5,
         4 => 0.3,
-        _ => 0.0,
+        5..=10 => 0.15,
+        11..=25 => 0.08,
+        _ => 0.03, // >25 deploys — near-zero but scored, not hard-zero
     };
 
     age_score * deploy_penalty
 }
 
 /// Holder fairness (0.0 - 1.0).
-/// Fair distribution = strong community = sustainable pump.
+/// Fair distribution = stronger community signal, but bundlers trivially fake this.
 /// - holder_count==0 = 0.3 (RPC failure → suspicious, not neutral)
-/// - Top holder > 30% = 0.0 (whale will dump)
-/// - Top 5 > 50% = 0.3 (concentrated — risky)
-/// - Even distribution = 1.0
+/// - Graduated penalties for concentration (entry_manager has config-driven hard gates)
+/// - Holder count capped by getTokenLargestAccounts API (max 20 results)
 fn holder_fairness_score(report: &IntelReport) -> f64 {
     // RPC failure: holder_count==0 with top1==100% is a data gap, not a real whale.
     // Fresh pump.fun graduates may not have indexed holders yet. Treat as suspicious.
@@ -372,20 +366,18 @@ fn holder_fairness_score(report: &IntelReport) -> f64 {
         return 0.3;
     }
 
-    // Hard reject if a single whale holds >30%.
-    if report.top1_holder_pct > 30.0 {
-        return 0.0;
-    }
-
-    // Penalize concentration.
+    // Graduated concentration penalty.
+    // Entry_manager's config gate (max_top1_holder_pct) catches extreme concentration.
     let top1_score = if report.top1_holder_pct < 5.0 {
         1.0
     } else if report.top1_holder_pct < 15.0 {
         0.8
     } else if report.top1_holder_pct < 25.0 {
         0.5
-    } else {
+    } else if report.top1_holder_pct < 40.0 {
         0.2
+    } else {
+        0.05 // extreme concentration — near-zero but not hard-zero
     };
 
     let top5_score = if report.top5_holder_pct < 20.0 {
@@ -398,15 +390,16 @@ fn holder_fairness_score(report: &IntelReport) -> f64 {
         0.2 // top 5 hold >50% — very concentrated
     };
 
-    // Holder count bonus.
+    // Holder count bonus — conservative because bundlers trivially create 20+ wallets.
+    // getTokenLargestAccounts caps at 20 results, so 20+ just means "hit API limit."
     let count_bonus = if report.holder_count >= 20 {
-        1.0 // 20 holders = strong (this is capped by getTokenLargestAccounts)
+        0.8 // hit API cap — can't distinguish 20 from 200, don't over-reward
+    } else if report.holder_count >= 15 {
+        0.5
     } else if report.holder_count >= 10 {
-        0.7
-    } else if report.holder_count >= 5 {
-        0.4
+        0.3
     } else {
-        0.1 // very few holders
+        0.1 // <10 holders on a graduate = bonding curve leftovers only
     };
 
     top1_score * 0.4 + top5_score * 0.3 + count_bonus * 0.3
@@ -429,15 +422,16 @@ fn pumpfun_liquidity_score(report: &IntelReport) -> f64 {
 }
 
 /// Social presence from DexScreener data (0.0 - 1.0).
-/// Real projects have websites, Twitter, Telegram.
-/// Pure scams usually have none.
+/// THE primary scam filter. Bundled Jito bots deploy tokens programmatically —
+/// they don't create twitter accounts, websites, or telegram groups.
+/// A real memecoin project almost always has at least twitter.
 fn social_presence_score(report: &IntelReport) -> f64 {
     let mut score = 0.0;
-    if report.has_website {
-        score += 0.35;
-    }
     if report.has_twitter {
-        score += 0.40; // Twitter is the strongest signal for memecoins
+        score += 0.45; // Twitter is THE signal — memecoins live or die on CT
+    }
+    if report.has_website {
+        score += 0.30;
     }
     if report.has_telegram {
         score += 0.25;
@@ -469,33 +463,6 @@ fn time_of_week_score() -> f64 {
     };
 
     day_bonus * 0.5 + hour_bonus * 0.5
-}
-
-/// Score a fresh pump.fun graduate where market data is unavailable.
-/// Uses source quality and intel results instead of liquidity/volume/organic metrics.
-///
-/// Weights: source quality (0.30) + intel quality (0.40) + freshness (0.30).
-pub fn score_fresh_graduate(candidate: &EdgeCandidate, intel_score: f64) -> f64 {
-    let source = source_quality_score(&candidate.source);
-    let intel = intel_score.clamp(0.0, 1.0);
-    let freshness = if candidate
-        .creation_timestamp
-        .is_some_and(|ts| chrono::Utc::now().timestamp() - ts < 600)
-    {
-        1.0 // < 10 min old = maximum freshness signal
-    } else {
-        0.5
-    };
-    let score = source * 0.30 + intel * 0.40 + freshness * 0.30;
-    debug!(
-        symbol = %candidate.symbol,
-        source_score = source,
-        intel_score = intel,
-        freshness,
-        total = score,
-        "score_fresh_graduate"
-    );
-    score
 }
 
 #[cfg(test)]

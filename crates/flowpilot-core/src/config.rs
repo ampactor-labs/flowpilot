@@ -1761,10 +1761,10 @@ fn default_scout_buy_usd() -> Decimal {
     rust_decimal_macros::dec!(5.00)
 }
 fn default_max_creator_deploys() -> u32 {
-    5
+    25
 }
 fn default_max_top1_holder_pct() -> f64 {
-    30.0
+    40.0
 }
 fn default_edge_est_round_trip_fee() -> Decimal {
     rust_decimal_macros::dec!(1.50)
