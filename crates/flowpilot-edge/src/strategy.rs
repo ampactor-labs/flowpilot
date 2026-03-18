@@ -39,6 +39,7 @@ use crate::types::{
     SourcePerf, SwapExecutor, SwapOrder, TokenScanner, TriggerManager, TriggerOrderStatus,
     USDC_MINT, WSOL_MINT,
 };
+use crate::utils::{format_held, html_escape};
 
 /// RT price freshness threshold for overlay on REST prices (seconds).
 pub(crate) const RT_PRICE_FRESH_SECS: i64 = 5;
@@ -241,23 +242,7 @@ pub struct SmartMoneySignal {
     pub received_at: i64,
 }
 
-/// Escape HTML special characters for Telegram HTML parse mode.
-pub(crate) fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-/// Format a held-duration from a Unix open timestamp to a human-readable string.
-/// e.g. "2h15m" or "37m"
-pub(crate) fn format_held(opened_at: i64) -> String {
-    let secs = Utc::now().timestamp() - opened_at;
-    if secs >= 3600 {
-        format!("{}h{}m", secs / 3600, (secs % 3600) / 60)
-    } else {
-        format!("{}m", secs / 60)
-    }
-}
+// html_escape and format_held consolidated in crate::utils
 
 impl EdgeStrategy {
     /// Create a new edge strategy with all dependencies injected.

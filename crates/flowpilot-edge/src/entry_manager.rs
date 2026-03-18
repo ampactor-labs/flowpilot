@@ -23,29 +23,12 @@ use crate::types::{
 };
 
 use super::strategy::{EdgeStrategy, SmartMoneySignal};
+use crate::utils::{format_held, html_escape};
 
 /// Max token trade events to drain per fast tick (mirrors `RT_PRICE_DRAIN_LIMIT` in strategy.rs).
 const RT_PRICE_DRAIN_LIMIT: usize = 500;
 /// Real-time price cache eviction window in seconds (mirrors `RT_PRICE_STALE_SECS` in strategy.rs).
 const RT_PRICE_STALE_SECS: i64 = 30;
-
-/// Escape HTML special characters for Telegram HTML parse mode.
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-/// Format a held-duration from a Unix open timestamp to a human-readable string.
-/// e.g. "2h15m" or "37m"
-fn format_held(opened_at: i64) -> String {
-    let secs = Utc::now().timestamp() - opened_at;
-    if secs >= 3600 {
-        format!("{}h{}m", secs / 3600, (secs % 3600) / 60)
-    } else {
-        format!("{}m", secs / 60)
-    }
-}
 
 impl EdgeStrategy {
     pub(crate) async fn scan_and_enter(&mut self) {
@@ -287,16 +270,14 @@ impl EdgeStrategy {
             let base_min = if in_cooldown
                 && cooldown_exempt_sources
                     .iter()
-                    .any(|s| format!("{:?}", c.source).starts_with(s))
+                    .any(|s| c.source.source_key() == *s)
             {
                 self.config.min_signal_score // use base score, not raised
             } else {
                 effective_min_score
             };
             // Scanner/noise sources (lagging indicators) need stronger fundamentals.
-            let is_scanner = scanner_sources
-                .iter()
-                .any(|s| format!("{:?}", c.source).starts_with(s));
+            let is_scanner = scanner_sources.iter().any(|s| c.source.source_key() == *s);
             let min_score = if is_scanner {
                 effective_scanner_min.max(base_min)
             } else {

@@ -13,16 +13,7 @@ use flowpilot_core::types::{Alert, OrderSide, Trade, TradePair};
 
 use crate::strategy::EdgeStrategy;
 use crate::types::{CloseReason, Position, SwapOrder, TriggerOrderStatus, USDC_MINT};
-
-/// Format a held duration as a human-readable string (e.g. "3m", "1h5m").
-fn format_held(opened_at: i64) -> String {
-    let secs = Utc::now().timestamp() - opened_at;
-    if secs >= 3600 {
-        format!("{}h{}m", secs / 3600, (secs % 3600) / 60)
-    } else {
-        format!("{}m", secs / 60)
-    }
-}
+use crate::utils::format_held;
 
 impl EdgeStrategy {
     /// Check if a position's remaining value is worth selling.

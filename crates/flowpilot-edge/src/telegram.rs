@@ -9,8 +9,7 @@
 //! - `build_rejections_string` — `/edge rejections` response
 //! - `push_rejection` — circular rejection buffer insertion
 //!
-//! The two helper free-functions (`html_escape`, `format_held`) are duplicated
-//! here from `strategy.rs` so this module compiles independently.
+//! `html_escape` and `format_held` consolidated in `crate::utils`.
 
 use chrono::Utc;
 use rust_decimal::Decimal;
@@ -25,26 +24,7 @@ use crate::types::{
     CloseReason, EdgeCommand, EdgeStatusSnapshot, EntryRejection, Position, PositionStatus,
     TriggerOrderStatus, WalletRank,
 };
-
-// ── helpers ─────────────────────────────────────────────────────────────────
-
-/// Escape HTML special characters for Telegram HTML parse mode.
-fn html_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-/// Format a held-duration from a Unix open timestamp to a human-readable string.
-/// e.g. "2h15m" or "37m"
-fn format_held(opened_at: i64) -> String {
-    let secs = Utc::now().timestamp() - opened_at;
-    if secs >= 3600 {
-        format!("{}h{}m", secs / 3600, (secs % 3600) / 60)
-    } else {
-        format!("{}m", secs / 60)
-    }
-}
+use crate::utils::{format_held, html_escape};
 
 // ── impl block ───────────────────────────────────────────────────────────────
 

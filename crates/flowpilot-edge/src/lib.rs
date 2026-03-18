@@ -35,6 +35,7 @@ pub mod strategy;
 pub mod telegram;
 pub mod trigger;
 pub mod types;
+pub(crate) mod utils;
 pub mod wallet_discovery;
 pub mod wallet_perf;
 pub mod wave;
