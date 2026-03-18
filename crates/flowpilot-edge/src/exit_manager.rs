@@ -81,12 +81,25 @@ impl EdgeStrategy {
         for oid in &cancelled {
             self.positions.mark_trigger_order_cancelled(&p.id, oid);
         }
+        let reason_str = format!("{reason:?}");
         self.positions
             .record_market_exit(&p.id, Decimal::ZERO, String::new(), reason);
         self.mark_recently_closed(&p.mint);
         if self.config.paper_mode {
             self.wallet_depleted = false;
         }
+        self.notify(Alert::warning(
+            "EDGE DUST CLOSE",
+            format!(
+                "Dust close: {symbol}\n\
+                 Entry ${entry:.2} → written off (below ${min:.2} sell minimum)\n\
+                 Reason: {reason_str}",
+                symbol = p.symbol,
+                entry = p.entry_amount_usd,
+                min = self.config.min_exit_order_usd,
+            ),
+        ))
+        .await;
         if let Err(e) = self.positions.save() {
             error!(error = %e, "failed to save after dust close");
         }

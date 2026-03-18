@@ -208,6 +208,18 @@ impl EdgeTriggerManager {
         for attempt in 0..MAX_RETRIES {
             let req = build_request();
             match req.send().await {
+                Ok(resp) if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS => {
+                    warn!(
+                        attempt = attempt + 1,
+                        "HTTP 429 rate limited by Jupiter Trigger — backing off"
+                    );
+                    if attempt + 1 < MAX_RETRIES {
+                        let delay = RETRY_BASE_DELAY * 2u32.pow(attempt + 1);
+                        tokio::time::sleep(delay).await;
+                    } else {
+                        return Ok(resp);
+                    }
+                }
                 Ok(resp) => return Ok(resp),
                 Err(e) if e.is_connect() || e.is_timeout() || e.is_request() => {
                     last_err = Some(e);

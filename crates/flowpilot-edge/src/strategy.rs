@@ -1463,6 +1463,10 @@ impl EdgeStrategy {
                 .await;
                 // Shield check deferred to post-buy inside scout_and_scale
                 // (buys first, dumps if shield fails — saves ~500ms on entry)
+                // Gas pre-flight: ensure SOL for transaction fees
+                if !self.config.paper_mode {
+                    self.check_gas_balance().await;
+                }
                 // Record wallet entry for performance tracking
                 self.record_wallet_entry(&signal.wallet);
                 if let Err(e) = self

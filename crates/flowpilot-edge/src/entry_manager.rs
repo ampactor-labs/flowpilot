@@ -1946,13 +1946,9 @@ impl EdgeStrategy {
                     }
                     Err(e) => {
                         warn!(mint = %mint, error = %e, "post-buy shield dump failed — creating stranded position");
-                        // Re-credit cached balance — dump failed, USDC wasn't actually spent
-                        if !self.config.paper_mode
-                            && let Some(ref mut bal) = self.cached_usdc_balance
-                        {
-                            *bal += scout_usd;
-                            warn!(%scout_usd, "re-credited cached balance after failed shield dump");
-                        }
+                        // Do NOT re-credit cached_usdc_balance: the USDC was spent on the
+                        // scout buy. The dump failure means tokens are stuck, not that USDC
+                        // was preserved. Slow-tick balance refresh will reconcile within 30s.
                         let divisor = Decimal::from(10u64.pow(token_decimals as u32));
                         let token_amount = Decimal::from(token_amount_raw) / divisor;
                         let entry_price = if token_amount > Decimal::ZERO {
@@ -2050,13 +2046,9 @@ impl EdgeStrategy {
                 }
                 Err(e) => {
                     warn!(mint = %mint, error = %e, "intel-abort dump failed — creating stranded position for recovery");
-                    // Re-credit cached balance — dump failed, USDC wasn't actually spent
-                    if !self.config.paper_mode
-                        && let Some(ref mut bal) = self.cached_usdc_balance
-                    {
-                        *bal += scout_usd;
-                        warn!(%scout_usd, "re-credited cached balance after failed intel-abort dump");
-                    }
+                    // Do NOT re-credit cached_usdc_balance: the USDC was spent on the
+                    // scout buy. The dump failure means tokens are stuck, not that USDC
+                    // was preserved. Slow-tick balance refresh will reconcile within 30s.
                     let divisor = Decimal::from(10u64.pow(token_decimals as u32));
                     let token_amount = Decimal::from(token_amount_raw) / divisor;
                     let entry_price = if token_amount > Decimal::ZERO {
