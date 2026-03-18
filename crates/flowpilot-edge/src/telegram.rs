@@ -196,8 +196,7 @@ impl super::strategy::EdgeStrategy {
                 {
                     match client.balance_sol(pubkey).await {
                         Ok(balance) => {
-                            let est = Decimal::try_from(self.config.est_sol_per_trade)
-                                .unwrap_or(dec!(0.005));
+                            let est = self.config.est_sol_per_trade;
                             let trades = if est > Decimal::ZERO {
                                 (balance / est).to_string().parse::<f64>().unwrap_or(0.0) as u64
                             } else {

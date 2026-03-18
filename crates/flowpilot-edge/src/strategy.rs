@@ -1100,8 +1100,8 @@ impl EdgeStrategy {
             }
         };
 
-        let floor = Decimal::try_from(self.config.min_sol_reserve).unwrap_or(dec!(0.01));
-        let est_per_trade = Decimal::try_from(self.config.est_sol_per_trade).unwrap_or(dec!(0.005));
+        let floor = self.config.min_sol_reserve;
+        let est_per_trade = self.config.est_sol_per_trade;
         let runway_trades = Decimal::from(self.config.gas_topup_runway_trades);
         let trigger_threshold = (est_per_trade * runway_trades).max(floor);
 
@@ -1406,9 +1406,7 @@ impl EdgeStrategy {
 
         // Process bonding curve velocity signals (auto-skip if fee gate would reject)
         if !self.paused && !self.cb_active && self.config.curve_trading_enabled {
-            let curve_usd = Decimal::try_from(self.config.curve_scout_buy_sol)
-                .unwrap_or(Decimal::ZERO)
-                * dec!(150); // rough SOL price estimate
+            let curve_usd = self.config.curve_scout_buy_sol * self.cached_sol_usd;
             let curve_affordable = curve_usd > Decimal::ZERO
                 && self.config.est_round_trip_fee_usd / curve_usd <= dec!(0.40);
             if curve_affordable {
@@ -3253,8 +3251,7 @@ impl Strategy for EdgeStrategy {
             if let (Some(client), Some(pubkey)) = (&self.sol_client, &self.wallet_pubkey) {
                 match client.balance_sol(pubkey).await {
                     Ok(bal) => {
-                        let sol_reserve =
-                            Decimal::try_from(self.config.min_sol_reserve).unwrap_or(dec!(0.05));
+                        let sol_reserve = self.config.min_sol_reserve;
                         if bal < sol_reserve {
                             warn!(
                                 balance = %bal,

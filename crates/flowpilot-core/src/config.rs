@@ -5,6 +5,7 @@
 //! channels, and exchange connections.
 
 use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -1288,13 +1289,13 @@ pub struct EdgeConfig {
     pub min_token_age_hours: f64,
     /// Absolute floor SOL balance — halt everything if below this.
     #[serde(default = "default_edge_min_sol_reserve")]
-    pub min_sol_reserve: f64,
+    pub min_sol_reserve: Decimal,
     /// Enable automatic USDC → SOL gas top-up when balance drops below dynamic threshold.
     #[serde(default)]
     pub gas_topup_enabled: bool,
     /// Estimated SOL cost per swap transaction (base + priority fees).
     #[serde(default = "default_edge_est_sol_per_trade")]
-    pub est_sol_per_trade: f64,
+    pub est_sol_per_trade: Decimal,
     /// Number of trades' worth of SOL to trigger gas topup.
     /// Topup fires when balance < est_sol_per_trade * this value.
     #[serde(default = "default_edge_gas_topup_runway")]
@@ -1418,10 +1419,10 @@ pub struct EdgeConfig {
     pub curve_trading_enabled: bool,
     /// Scout buy amount in SOL for bonding curve entries.
     #[serde(default = "default_curve_scout_buy_sol")]
-    pub curve_scout_buy_sol: f64,
+    pub curve_scout_buy_sol: Decimal,
     /// Scale-in amount in SOL for confirmed bonding curve winners.
     #[serde(default = "default_curve_scale_in_sol")]
-    pub curve_scale_in_sol: f64,
+    pub curve_scale_in_sol: Decimal,
     /// Minimum buy volume (SOL) in 5-minute window to trigger entry.
     #[serde(default = "default_curve_min_velocity")]
     pub curve_min_velocity_sol_5m: f64,
@@ -1718,11 +1719,11 @@ fn default_edge_min_exit_order_usd() -> Decimal {
 fn default_edge_min_token_age_hours() -> f64 {
     0.25
 }
-fn default_edge_min_sol_reserve() -> f64 {
-    0.01
+fn default_edge_min_sol_reserve() -> Decimal {
+    dec!(0.01)
 }
-fn default_edge_est_sol_per_trade() -> f64 {
-    0.005
+fn default_edge_est_sol_per_trade() -> Decimal {
+    dec!(0.005)
 }
 fn default_edge_gas_topup_runway() -> u32 {
     5
@@ -1781,11 +1782,11 @@ fn default_wallet_discovery_timeframe() -> u32 {
 fn default_wallet_min_win_rate() -> f64 {
     0.50
 }
-fn default_curve_scout_buy_sol() -> f64 {
-    0.005
+fn default_curve_scout_buy_sol() -> Decimal {
+    dec!(0.005)
 }
-fn default_curve_scale_in_sol() -> f64 {
-    0.03
+fn default_curve_scale_in_sol() -> Decimal {
+    dec!(0.03)
 }
 fn default_curve_min_velocity() -> f64 {
     0.5
@@ -2347,9 +2348,9 @@ mod tests {
                 wallet_discovery_top_n: 10,
                 wallet_discovery_refresh_hours: 4,
                 min_token_age_hours: 1.0,
-                min_sol_reserve: 0.01,
+                min_sol_reserve: dec!(0.01),
                 gas_topup_enabled: false,
-                est_sol_per_trade: 0.005,
+                est_sol_per_trade: dec!(0.005),
                 gas_topup_runway_trades: 5,
                 paper_mode: true,
                 jupiter_api_key: None,
@@ -2376,8 +2377,8 @@ mod tests {
                 solana_tracker_api_key: None,
                 moralis_api_key: None,
                 curve_trading_enabled: false,
-                curve_scout_buy_sol: 0.005,
-                curve_scale_in_sol: 0.03,
+                curve_scout_buy_sol: dec!(0.005),
+                curve_scale_in_sol: dec!(0.03),
                 curve_min_velocity_sol_5m: 0.5,
                 curve_min_unique_buyers: 3,
                 curve_max_tracked_tokens: 50,
