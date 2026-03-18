@@ -7,3 +7,4 @@ data/
 .claude/
 node_modules/
 docs/plans/
+.superpowers/
