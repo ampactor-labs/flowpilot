@@ -8,3 +8,6 @@ data/
 node_modules/
 docs/plans/
 .superpowers/
+CLAUDE.md
+.env.*
+!.env.example
