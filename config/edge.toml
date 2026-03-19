@@ -4,6 +4,15 @@
 
 mode = "paper"
 
+[cex]
+api_key = "${CEX_API_KEY}"
+secret_key = "${CEX_SECRET_KEY}"
+
+[risk]
+max_drawdown_pct = "20.0"
+max_position_pct = "30.0"
+daily_loss_limit_usd = "10.00"
+
 [solana]
 rpc_url = "${HELIUS_RPC_URL}"
 ws_url = "${HELIUS_WS_URL}"
