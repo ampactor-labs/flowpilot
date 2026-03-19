@@ -33,6 +33,8 @@ pub mod scoring;
 pub mod solana_tracker;
 pub mod strategy;
 pub mod telegram;
+#[cfg(test)]
+pub(crate) mod test_helpers;
 pub mod trigger;
 pub mod types;
 pub(crate) mod utils;

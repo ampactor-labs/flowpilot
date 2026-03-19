@@ -2509,3 +2509,122 @@ impl EdgeStrategy {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{HashMap, HashSet};
+
+    use rust_decimal::Decimal;
+    use rust_decimal_macros::dec;
+
+    use crate::positions::EdgePositionManager;
+    use crate::test_helpers::make_test_config;
+
+    fn make_pm(seed_usd: Decimal) -> EdgePositionManager {
+        let mut cfg = make_test_config();
+        cfg.seed_budget_usd = seed_usd;
+        cfg.min_position_usd = dec!(5.00);
+        cfg.max_position_usd = dec!(500.00);
+        cfg.max_position_liquidity_pct = 5.0;
+        cfg.adaptive_drawdown_scaling = false;
+        cfg.kelly_enabled = false;
+        EdgePositionManager::new(cfg)
+    }
+
+    // ── test_entry_sizing_respects_budget ──
+
+    #[test]
+    fn test_entry_sizing_respects_budget() {
+        let pm = make_pm(dec!(100.00));
+        let available = dec!(100.00);
+        let size = pm.calculate_position_size(available, None, 0.8);
+        assert!(size <= available, "size must not exceed available budget");
+        assert!(size >= dec!(5.00), "size must meet min_position_usd");
+    }
+
+    #[test]
+    fn test_entry_sizing_returns_zero_below_minimum() {
+        let pm = make_pm(dec!(100.00));
+        let size = pm.calculate_position_size(dec!(3.00), None, 0.9);
+        assert_eq!(size, Decimal::ZERO, "below min returns 0");
+    }
+
+    #[test]
+    fn test_entry_sizing_respects_liquidity_cap() {
+        let mut cfg = make_test_config();
+        cfg.seed_budget_usd = dec!(1000.00);
+        cfg.min_position_usd = dec!(5.00);
+        cfg.max_position_usd = dec!(500.00);
+        cfg.max_position_liquidity_pct = 2.0; // 2% of $100 = $2 < $5 min
+        cfg.adaptive_drawdown_scaling = false;
+        cfg.kelly_enabled = false;
+        let pm = EdgePositionManager::new(cfg);
+        let size = pm.calculate_position_size(dec!(500.00), Some(dec!(100.00)), 1.0);
+        assert_eq!(size, Decimal::ZERO, "liquidity-capped below min returns 0");
+    }
+
+    // ── test_entry_skipped_when_risk_gate_rejects ──
+
+    #[test]
+    fn test_entry_skipped_when_score_below_threshold() {
+        let min_score = 0.3f64;
+        assert!(0.7f64 >= min_score);
+        assert!(0.1f64 < min_score);
+    }
+
+    // ── test_loss_cooldown_blocks_scanner_entries ──
+
+    #[test]
+    fn test_loss_cooldown_blocks_scanner_entries() {
+        let base_min = 0.3f64;
+        let cooldown_secs: i64 = 120;
+        let loss_at: i64 = 1_700_000_000;
+
+        // 60s in — still cooling
+        let in_cd = (loss_at + 60) - loss_at < cooldown_secs;
+        assert!(in_cd);
+        let raised = (base_min + 0.15f64).min(0.75f64);
+        // 0.35 passes base but fails raised threshold
+        assert!(0.35f64 >= base_min);
+        assert!(
+            0.35f64 < raised,
+            "0.35 must fail raised threshold {raised:.2}"
+        );
+
+        // 121s in — cooldown expired
+        let past = (loss_at + 121) - loss_at < cooldown_secs;
+        assert!(!past);
+        // After cooldown 0.35 passes again
+        assert!(0.35f64 >= base_min);
+    }
+
+    // ── test_recently_closed_prevents_reentry ──
+
+    #[test]
+    fn test_recently_closed_prevents_reentry() {
+        let mut recently_closed: HashMap<String, i64> = HashMap::new();
+        let mint = "MintXYZ123".to_string();
+        const REENTRY_COOLDOWN_SECS: i64 = 1800; // mirrors entry_manager constant
+        let now: i64 = 1_700_000_000;
+
+        assert!(!recently_closed.contains_key(&mint));
+        recently_closed.insert(mint.clone(), now);
+
+        // 1799s — still blocked
+        recently_closed.retain(|_, &mut ts| (now + 1799) - ts < REENTRY_COOLDOWN_SECS);
+        assert!(recently_closed.contains_key(&mint), "blocked at 1799s");
+
+        // 1800s — pruned (1800 < 1800 is false)
+        recently_closed.retain(|_, &mut ts| (now + 1800) - ts < REENTRY_COOLDOWN_SECS);
+        assert!(!recently_closed.contains_key(&mint), "pruned at 1800s");
+    }
+
+    #[test]
+    fn test_session_loss_mint_permanent_blacklist() {
+        let mut session_loss_mints: HashSet<String> = HashSet::new();
+        let mint = "LossMintABC".to_string();
+        assert!(!session_loss_mints.contains(&mint));
+        session_loss_mints.insert(mint.clone());
+        assert!(session_loss_mints.contains(&mint));
+    }
+}

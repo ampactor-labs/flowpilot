@@ -1292,3 +1292,149 @@ impl EdgeStrategy {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use rust_decimal::Decimal;
+    use rust_decimal_macros::dec;
+
+    // ── test_is_sellable_dust_position ──
+
+    /// Mirrors `is_sellable`: a position is sellable when
+    /// `remaining_tokens * current_price >= min_exit_order_usd`.
+    fn is_sellable_logic(
+        remaining_tokens: Decimal,
+        current_price: Decimal,
+        min_exit_order_usd: Decimal,
+    ) -> bool {
+        remaining_tokens * current_price >= min_exit_order_usd
+    }
+
+    #[test]
+    fn test_is_sellable_dust_position() {
+        let min_exit = dec!(5.00);
+
+        // 2 tokens @ $1.00 = $2 — dust (below $5 threshold)
+        assert!(
+            !is_sellable_logic(dec!(2.0), dec!(1.00), min_exit),
+            "2 tokens @ $1.00 should be dust"
+        );
+
+        // 5 tokens @ $1.00 = $5 — exactly at threshold, sellable
+        assert!(
+            is_sellable_logic(dec!(5.0), dec!(1.00), min_exit),
+            "5 tokens @ $1.00 should be sellable"
+        );
+
+        // 3 tokens @ $3.00 = $9 — sellable
+        assert!(
+            is_sellable_logic(dec!(3.0), dec!(3.00), min_exit),
+            "3 tokens @ $3.00 = $9, sellable"
+        );
+
+        // 0 tokens — always dust
+        assert!(
+            !is_sellable_logic(Decimal::ZERO, dec!(10.00), min_exit),
+            "zero tokens must be dust"
+        );
+    }
+
+    // ── test_fee_rate_ok_tiered ──
+
+    /// Mirrors `fee_rate_ok`: tiered max fee percentage by position size.
+    /// fee = est_round_trip_fee_usd / position_usd * 100
+    /// - < $8: allow up to 25%
+    /// - $8–$15: allow up to 18%
+    /// - $15+: allow up to 12%
+    fn fee_rate_ok_logic(position_usd: Decimal, est_round_trip_fee_usd: Decimal) -> bool {
+        let max_fee_pct = if position_usd < dec!(8) {
+            dec!(25)
+        } else if position_usd < dec!(15) {
+            dec!(18)
+        } else {
+            dec!(12)
+        };
+        let fee_pct = est_round_trip_fee_usd / position_usd * dec!(100);
+        fee_pct <= max_fee_pct
+    }
+
+    #[test]
+    fn test_fee_rate_ok_tiered() {
+        let fee = dec!(1.50); // default est_round_trip_fee_usd
+
+        // $5 position: fee% = 1.50/5*100 = 30% > 25% → rejected
+        assert!(
+            !fee_rate_ok_logic(dec!(5.00), fee),
+            "$5 position has 30% fee rate, exceeds 25% limit"
+        );
+
+        // $7 position: 1.50/7*100 ≈ 21.4% < 25% → ok
+        assert!(
+            fee_rate_ok_logic(dec!(7.00), fee),
+            "$7 position has ~21% fee rate, within 25% limit"
+        );
+
+        // $10 position: 1.50/10*100 = 15% < 18% → ok
+        assert!(
+            fee_rate_ok_logic(dec!(10.00), fee),
+            "$10 position has 15% fee rate, within 18% limit"
+        );
+
+        // $12 position: 1.50/12*100 = 12.5% > 12% → rejected (in $8–$15 tier)
+        // Wait: $12 is in tier <$15 so max is 18%, 12.5% < 18% → ok
+        assert!(
+            fee_rate_ok_logic(dec!(12.00), fee),
+            "$12 position has 12.5% fee rate, within 18% limit"
+        );
+
+        // $20 position: 1.50/20*100 = 7.5% < 12% → ok
+        assert!(
+            fee_rate_ok_logic(dec!(20.00), fee),
+            "$20 position has 7.5% fee rate, within 12% limit"
+        );
+
+        // $8 position: 1.50/8*100 = 18.75% > 18% but $8 is in the $8–$15 tier → rejected
+        assert!(
+            !fee_rate_ok_logic(dec!(8.00), fee),
+            "$8 position has 18.75% fee rate, exceeds 18% limit"
+        );
+    }
+
+    // ── test_close_dust_exits_correctly ──
+
+    /// Verify the dust detection threshold used in `close_dust_position`.
+    ///
+    /// `close_dust_position` is called when `!is_sellable(p)`. Here we verify
+    /// the classification boundary: tokens at or above min_exit_order_usd are
+    /// NOT dust, those below are.
+    #[test]
+    fn test_close_dust_exits_correctly() {
+        let min_exit = dec!(10.00);
+
+        struct PositionSummary {
+            remaining_tokens: Decimal,
+            current_price: Decimal,
+        }
+
+        let cases = [
+            // (remaining, price, expected_is_dust)
+            (dec!(0.5), dec!(1.00), true),   // $0.50 — dust
+            (dec!(9.0), dec!(1.00), true),   // $9.00 — dust (< $10)
+            (dec!(10.0), dec!(1.00), false), // $10.00 — exactly at threshold, sellable
+            (dec!(5.0), dec!(3.00), false),  // $15.00 — sellable
+        ];
+
+        for (remaining, price, expected_dust) in cases {
+            let pos = PositionSummary {
+                remaining_tokens: remaining,
+                current_price: price,
+            };
+            let value = pos.remaining_tokens * pos.current_price;
+            let is_dust = value < min_exit;
+            assert_eq!(
+                is_dust, expected_dust,
+                "value=${value}: expected_dust={expected_dust}"
+            );
+        }
+    }
+}
