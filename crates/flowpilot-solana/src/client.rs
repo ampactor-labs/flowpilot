@@ -208,6 +208,10 @@ impl SolanaClient {
     }
 
     /// Send a signed transaction.
+    ///
+    /// Retries on transient RPC errors using the same signed transaction. If the
+    /// blockhash may have expired, use [`send_transaction_signed`] instead so
+    /// each retry obtains a fresh blockhash and re-signs.
     pub async fn send_transaction(
         &self,
         transaction: &Transaction,
@@ -232,30 +236,104 @@ impl SolanaClient {
         .await
     }
 
+    /// Send a transaction, fetching a fresh blockhash and re-signing on every retry.
+    ///
+    /// Use this when the transaction may live across slot boundaries and the
+    /// original blockhash could expire before a retry. Each attempt fetches a
+    /// new blockhash, re-signs the transaction with `keypair`, then submits.
+    ///
+    /// # Parameters
+    /// - `transaction`: A signed or unsigned transaction whose message is used as
+    ///   the template. The message's instructions and fee-payer are preserved; only
+    ///   the blockhash and signature change on each retry.
+    /// - `keypair`: The signer used to re-sign on every attempt.
+    pub async fn send_transaction_signed(
+        &self,
+        transaction: &Transaction,
+        keypair: &solana_sdk::signer::keypair::Keypair,
+    ) -> Result<Signature, FlowpilotError> {
+        let rpc = self.rpc.clone();
+        // Clone the message so we can re-sign without the original borrow.
+        let message = transaction.message.clone();
+        // Arc-wrap the 64-byte keypair representation so the closure is Clone.
+        // to_bytes() returns [secret_key (32) || public_key (32)].
+        let keypair_bytes: std::sync::Arc<[u8; 64]> = std::sync::Arc::new(keypair.to_bytes());
+
+        retry_rpc(|| {
+            let rpc = rpc.clone();
+            let message = message.clone();
+            let keypair_bytes = keypair_bytes.clone();
+            async move {
+                // Fetch a fresh blockhash for this attempt.
+                let blockhash = tokio::task::spawn_blocking({
+                    let rpc = rpc.clone();
+                    move || {
+                        rpc.get_latest_blockhash()
+                            .map_err(|e| FlowpilotError::SolanaRpc(e.to_string()))
+                    }
+                })
+                .await
+                .map_err(|e| FlowpilotError::SolanaRpc(format!("task join error: {e}")))??;
+
+                // Re-sign with the fresh blockhash.
+                // Keypair::try_from(&[u8]) accepts the 64-byte [secret || public] layout.
+                let mut tx = Transaction::new_unsigned(message.clone());
+                let keypair =
+                    solana_sdk::signer::keypair::Keypair::try_from(keypair_bytes.as_ref() as &[u8])
+                        .map_err(|e| {
+                            FlowpilotError::SolanaRpc(format!("keypair reconstruction failed: {e}"))
+                        })?;
+                tx.sign(&[&keypair], blockhash);
+
+                let sig =
+                    tokio::task::spawn_blocking(move || rpc.send_and_confirm_transaction(&tx))
+                        .await
+                        .map_err(|e| FlowpilotError::SolanaRpc(format!("task join error: {e}")))?
+                        .map_err(|e| FlowpilotError::TransactionFailed(e.to_string()))?;
+
+                info!(signature = %sig, "transaction confirmed (fresh blockhash)");
+                Ok(sig)
+            }
+        })
+        .await
+    }
+
     /// Confirm a transaction by signature.
     pub async fn confirm_transaction(&self, signature: &Signature) -> Result<bool, FlowpilotError> {
         let rpc = self.rpc.clone();
         let sig = *signature;
         let commitment = self.commitment;
 
-        tokio::task::spawn_blocking(move || {
-            rpc.confirm_transaction_with_commitment(&sig, commitment)
-                .map(|response| response.value)
-                .map_err(|e| FlowpilotError::SolanaRpc(e.to_string()))
+        retry_rpc(|| {
+            let rpc = rpc.clone();
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    rpc.confirm_transaction_with_commitment(&sig, commitment)
+                        .map(|response| response.value)
+                        .map_err(|e| FlowpilotError::SolanaRpc(e.to_string()))
+                })
+                .await
+                .map_err(|e| FlowpilotError::SolanaRpc(format!("task join error: {e}")))?
+            }
         })
         .await
-        .map_err(|e| FlowpilotError::SolanaRpc(format!("task join error: {e}")))?
     }
 
     /// Get latest blockhash for transaction building.
     pub async fn latest_blockhash(&self) -> Result<solana_sdk::hash::Hash, FlowpilotError> {
         let rpc = self.rpc.clone();
-        tokio::task::spawn_blocking(move || {
-            rpc.get_latest_blockhash()
-                .map_err(|e| FlowpilotError::SolanaRpc(e.to_string()))
+        retry_rpc(|| {
+            let rpc = rpc.clone();
+            async move {
+                tokio::task::spawn_blocking(move || {
+                    rpc.get_latest_blockhash()
+                        .map_err(|e| FlowpilotError::SolanaRpc(e.to_string()))
+                })
+                .await
+                .map_err(|e| FlowpilotError::SolanaRpc(format!("task join error: {e}")))?
+            }
         })
         .await
-        .map_err(|e| FlowpilotError::SolanaRpc(format!("task join error: {e}")))?
     }
 
     /// Get an account's data bytes.
@@ -702,5 +780,17 @@ mod tests {
             err: None,
         };
         assert!(info.confirmation_status.is_none());
+    }
+
+    /// Verify that the keypair round-trip used by `send_transaction_signed` is
+    /// lossless: `to_bytes()` followed by `TryFrom<&[u8]>` must recover the
+    /// same public key.
+    #[test]
+    fn test_keypair_roundtrip_for_resign() {
+        use solana_sdk::signer::{Signer, keypair::Keypair};
+        let keypair = Keypair::new();
+        let bytes: [u8; 64] = keypair.to_bytes();
+        let recovered = Keypair::try_from(&bytes[..]).expect("round-trip should succeed");
+        assert_eq!(keypair.pubkey(), recovered.pubkey());
     }
 }

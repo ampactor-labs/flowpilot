@@ -84,15 +84,25 @@ impl CexClient {
             let url = format!("{}/{}", self.config.base_url, method);
             debug!(method, attempt, "sending signed request");
 
-            let resp = self
-                .http
-                .post(&url)
-                .json(&body)
-                .send()
-                .await
-                .map_err(|e| FlowpilotError::Http(e.to_string()))?;
+            let send_result = self.http.post(&url).json(&body).send().await;
 
-            if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let resp = match send_result {
+                Ok(r) => r,
+                Err(e) => {
+                    // Network-level error: retry same as 429/5xx.
+                    if attempt == MAX_RETRIES {
+                        return Err(FlowpilotError::Http(e.to_string()));
+                    }
+                    warn!(backoff_ms, attempt, error = %e, "network error, backing off");
+                    tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                    backoff_ms *= 2;
+                    continue;
+                }
+            };
+
+            let status = resp.status();
+
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                 if attempt == MAX_RETRIES {
                     return Err(FlowpilotError::RateLimited {
                         retry_after_ms: backoff_ms,
@@ -104,7 +114,20 @@ impl CexClient {
                 continue;
             }
 
-            let status = resp.status();
+            // Retry on 5xx (server-side transient errors) with the same backoff.
+            if status.is_server_error() {
+                if attempt == MAX_RETRIES {
+                    let text = resp.text().await.unwrap_or_default();
+                    return Err(FlowpilotError::Exchange(format!(
+                        "HTTP {status} after {MAX_RETRIES} retries: {text}"
+                    )));
+                }
+                warn!(backoff_ms, attempt, status = %status, "server error, backing off");
+                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                backoff_ms *= 2;
+                continue;
+            }
+
             let text = resp
                 .text()
                 .await
@@ -155,15 +178,25 @@ impl CexClient {
             let url = format!("{}/{}", self.config.base_url, method);
             debug!(method, attempt, "sending public request");
 
-            let resp = self
-                .http
-                .post(&url)
-                .json(&body)
-                .send()
-                .await
-                .map_err(|e| FlowpilotError::Http(e.to_string()))?;
+            let send_result = self.http.post(&url).json(&body).send().await;
 
-            if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let resp = match send_result {
+                Ok(r) => r,
+                Err(e) => {
+                    // Network-level error: retry same as 429/5xx.
+                    if attempt == MAX_RETRIES {
+                        return Err(FlowpilotError::Http(e.to_string()));
+                    }
+                    warn!(backoff_ms, attempt, error = %e, "network error, backing off");
+                    tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                    backoff_ms *= 2;
+                    continue;
+                }
+            };
+
+            let status = resp.status();
+
+            if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                 if attempt == MAX_RETRIES {
                     return Err(FlowpilotError::RateLimited {
                         retry_after_ms: backoff_ms,
@@ -175,7 +208,20 @@ impl CexClient {
                 continue;
             }
 
-            let status = resp.status();
+            // Retry on 5xx (server-side transient errors) with the same backoff.
+            if status.is_server_error() {
+                if attempt == MAX_RETRIES {
+                    let text = resp.text().await.unwrap_or_default();
+                    return Err(FlowpilotError::Exchange(format!(
+                        "HTTP {status} after {MAX_RETRIES} retries: {text}"
+                    )));
+                }
+                warn!(backoff_ms, attempt, status = %status, "server error, backing off");
+                tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                backoff_ms *= 2;
+                continue;
+            }
+
             let text = resp
                 .text()
                 .await

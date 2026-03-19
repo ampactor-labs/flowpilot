@@ -1,7 +1,7 @@
 use flowpilot_core::FlowpilotError;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use solana_sdk::{pubkey::Pubkey, transaction::Transaction};
+use solana_sdk::{pubkey::Pubkey, signature::Signature, transaction::Transaction};
 use solana_system_interface::instruction as system_instruction;
 use tracing::{debug, error, info, warn};
 
@@ -76,7 +76,16 @@ impl JitoClient {
     }
 
     /// Build a bundle from a vector of signed transactions.
-    /// The last transaction should include a Jito tip.
+    ///
+    /// The last transaction should include a Jito tip. All transactions must be
+    /// fully signed — bundles containing unsigned transactions are rejected by
+    /// the block engine.
+    ///
+    /// # Errors
+    /// Returns [`FlowpilotError::JitoBundleRejected`] if:
+    /// - The slice is empty or contains more than 5 transactions.
+    /// - Any transaction has a default (zero) first signature, indicating it has
+    ///   not been signed.
     pub fn build_bundle(transactions: &[Transaction]) -> Result<Vec<String>, FlowpilotError> {
         if transactions.is_empty() {
             return Err(FlowpilotError::JitoBundleRejected(
@@ -88,6 +97,20 @@ impl JitoClient {
             return Err(FlowpilotError::JitoBundleRejected(
                 "bundle cannot contain more than 5 transactions".into(),
             ));
+        }
+
+        // Validate that every transaction is signed before encoding.
+        for (i, tx) in transactions.iter().enumerate() {
+            let is_unsigned = tx
+                .signatures
+                .first()
+                .map(|s| s == &Signature::default())
+                .unwrap_or(true);
+            if is_unsigned {
+                return Err(FlowpilotError::JitoBundleRejected(format!(
+                    "transaction at index {i} is unsigned (default signature)"
+                )));
+            }
         }
 
         let encoded: Vec<String> = transactions
@@ -254,14 +277,39 @@ impl JitoClient {
     }
 
     /// Create a tip instruction to the Jito tip program.
-    /// The tip is paid in lamports to one of the Jito tip accounts.
+    ///
+    /// Selects a random account from the full set of 8 official Jito tip
+    /// accounts. Random rotation distributes load and avoids hotspots.
+    ///
+    /// # Parameters
+    /// - `payer`: The fee-payer / source of the tip lamports.
+    /// - `tip_lamports`: Amount to tip in lamports.
     pub fn create_tip_instruction(
         payer: &Pubkey,
         tip_lamports: u64,
     ) -> solana_sdk::instruction::Instruction {
-        // Jito tip account (one of the 8 tip accounts)
-        let tip_account: Pubkey =
-            solana_sdk::pubkey!("96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5");
+        /// All 8 official Jito tip accounts.
+        /// See https://docs.jito.wtf/lowlatencytxnsend/#tip-accounts
+        const TIP_ACCOUNTS: [&str; 8] = [
+            "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
+            "HFqU5x63VTqvQss8hp11i4bPg2DU3cyGJEMa7njiVFJn",
+            "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY",
+            "ADaUMid9yfUytqMBgopwjb2DTLSLECiCpW5R8nFYasck",
+            "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh",
+            "ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt",
+            "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL",
+            "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT",
+        ];
+
+        // Use the low bits of the current timestamp as a cheap random index.
+        // This avoids pulling in a full RNG dependency for a non-security use.
+        let idx = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos() as usize)
+            % TIP_ACCOUNTS.len();
+
+        let tip_account: Pubkey = TIP_ACCOUNTS[idx].parse().expect("valid tip account pubkey");
         system_instruction::transfer(payer, &tip_account, tip_lamports)
     }
 }
@@ -497,5 +545,50 @@ mod tests {
         let cloned = info.clone();
         assert_eq!(cloned.bundle_id, info.bundle_id);
         assert_eq!(cloned.status, info.status);
+    }
+
+    #[test]
+    fn test_build_bundle_rejects_unsigned_transaction() {
+        let keypair = Keypair::new();
+        let to = Pubkey::new_unique();
+
+        let ix = system_instruction::transfer(&keypair.pubkey(), &to, 1000);
+        let msg = Message::new(&[ix], Some(&keypair.pubkey()));
+        // Deliberately left unsigned.
+        let tx = Transaction::new_unsigned(msg);
+
+        let result = JitoClient::build_bundle(&[tx]);
+        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains("unsigned"),
+            "error should mention unsigned: {err}"
+        );
+    }
+
+    #[test]
+    fn test_create_tip_instruction_destination_is_known_account() {
+        const TIP_ACCOUNTS: [&str; 8] = [
+            "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
+            "HFqU5x63VTqvQss8hp11i4bPg2DU3cyGJEMa7njiVFJn",
+            "Cw8CFyM9FkoMi7K7Crf6HNQqf4uEMzpKw6QNghXLvLkY",
+            "ADaUMid9yfUytqMBgopwjb2DTLSLECiCpW5R8nFYasck",
+            "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh",
+            "ADuUkR4vqLUMWXxW9gh6D6L8pMSawimctcNZ5pGwDcEt",
+            "DttWaMuVvTiduZRnguLF7jNxTgiMBZ1hyAumKUiL2KRL",
+            "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT",
+        ];
+        let known: Vec<Pubkey> = TIP_ACCOUNTS.iter().map(|s| s.parse().unwrap()).collect();
+
+        let payer = Pubkey::new_unique();
+        // Call multiple times to exercise rotation; all destinations must be known.
+        for _ in 0..20 {
+            let ix = JitoClient::create_tip_instruction(&payer, 1_000);
+            let destination = ix.accounts[1].pubkey;
+            assert!(
+                known.contains(&destination),
+                "tip destination {destination} is not a known Jito tip account"
+            );
+        }
     }
 }
