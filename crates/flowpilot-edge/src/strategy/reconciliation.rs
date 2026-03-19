@@ -110,14 +110,14 @@ impl EdgeStrategy {
             ));
             self.config.scanner_min_signal_score = new_edge.scanner_min_signal_score;
         }
-        if (self.config.min_liquidity_usd - new_edge.min_liquidity_usd).abs() > f64::EPSILON {
+        if self.config.min_liquidity_usd != new_edge.min_liquidity_usd {
             changes.push(format!(
                 "min_liquidity_usd: {} -> {}",
                 self.config.min_liquidity_usd, new_edge.min_liquidity_usd
             ));
             self.config.min_liquidity_usd = new_edge.min_liquidity_usd;
         }
-        if (self.config.min_volume_24h - new_edge.min_volume_24h).abs() > f64::EPSILON {
+        if self.config.min_volume_24h != new_edge.min_volume_24h {
             changes.push(format!(
                 "min_volume_24h: {} -> {}",
                 self.config.min_volume_24h, new_edge.min_volume_24h

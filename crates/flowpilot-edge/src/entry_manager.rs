@@ -1114,7 +1114,8 @@ impl EdgeStrategy {
                 continue;
             }
             // Skip pump.fun / new listing candidates with insufficient liquidity
-            if c.liquidity_usd < self.config.min_liquidity_usd
+            if Decimal::try_from(c.liquidity_usd).unwrap_or_default()
+                < self.config.min_liquidity_usd
                 && !matches!(
                     c.source,
                     SignalSource::CopyTrade { .. }

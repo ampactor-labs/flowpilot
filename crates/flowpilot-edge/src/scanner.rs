@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+use rust_decimal::Decimal;
 use serde::Deserialize;
 
 use crate::config::EdgeConfig;
@@ -700,12 +701,15 @@ impl TokenScanner for EdgeScanner {
                 .or_insert(candidate);
         }
 
-        // Pre-filter: liquidity and volume thresholds
+        // Pre-filter: liquidity and volume thresholds.
+        // EdgeCandidate stores raw API f64 values; convert to Decimal to compare
+        // against the financial config thresholds.
         let mut candidates: Vec<EdgeCandidate> = deduped
             .into_values()
             .filter(|c| {
-                c.liquidity_usd >= self.config.min_liquidity_usd
-                    && c.volume_24h >= self.config.min_volume_24h
+                let liq = Decimal::try_from(c.liquidity_usd).unwrap_or(Decimal::ZERO);
+                let vol = Decimal::try_from(c.volume_24h).unwrap_or(Decimal::ZERO);
+                liq >= self.config.min_liquidity_usd && vol >= self.config.min_volume_24h
             })
             .collect();
 
@@ -759,8 +763,8 @@ mod tests {
             min_exit_order_usd: rust_decimal_macros::dec!(5),
             min_signal_score: 0.3,
             scanner_min_signal_score: 0.70,
-            min_liquidity_usd: 10_000.0,
-            min_volume_24h: 5_000.0,
+            min_liquidity_usd: rust_decimal_macros::dec!(10_000),
+            min_volume_24h: rust_decimal_macros::dec!(5_000),
             min_price_change_1h: 2.0,
             max_risk_score: 30,
             trailing_stop_pct: rust_decimal_macros::dec!(15),

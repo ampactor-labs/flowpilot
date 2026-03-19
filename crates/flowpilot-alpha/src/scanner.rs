@@ -32,6 +32,7 @@
 
 use std::collections::HashMap;
 
+use rust_decimal::Decimal;
 use serde::Deserialize;
 
 use crate::config::AlphaConfig;
@@ -211,9 +212,12 @@ impl AlphaScanner {
                     .unwrap_or(0.0);
                 let liquidity = t.liquidity.unwrap_or(0.0);
 
-                // Pre-filter
-                if liquidity < self.config.min_liquidity_usd
-                    || volume_24h < self.config.min_volume_24h
+                // Pre-filter: convert API f64 values to Decimal for comparison against
+                // the USD threshold (financial config fields).
+                let liquidity_dec = Decimal::try_from(liquidity).unwrap_or(Decimal::ZERO);
+                let volume_dec = Decimal::try_from(volume_24h).unwrap_or(Decimal::ZERO);
+                if liquidity_dec < self.config.min_liquidity_usd
+                    || volume_dec < self.config.min_volume_24h
                 {
                     continue;
                 }
@@ -306,9 +310,12 @@ impl AlphaScanner {
                 let liquidity = pair.liquidity.as_ref().and_then(|l| l.usd).unwrap_or(0.0);
                 let volume_24h = pair.volume.as_ref().and_then(|v| v.h24).unwrap_or(0.0);
 
-                // Pre-filter
-                if liquidity < self.config.min_liquidity_usd
-                    || volume_24h < self.config.min_volume_24h
+                // Pre-filter: convert API f64 values to Decimal for comparison against
+                // the USD threshold (financial config fields).
+                let liquidity_dec = Decimal::try_from(liquidity).unwrap_or(Decimal::ZERO);
+                let volume_dec = Decimal::try_from(volume_24h).unwrap_or(Decimal::ZERO);
+                if liquidity_dec < self.config.min_liquidity_usd
+                    || volume_dec < self.config.min_volume_24h
                 {
                     continue;
                 }

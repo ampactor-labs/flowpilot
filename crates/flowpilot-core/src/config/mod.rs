@@ -24,6 +24,7 @@ pub use risk::RiskConfig;
 pub use solana::SolanaConfig;
 
 use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -724,10 +725,10 @@ pub struct AlphaConfig {
     pub seed_budget_usd: Decimal,
     /// Minimum liquidity in USD.
     #[serde(default = "default_alpha_min_liquidity")]
-    pub min_liquidity_usd: f64,
+    pub min_liquidity_usd: Decimal,
     /// Minimum 24h volume in USD.
     #[serde(default = "default_alpha_min_volume")]
-    pub min_volume_24h: f64,
+    pub min_volume_24h: Decimal,
     /// Minimum 1h price change (%).
     #[serde(default = "default_alpha_min_price_change")]
     pub min_price_change_1h: f64,
@@ -773,11 +774,11 @@ fn default_alpha_position_size() -> Decimal {
 fn default_alpha_seed_budget() -> Decimal {
     rust_decimal_macros::dec!(20.00)
 }
-fn default_alpha_min_liquidity() -> f64 {
-    10_000.0
+fn default_alpha_min_liquidity() -> Decimal {
+    dec!(10_000)
 }
-fn default_alpha_min_volume() -> f64 {
-    5_000.0
+fn default_alpha_min_volume() -> Decimal {
+    dec!(5_000)
 }
 fn default_alpha_min_price_change() -> f64 {
     2.0
