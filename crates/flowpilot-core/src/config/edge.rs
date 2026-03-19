@@ -423,6 +423,46 @@ pub struct EdgeConfig {
     /// Scanner candidates can only fill slots beyond this reservation (default: 3).
     #[serde(default = "default_tier1_reserved_slots")]
     pub tier1_reserved_slots: usize,
+
+    // ── Seconds-granularity stagnation (research: tokens show hand in <5 min) ──
+    /// Stagnation exit window in seconds. When set, overrides `stagnation_exit_after_mins`.
+    /// Research: pump tokens die or run within 5 minutes. Default: None (use mins field).
+    #[serde(default)]
+    pub stagnation_exit_secs: Option<u64>,
+
+    // ── Software take-profit sell percentages ──
+    /// Percentage of remaining tokens to sell at TP tier 1 (default: 40).
+    /// Must be large enough that sell_amount * tp1_price >= min_exit_order_usd.
+    #[serde(default = "default_tp_sell_pct_tier1")]
+    pub tp_sell_pct_tier1: u32,
+    /// Percentage of remaining tokens to sell at TP tier 2 (default: 30).
+    #[serde(default = "default_tp_sell_pct_tier2")]
+    pub tp_sell_pct_tier2: u32,
+    /// Percentage of remaining tokens to sell at TP tier 3 (default: 30).
+    #[serde(default = "default_tp_sell_pct_tier3")]
+    pub tp_sell_pct_tier3: u32,
+
+    // ── Volume-decay stagnation ──
+    /// Exit if 5-minute volume drops this % below volume at entry. 0 = disabled.
+    /// Research: "Volume decay is a better stagnation signal than price alone."
+    #[serde(default = "default_stagnation_volume_decay_pct")]
+    pub stagnation_volume_decay_pct: f64,
+
+    // ── Percentage-based scaling (auto-scales with bankroll) ──
+    /// Daily loss limit as percentage of effective budget. Overrides RiskConfig's
+    /// fixed `daily_loss_limit_usd` when set. At $50 budget with 20% = $10 limit.
+    #[serde(default)]
+    pub daily_loss_limit_pct: Option<Decimal>,
+    /// Scout buy amount as percentage of effective budget. Floor: $5 (Jupiter minimum).
+    /// When set, overrides fixed `scout_buy_usd`. At $50 budget with 10% = $5.
+    #[serde(default)]
+    pub scout_buy_pct: Option<f64>,
+
+    // ── Sniper detection ──
+    /// Maximum 5-minute price increase (%) for PumpFunGraduated tokens before
+    /// rejecting as sniper-inflated. Research: snipers drive 30-40% in first minutes.
+    #[serde(default = "default_max_sniper_markup_pct")]
+    pub max_sniper_markup_pct: f64,
 }
 
 impl EdgeConfig {
@@ -444,7 +484,9 @@ impl EdgeConfig {
         let target = if self.target_position_usd > Decimal::ZERO {
             self.target_position_usd
         } else if budget_usd < dec!(100) {
-            self.min_position_usd
+            // D4 fix: ensure fee-viable positions. At $50: $45/$10 = 4 positions
+            // at $11.25 (fee drag 13%) vs 7 × $6.43 (fee drag 23%) with min_position_usd.
+            self.min_position_usd.max(dec!(10))
         } else if budget_usd < dec!(500) {
             dec!(10)
         } else if budget_usd < dec!(2000) {
@@ -473,6 +515,38 @@ impl EdgeConfig {
         let slots = raw_slots.clamp(self.min_positions, self.max_positions_cap);
 
         (target, slots)
+    }
+
+    /// Stagnation exit window in seconds.
+    ///
+    /// Returns `stagnation_exit_secs` if set, otherwise converts
+    /// `stagnation_exit_after_mins` to seconds for backward compatibility.
+    pub fn effective_stagnation_secs(&self) -> u64 {
+        self.stagnation_exit_secs
+            .unwrap_or(self.stagnation_exit_after_mins * 60)
+    }
+
+    /// Budget-proportional daily loss limit.
+    ///
+    /// Returns `Some(budget * pct / 100)` when `daily_loss_limit_pct` is set,
+    /// `None` otherwise (caller should use RiskConfig's fixed value).
+    pub fn effective_daily_loss_limit(&self, budget: Decimal) -> Option<Decimal> {
+        self.daily_loss_limit_pct
+            .map(|pct| budget * pct / dec!(100))
+    }
+
+    /// Budget-proportional scout buy amount.
+    ///
+    /// When `scout_buy_pct` is set: `max($5, budget * pct / 100)`.
+    /// Otherwise: `scout_buy_usd` (fixed value from config).
+    /// Floor is $5 — Jupiter Ultra minimum swap size.
+    pub fn effective_scout_buy_usd(&self, budget: Decimal) -> Decimal {
+        if let Some(pct) = self.scout_buy_pct {
+            let proportional = budget * Decimal::try_from(pct).unwrap_or(dec!(10)) / dec!(100);
+            proportional.max(dec!(5))
+        } else {
+            self.scout_buy_usd
+        }
     }
 }
 
@@ -735,4 +809,19 @@ fn default_scanner_max_age_hours() -> f64 {
 }
 fn default_tier1_reserved_slots() -> usize {
     3
+}
+fn default_tp_sell_pct_tier1() -> u32 {
+    40
+}
+fn default_tp_sell_pct_tier2() -> u32 {
+    30
+}
+fn default_tp_sell_pct_tier3() -> u32 {
+    30
+}
+fn default_stagnation_volume_decay_pct() -> f64 {
+    50.0
+}
+fn default_max_sniper_markup_pct() -> f64 {
+    40.0
 }

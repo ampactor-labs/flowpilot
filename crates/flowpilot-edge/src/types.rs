@@ -303,6 +303,18 @@ pub struct Position {
     /// Whether tokens are stranded on-chain after failed sell attempts.
     #[serde(default)]
     pub stranded_tokens: bool,
+    /// Which software TP tiers have fired (1, 2, 3). Empty = none fired.
+    /// Used by software TP execution in fast_tick to track partial exits.
+    #[serde(default)]
+    pub tp_tiers_fired: Vec<u8>,
+    /// 5-minute trading volume (USD) at position entry time.
+    /// Used by volume-decay stagnation to detect liquidity drying up.
+    #[serde(default)]
+    pub volume_at_entry: Option<f64>,
+    /// Latest 5-minute trading volume (USD), updated each fast_tick.
+    /// Compared against `volume_at_entry` for decay detection.
+    #[serde(default)]
+    pub recent_volume_5m: Option<f64>,
 }
 
 /// Record of a partial exit (one tier filled).
@@ -910,6 +922,9 @@ mod tests {
             source_tag: None,
             signal_score: None,
             stranded_tokens: false,
+            tp_tiers_fired: Vec::new(),
+            volume_at_entry: None,
+            recent_volume_5m: None,
         }
     }
 

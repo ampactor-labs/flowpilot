@@ -724,6 +724,9 @@ mod tests {
             source_tag: None,
             signal_score: None,
             stranded_tokens: false,
+            tp_tiers_fired: Vec::new(),
+            volume_at_entry: None,
+            recent_volume_5m: None,
         };
 
         let orders = mgr.place_graduated_exits(&position).await.unwrap();

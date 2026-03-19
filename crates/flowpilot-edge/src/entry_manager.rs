@@ -575,6 +575,9 @@ impl EdgeStrategy {
                 source_tag: Some(format!("{:?}", candidate.source)),
                 signal_score: Some(candidate.signal_score),
                 stranded_tokens: false,
+                tp_tiers_fired: Vec::new(),
+                volume_at_entry: None,
+                recent_volume_5m: None,
             };
 
             match exit_mode {
@@ -2227,6 +2230,9 @@ impl EdgeStrategy {
                 source_tag: Some(format!("{:?}", source)),
                 signal_score: None,
                 stranded_tokens: false,
+                tp_tiers_fired: Vec::new(),
+                volume_at_entry: None,
+                recent_volume_5m: None,
             };
 
             match exit_mode {

@@ -87,6 +87,14 @@ impl EdgePositionManager {
         self.config.adaptive_drawdown_scaling = new_config.adaptive_drawdown_scaling;
         self.config.kelly_enabled = new_config.kelly_enabled;
         self.config.kelly_min_trades = new_config.kelly_min_trades;
+        self.config.stagnation_exit_secs = new_config.stagnation_exit_secs;
+        self.config.tp_sell_pct_tier1 = new_config.tp_sell_pct_tier1;
+        self.config.tp_sell_pct_tier2 = new_config.tp_sell_pct_tier2;
+        self.config.tp_sell_pct_tier3 = new_config.tp_sell_pct_tier3;
+        self.config.stagnation_volume_decay_pct = new_config.stagnation_volume_decay_pct;
+        self.config.daily_loss_limit_pct = new_config.daily_loss_limit_pct;
+        self.config.scout_buy_pct = new_config.scout_buy_pct;
+        self.config.max_sniper_markup_pct = new_config.max_sniper_markup_pct;
     }
 
     /// Reconcile budget from actual wallet balance. Sets wallet_budget as ground truth.
@@ -233,6 +241,9 @@ impl EdgePositionManager {
             source_tag: entry.source_tag,
             signal_score: entry.signal_score,
             stranded_tokens: false,
+            tp_tiers_fired: Vec::new(),
+            volume_at_entry: None,
+            recent_volume_5m: None,
         };
         self.positions.push(position.clone());
         position
@@ -1872,6 +1883,9 @@ mod tests {
             source_tag: None,
             signal_score: None,
             stranded_tokens: false,
+            tp_tiers_fired: Vec::new(),
+            volume_at_entry: None,
+            recent_volume_5m: None,
         };
         // Add a NeedsExitPlacement position
         let needs_exit_pos = Position {
@@ -1896,6 +1910,9 @@ mod tests {
             source_tag: None,
             signal_score: None,
             stranded_tokens: false,
+            tp_tiers_fired: Vec::new(),
+            volume_at_entry: None,
+            recent_volume_5m: None,
         };
         mgr.positions.push(open_pos);
         mgr.positions.push(needs_exit_pos);
