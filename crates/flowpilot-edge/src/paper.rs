@@ -12,17 +12,48 @@ use rust_decimal_macros::dec;
 use serde::Deserialize;
 use tracing::debug;
 
-/// Simulated gas cost per trade (~0.005 SOL at ~$80/SOL).
-const PAPER_GAS_COST_USD: Decimal = dec!(0.40);
-
-/// Fixed paper slippage factor (2% worse effective price).
-const PAPER_SLIPPAGE_FACTOR: Decimal = dec!(0.98);
-
 use crate::config::EdgeConfig;
 use crate::types::{
     ExitTier, OrderSide, Position, SwapExecutor, SwapOrder, SwapResult, TriggerManager,
     TriggerOrder, TriggerOrderStatus, USDC_MINT,
 };
+
+/// Fee model derived from [`EdgeConfig`] at construction time.
+///
+/// Captures fee/slippage parameters so paper mode matches live economics.
+/// Decoupled from full config — only fee-relevant fields extracted.
+pub struct PaperFeeModel {
+    /// Cost per swap in USD (`est_round_trip_fee_usd / 2`).
+    pub per_swap_fee_usd: Decimal,
+    /// Buy slippage factor (`1.0 - slippage_entry_bps / 10000`).
+    pub buy_slippage: Decimal,
+    /// Sell slippage factor (`1.0 - slippage_exit_bps / 10000`).
+    pub sell_slippage: Decimal,
+    /// Emergency sell slippage (`1.0 - slippage_emergency_bps / 10000`).
+    pub emergency_slippage: Decimal,
+    /// The raw emergency bps value, for detecting emergency orders.
+    pub emergency_slippage_bps: u16,
+    /// Minimum position size in USD.
+    pub min_position_usd: Decimal,
+    /// Minimum exit order in USD.
+    pub min_exit_order_usd: Decimal,
+}
+
+impl PaperFeeModel {
+    /// Build fee model from edge config.
+    pub fn from_edge_config(config: &EdgeConfig) -> Self {
+        Self {
+            per_swap_fee_usd: config.est_round_trip_fee_usd / dec!(2),
+            buy_slippage: Decimal::ONE - Decimal::from(config.slippage_entry_bps) / dec!(10000),
+            sell_slippage: Decimal::ONE - Decimal::from(config.slippage_exit_bps) / dec!(10000),
+            emergency_slippage: Decimal::ONE
+                - Decimal::from(config.slippage_emergency_bps) / dec!(10000),
+            emergency_slippage_bps: config.slippage_emergency_bps,
+            min_position_usd: config.min_position_usd,
+            min_exit_order_usd: config.min_exit_order_usd,
+        }
+    }
+}
 
 /// Jupiter Price API v3 entry.
 #[derive(Debug, Deserialize)]
@@ -32,8 +63,12 @@ struct PriceEntry {
 }
 
 /// Paper trading swap executor using real Jupiter prices.
+///
+/// Uses [`PaperFeeModel`] for config-driven gas, slippage, and minimum enforcement
+/// so paper results match live fee economics.
 pub struct PaperExecutor {
     config: EdgeConfig,
+    fees: PaperFeeModel,
     http: reqwest::Client,
     balance_usdc: Mutex<Decimal>,
 }
@@ -42,8 +77,10 @@ impl PaperExecutor {
     /// Create a new paper executor with initial USDC balance from config.
     pub fn new(config: EdgeConfig) -> Self {
         let balance = config.seed_budget_usd;
+        let fees = PaperFeeModel::from_edge_config(&config);
         Self {
             config,
+            fees,
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
                 .build()
@@ -106,11 +143,19 @@ impl SwapExecutor for PaperExecutor {
             // in_amount is USDC lamports (6 decimals). Convert to USD.
             let in_usd = in_amount_dec / Decimal::new(1_000_000, 0);
 
-            // Deduct gas cost from effective input before calculating tokens.
-            let effective_in_usd = (in_usd - PAPER_GAS_COST_USD).max(Decimal::ZERO);
-            // Apply 2% paper slippage to token output.
+            // Deduct per-swap gas fee from effective input.
+            let effective_in_usd = (in_usd - self.fees.per_swap_fee_usd).max(Decimal::ZERO);
+            // Reject buys below minimum position size after fees.
+            if effective_in_usd < self.fees.min_position_usd {
+                return Err(anyhow::anyhow!(
+                    "paper: buy below minimum after fees (${:.2} < ${})",
+                    effective_in_usd,
+                    self.fees.min_position_usd
+                ));
+            }
+            // Apply config-driven entry slippage to token output.
             let tokens_received =
-                effective_in_usd / Decimal::try_from(output_price)? * PAPER_SLIPPAGE_FACTOR;
+                effective_in_usd / Decimal::try_from(output_price)? * self.fees.buy_slippage;
 
             let mut balance = self.balance_usdc.lock().unwrap_or_else(|e| e.into_inner());
             if *balance < in_usd {
@@ -144,15 +189,21 @@ impl SwapExecutor for PaperExecutor {
             // if provided, otherwise fall back to 9 for standard SPL tokens.
             let input_token_decimals: u32 = order.input_decimals.map(|d| d as u32).unwrap_or(9);
             let token_amount = in_amount_dec / Decimal::from(10u64.pow(input_token_decimals));
-            // Apply 2% paper slippage then deduct gas from USDC output.
+            // Select slippage: emergency if order carries emergency bps, else normal exit.
+            let slippage = if order.slippage_bps == Some(self.fees.emergency_slippage_bps) {
+                self.fees.emergency_slippage
+            } else {
+                self.fees.sell_slippage
+            };
             let base_usd = token_amount * Decimal::try_from(input_price)?;
             let usd_received =
-                (base_usd * PAPER_SLIPPAGE_FACTOR - PAPER_GAS_COST_USD).max(Decimal::ZERO);
+                (base_usd * slippage - self.fees.per_swap_fee_usd).max(Decimal::ZERO);
 
-            // Simulate Jupiter's $5 minimum order size.
-            if usd_received < dec!(5) {
+            // Enforce minimum exit order size (matches Jupiter Ultra minimum).
+            if usd_received < self.fees.min_exit_order_usd {
                 return Err(anyhow::anyhow!(
-                    "paper: sell order below $5 minimum (${})",
+                    "paper: sell order below ${} minimum (${})",
+                    self.fees.min_exit_order_usd,
                     usd_received
                 ));
             }
@@ -454,7 +505,7 @@ mod tests {
             max_position_liquidity_pct: 2.0,
             target_position_usd: Decimal::ZERO,
             min_positions: 2,
-            max_positions_cap: 20,
+            max_positions_cap: 8,
             min_exit_order_usd: dec!(5.00),
             min_signal_score: 0.3,
             scanner_min_signal_score: 0.70,
@@ -468,16 +519,16 @@ mod tests {
             take_profit_tier2_pct: dec!(80.0),
             take_profit_tier3_pct: dec!(200.0),
             pump_take_profit_tier1_pct: dec!(50),
-            pump_take_profit_tier2_pct: dec!(150),
-            pump_take_profit_tier3_pct: dec!(400),
+            pump_take_profit_tier2_pct: dec!(250),
+            pump_take_profit_tier3_pct: dec!(700),
             tp_fee_buffer_pct: dec!(3),
             max_position_age_hours: 48,
             hard_stop_loss_pct: dec!(20.0),
             daily_summary_hour_utc: 0,
             circuit_breaker_pct: dec!(20.0),
-            slippage_entry_bps: 100,
-            slippage_exit_bps: 200,
-            slippage_emergency_bps: 500,
+            slippage_entry_bps: 300,
+            slippage_exit_bps: 500,
+            slippage_emergency_bps: 800,
             trigger_slippage_bps: 200,
             trigger_order_expiry_hours: 24,
             shield_block_severity: "warn".to_string(),
@@ -504,8 +555,8 @@ mod tests {
             holder_intel_enabled: true,
             max_creator_deploys_24h: 5,
             max_top1_holder_pct: 30.0,
-            stagnation_exit_after_mins: 120,
-            stagnation_exit_threshold_pct: rust_decimal_macros::dec!(5.0),
+            stagnation_exit_after_mins: 5,
+            stagnation_exit_threshold_pct: rust_decimal_macros::dec!(10.0),
             deploy_reserve_pct: rust_decimal_macros::dec!(10),
             max_entries_per_scan: 2,
             loss_cooldown_secs: 120,
@@ -535,7 +586,7 @@ mod tests {
             kelly_enabled: false,
             kelly_min_trades: 10,
             adaptive_wallets: false,
-            adaptive_wallet_min_entries: 3,
+            adaptive_wallet_min_entries: 4,
             adaptive_source_weights: false,
             adaptive_source_min_trades: 20,
             scout_pre_screen: true,
@@ -549,7 +600,7 @@ mod tests {
             tier1_reserved_slots: 3,
             quick_profit_pct: dec!(15.0),
             quick_profit_min_age_secs: 120,
-            scout_stagnation_secs: 180,
+            scout_stagnation_secs: 60,
             helius_ws_enabled: false,
             stagnation_exit_secs: None,
             tp_sell_pct_tier1: 40,
@@ -570,34 +621,55 @@ mod tests {
         PaperTriggerManager::new(make_config(dec!(100.0)))
     }
 
+    /// Build a fee model from the test config for assertion helpers.
+    fn test_fee_model() -> super::PaperFeeModel {
+        super::PaperFeeModel::from_edge_config(&make_config(dec!(100.0)))
+    }
+
     /// Compute the expected tokens-received for a paper buy without a network call.
     /// Mirrors the math in PaperExecutor::execute_swap for the buy branch.
-    /// Gas cost is deducted from input USD, then 2% slippage applied to output.
+    /// Per-swap fee deducted from input USD, then config entry slippage applied.
     fn expected_buy_tokens(in_usd: Decimal, price: f64) -> Decimal {
-        let effective_in = (in_usd - dec!(0.40)).max(Decimal::ZERO);
-        effective_in / Decimal::try_from(price).unwrap() * dec!(0.98)
+        let fees = test_fee_model();
+        let effective_in = (in_usd - fees.per_swap_fee_usd).max(Decimal::ZERO);
+        effective_in / Decimal::try_from(price).unwrap() * fees.buy_slippage
     }
 
     /// Compute expected USD received for a paper sell without a network call.
-    /// 2% slippage applied to base USD, then gas cost deducted.
+    /// Config exit slippage applied to base USD, then per-swap fee deducted.
     fn expected_sell_usd(token_amount_raw: u64, price: f64) -> Decimal {
+        let fees = test_fee_model();
         let tokens = Decimal::from(token_amount_raw) / Decimal::new(1_000_000_000, 0);
         let base_usd = tokens * Decimal::try_from(price).unwrap();
-        (base_usd * dec!(0.98) - dec!(0.40)).max(Decimal::ZERO)
+        (base_usd * fees.sell_slippage - fees.per_swap_fee_usd).max(Decimal::ZERO)
+    }
+
+    /// Compute expected USD received for an emergency sell (e.g. hard stop, stagnation).
+    fn expected_emergency_sell_usd(token_amount_raw: u64, price: f64) -> Decimal {
+        let fees = test_fee_model();
+        let tokens = Decimal::from(token_amount_raw) / Decimal::new(1_000_000_000, 0);
+        let base_usd = tokens * Decimal::try_from(price).unwrap();
+        (base_usd * fees.emergency_slippage - fees.per_swap_fee_usd).max(Decimal::ZERO)
     }
 
     // ─── Slippage math tests (without network, testing formula directly) ───
 
     #[test]
     fn buy_swap_applies_gas_and_slippage() {
+        // Config: $1.50 round-trip → $0.75/swap fee, 300 bps (3%) entry slippage
+        // Calibrated for SOL @ ~$91, 0.005 SOL/trade ≈ $0.46 gas + Jupiter Ultra 5-10 bps
         // Simulate a buy: 100 USDC @ $2.00/token
-        // Expected: effective_in = 100 - 0.40 = 99.60, tokens = 99.60/2.0 * 0.98 = 48.804
+        // Expected: effective_in = 100 - 0.75 = 99.25, tokens = 99.25/2.0 * 0.97 = 48.13625
+        let fees = test_fee_model();
+        assert_eq!(fees.per_swap_fee_usd, dec!(0.75));
+        assert_eq!(fees.buy_slippage, dec!(0.97));
+
         let in_usd = dec!(100.0);
         let price = 2.0_f64;
         let tokens = expected_buy_tokens(in_usd, price);
 
-        let effective_in = dec!(100.0) - dec!(0.40);
-        let expected = effective_in / Decimal::try_from(2.0_f64).unwrap() * dec!(0.98);
+        let effective_in = dec!(100.0) - dec!(0.75);
+        let expected = effective_in / Decimal::try_from(2.0_f64).unwrap() * dec!(0.97);
         assert_eq!(tokens, expected);
         // Must be well below ideal 50 tokens (gas + slippage)
         assert!(
@@ -608,16 +680,20 @@ mod tests {
 
     #[test]
     fn sell_swap_applies_slippage_and_gas() {
+        // Config: $0.75/swap fee, 500 bps (5%) exit slippage
         // Sell 1_000_000_000 lamports (= 1 token) @ $10.00/token
-        // Use $10 so output exceeds $5 minimum after slippage + gas.
-        // Expected: base=10.00, slipped=10*0.98=9.80, after gas=9.80-0.40=9.40
+        // Expected: base=10.00, slipped=10*0.95=9.50, after gas=9.50-0.75=8.75
+        let fees = test_fee_model();
+        assert_eq!(fees.sell_slippage, dec!(0.95));
+
         let raw_amount: u64 = 1_000_000_000;
         let price = 10.0_f64;
         let usd = expected_sell_usd(raw_amount, price);
 
         let base = Decimal::try_from(10.0_f64).unwrap();
-        let expected = base * dec!(0.98) - dec!(0.40);
+        let expected = base * dec!(0.95) - dec!(0.75);
         assert_eq!(usd, expected);
+        assert_eq!(usd, dec!(8.75));
         assert!(
             usd < dec!(10.0),
             "slippage + gas should reduce USD received below ideal"
@@ -625,10 +701,15 @@ mod tests {
     }
 
     #[test]
-    fn sell_below_5_usd_minimum_errors() {
-        // Sell 1 token @ $3.00 → base=$3.00, slipped=$2.94, after gas=$2.54 → below $5
+    fn sell_below_minimum_errors() {
+        // Sell 1 token @ $3.00 → base=$3.00, slipped=3*0.95=$2.85, after gas=2.85-0.75=$2.10
         let usd = expected_sell_usd(1_000_000_000, 3.0);
-        assert!(usd < dec!(5.0), "small sells should be below $5 minimum");
+        assert_eq!(usd, dec!(2.10));
+        let fees = test_fee_model();
+        assert!(
+            usd < fees.min_exit_order_usd,
+            "small sells should be below min_exit_order_usd"
+        );
     }
 
     #[test]
@@ -650,6 +731,92 @@ mod tests {
             would_fail,
             "spending $100 with only $50 balance should fail"
         );
+    }
+
+    #[test]
+    fn emergency_sell_uses_wider_slippage() {
+        // Config: 800 bps (8%) emergency slippage vs 500 bps (5%) normal exit
+        let fees = test_fee_model();
+        assert_eq!(fees.emergency_slippage, dec!(0.92));
+
+        // Sell 1 token @ $10: base=$10, slipped=10*0.92=$9.20, after gas=9.20-0.75=$8.45
+        let usd = expected_emergency_sell_usd(1_000_000_000, 10.0);
+        assert_eq!(usd, dec!(8.45));
+
+        // Normal sell at same price gets $8.40 — emergency gets less
+        let normal_usd = expected_sell_usd(1_000_000_000, 10.0);
+        assert!(
+            usd < normal_usd,
+            "emergency slippage should yield less than normal"
+        );
+    }
+
+    #[test]
+    fn round_trip_fee_drag_matches_reality() {
+        // Calibrated for SOL @ ~$91 (March 2026): $1.50 round-trip, $0.75/swap.
+        // Fee drag = gas ($0.75/swap x 2) + entry slippage (3%) + exit slippage (5%),
+        // compounding multiplicatively.
+        let fees = test_fee_model();
+        assert_eq!(fees.per_swap_fee_usd, dec!(0.75));
+
+        // $10 position round-trip
+        let in_usd = dec!(10.0);
+        let effective_in = in_usd - fees.per_swap_fee_usd; // 10 - 0.75 = 9.25
+        let tokens = effective_in * fees.buy_slippage; // 9.25 * 0.97 = 8.9725
+        assert_eq!(effective_in, dec!(9.25));
+
+        let sell_usd = (tokens * fees.sell_slippage - fees.per_swap_fee_usd).max(Decimal::ZERO);
+        let fee_drag_pct = (Decimal::ONE - sell_usd / in_usd) * dec!(100);
+        // At $10: ~22% drag — marginal, need high win rate
+        assert!(
+            fee_drag_pct > dec!(18) && fee_drag_pct < dec!(26),
+            "round-trip fee drag at $10 should be ~22%, got {:.1}%",
+            fee_drag_pct
+        );
+
+        // $50 position round-trip — drag drops as fixed gas becomes smaller fraction
+        let in_50 = dec!(50.0);
+        let eff_50 = in_50 - fees.per_swap_fee_usd;
+        let tokens_50 = eff_50 * fees.buy_slippage;
+        let sell_50 = (tokens_50 * fees.sell_slippage - fees.per_swap_fee_usd).max(Decimal::ZERO);
+        let drag_50 = (Decimal::ONE - sell_50 / in_50) * dec!(100);
+        // At $50: ~10% drag — comfortable
+        assert!(
+            drag_50 > dec!(7) && drag_50 < dec!(13),
+            "$50 round-trip drag should be ~10%, got {:.1}%",
+            drag_50
+        );
+    }
+
+    #[test]
+    fn buy_below_minimum_after_fees_rejected() {
+        // A $5 buy with $0.75 fee leaves $4.25 effective — below $5 min_position_usd
+        let fees = test_fee_model();
+        let effective = dec!(5.0) - fees.per_swap_fee_usd;
+        assert!(
+            effective < fees.min_position_usd,
+            "$5 buy after $1.10 fee = ${} should be below min_position_usd ${}",
+            effective,
+            fees.min_position_usd
+        );
+    }
+
+    #[test]
+    fn fee_model_values_match_config() {
+        let config = make_config(dec!(100.0));
+        let fees = super::PaperFeeModel::from_edge_config(&config);
+
+        // per_swap_fee = est_round_trip_fee_usd / 2 = 1.50 / 2 = 0.75
+        assert_eq!(fees.per_swap_fee_usd, dec!(0.75));
+        // buy_slippage = 1 - 300/10000 = 0.97
+        assert_eq!(fees.buy_slippage, dec!(0.97));
+        // sell_slippage = 1 - 500/10000 = 0.95
+        assert_eq!(fees.sell_slippage, dec!(0.95));
+        // emergency_slippage = 1 - 800/10000 = 0.92
+        assert_eq!(fees.emergency_slippage, dec!(0.92));
+        assert_eq!(fees.emergency_slippage_bps, 800);
+        assert_eq!(fees.min_position_usd, dec!(5.00));
+        assert_eq!(fees.min_exit_order_usd, dec!(5.00));
     }
 
     // ─── PaperTriggerManager tests ───

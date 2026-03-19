@@ -1159,7 +1159,7 @@ mod tests {
             max_position_liquidity_pct: 2.0,
             target_position_usd: Decimal::ZERO,
             min_positions: 2,
-            max_positions_cap: 20,
+            max_positions_cap: 8,
             min_exit_order_usd: dec!(5.00),
             min_signal_score: 0.3,
             scanner_min_signal_score: 0.70,
@@ -1173,16 +1173,16 @@ mod tests {
             take_profit_tier2_pct: dec!(80.0),
             take_profit_tier3_pct: dec!(200.0),
             pump_take_profit_tier1_pct: dec!(50),
-            pump_take_profit_tier2_pct: dec!(150),
-            pump_take_profit_tier3_pct: dec!(400),
+            pump_take_profit_tier2_pct: dec!(250),
+            pump_take_profit_tier3_pct: dec!(700),
             tp_fee_buffer_pct: dec!(3),
             max_position_age_hours: 48,
             hard_stop_loss_pct: dec!(20.0),
             daily_summary_hour_utc: 0,
             circuit_breaker_pct: dec!(20.0),
-            slippage_entry_bps: 100,
-            slippage_exit_bps: 200,
-            slippage_emergency_bps: 500,
+            slippage_entry_bps: 300,
+            slippage_exit_bps: 500,
+            slippage_emergency_bps: 800,
             trigger_slippage_bps: 200,
             trigger_order_expiry_hours: 24,
             shield_block_severity: "warn".to_string(),
@@ -1206,8 +1206,8 @@ mod tests {
             holder_intel_enabled: true,
             max_creator_deploys_24h: 5,
             max_top1_holder_pct: 30.0,
-            stagnation_exit_after_mins: 120,
-            stagnation_exit_threshold_pct: dec!(5.0),
+            stagnation_exit_after_mins: 5,
+            stagnation_exit_threshold_pct: dec!(10.0),
             deploy_reserve_pct: dec!(10),
             max_entries_per_scan: 2,
             loss_cooldown_secs: 120,
@@ -1237,7 +1237,7 @@ mod tests {
             kelly_enabled: false,
             kelly_min_trades: 10,
             adaptive_wallets: false,
-            adaptive_wallet_min_entries: 3,
+            adaptive_wallet_min_entries: 4,
             adaptive_source_weights: false,
             adaptive_source_min_trades: 20,
             scout_pre_screen: true,
@@ -1251,7 +1251,7 @@ mod tests {
             tier1_reserved_slots: 3,
             quick_profit_pct: dec!(15.0),
             quick_profit_min_age_secs: 120,
-            scout_stagnation_secs: 180,
+            scout_stagnation_secs: 60,
             helius_ws_enabled: false,
             stagnation_exit_secs: None,
             tp_sell_pct_tier1: 40,
@@ -1526,11 +1526,12 @@ mod tests {
         let mgr = EdgePositionManager::new(make_config(4, &tmp));
 
         // Auto-scale mode (target_position_usd=0): $100 budget, <$100 tier → target=$10,
-        // deployable=$90, 9 slots. $100/9 ≈ $11.11 base, score 0.65 → conviction 1.0x
+        // deployable=$90, 9 raw slots clamped to max_positions_cap=8.
+        // $100/8 = $12.50 base, score 0.65 → conviction 1.0x
         let size = mgr.calculate_position_size(dec!(100.00), None, 0.65);
         assert!(
-            size > dec!(11) && size < dec!(12),
-            "expected ~$11.11, got {}",
+            size > dec!(12) && size < dec!(13),
+            "expected ~$12.50, got {}",
             size
         );
     }

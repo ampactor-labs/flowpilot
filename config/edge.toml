@@ -1,0 +1,162 @@
+# Edge trading strategy configuration
+# Calibrated March 2026, SOL ~$91
+# See crates/flowpilot-core/src/config/edge.rs for field docs
+
+mode = "paper"
+
+[solana]
+rpc_url = "${HELIUS_RPC_URL}"
+ws_url = "${HELIUS_WS_URL}"
+keypair_path = "${SOLANA_KEYPAIR_PATH}"
+commitment = "confirmed"
+
+[edge]
+enabled = true
+# paper_mode is set from top-level `mode`, not here
+
+# ── Scanning ──
+scan_interval_secs = 300
+fast_tick_secs = 2
+telegram_summary_interval_ticks = 150
+max_positions = 4
+
+# ── Budget ──
+seed_budget_usd = "50.00"
+compound_profits = true
+deploy_reserve_pct = "10"
+max_entries_per_scan = 2
+loss_cooldown_secs = 120
+
+# ── Position sizing ──
+min_position_usd = "6.00"          # $5 Jupiter min / 0.85 hard stop clearance
+max_position_usd = "500.00"
+max_position_liquidity_pct = 2.0
+target_position_usd = "0"          # 0 = adaptive sizing (Kelly × conviction × drawdown)
+min_positions = 2
+max_positions_cap = 8              # growth path: $50→4 slots, $100→6-8 slots
+min_exit_order_usd = "5.00"        # matches Jupiter Ultra minimum
+
+# ── Signal quality ──
+min_signal_score = 0.3
+scanner_min_signal_score = 0.70
+min_liquidity_usd = "10000"
+min_volume_24h = "5000"
+min_price_change_1h = 2.0
+max_risk_score = 30
+
+# ── Exit strategy ──
+trailing_stop_pct = "15.0"
+pumpfun_trailing_stop_pct = "20.0"
+take_profit_tier1_pct = "30.0"
+take_profit_tier2_pct = "80.0"
+take_profit_tier3_pct = "200.0"
+pump_take_profit_tier1_pct = "50"
+pump_take_profit_tier2_pct = "250"
+pump_take_profit_tier3_pct = "700"
+tp_fee_buffer_pct = "3"
+tp_sell_pct_tier1 = 40              # $10×1.5x×40%=$6 clears $5 Jupiter min
+tp_sell_pct_tier2 = 30
+tp_sell_pct_tier3 = 30
+max_position_age_hours = 48
+hard_stop_loss_pct = "20.0"
+quick_profit_pct = "15.0"
+quick_profit_min_age_secs = 120
+
+# ── Risk ──
+circuit_breaker_pct = "20.0"       # aligns with drawdown_scale_factor 0.0x tier
+daily_loss_limit_pct = 20           # scales: $50→$10, $500→$100
+
+# ── Slippage (bps) — calibrated for thin memecoin books ──
+slippage_entry_bps = 300            # 3% entry
+slippage_exit_bps = 500             # 5% exit — must fill
+slippage_emergency_bps = 800        # 8% hard stop / dump protection
+trigger_slippage_bps = 200
+trigger_order_expiry_hours = 24
+
+# ── Fee economics (SOL ~$91, March 2026) ──
+est_sol_per_trade = "0.005"
+est_round_trip_fee_usd = "1.50"    # recalibrate when SOL moves >30%
+
+# ── Stagnation ──
+stagnation_exit_after_mins = 5      # research: tokens show hand in <5min
+stagnation_exit_threshold_pct = "10.0"
+scout_stagnation_secs = 60          # 1min — initial spike is immediate or absent
+stagnation_volume_decay_pct = 50.0
+
+# ── Safety ──
+shield_block_severity = "warn"
+min_token_age_hours = 1.0
+min_sol_reserve = "0.01"
+scout_pre_screen = true
+scout_buy_usd = "5.00"
+# scout_buy_pct = 10               # uncomment for % of budget scout sizing
+
+# ── Adaptive feedback ──
+adaptive_drawdown_scaling = true
+kelly_enabled = false
+kelly_min_trades = 10
+adaptive_wallets = false
+adaptive_wallet_min_entries = 4
+adaptive_source_weights = false
+adaptive_source_min_trades = 20
+
+# ── On-chain intelligence ──
+dev_intel_enabled = true
+holder_intel_enabled = true
+max_creator_deploys_24h = 5
+max_top1_holder_pct = 30.0
+dump_detect_enabled = true
+dump_sell_threshold_pct = 5.0
+dump_pattern_window_secs = 60
+max_bundler_pct = 30.0
+max_sniper_markup_pct = 40.0
+
+# ── Copy trading ──
+copy_trade_enabled = false
+copy_wallets = []
+copy_fixed_amount_usd = "10.0"
+copy_trade_poll_interval_secs = 60
+copy_trade_max_wallets_per_cycle = 5
+smart_money_confirmation_multiplier = 1.5
+smart_money_cache_ttl_secs = 600
+
+# ── Wallet discovery ──
+wallet_discovery_enabled = false
+wallet_discovery_top_n = 10
+wallet_discovery_refresh_hours = 4
+wallet_discovery_timeframe = 7
+wallet_min_win_rate = 0.50
+
+# ── Gas ──
+gas_topup_enabled = false
+gas_topup_runway_trades = 5
+
+# ── Jito ──
+jito_enabled = false
+jito_tip_lamports = 100000
+jito_max_retries = 3
+
+# ── Bonding curve (disabled) ──
+curve_trading_enabled = false
+
+# ── Wave analysis (experimental) ──
+wave_analysis_enabled = false
+wave_observation_secs = 5
+wave_min_kol_pct = 15.0
+wave_max_sniper_pct = 60.0
+
+# ── Scanner tuning ──
+scanner_micro_mode = false
+scanner_max_mcap_usd = 500000.0
+scanner_max_age_hours = 2.0
+tier1_reserved_slots = 3
+
+# ── Helius ──
+helius_ws_enabled = false
+
+# ── APIs (set in .env) ──
+# jupiter_api_key = "${JUP_API_KEY}"
+# helius_api_key = "${HELIUS_API_KEY}"
+# solana_tracker_api_key = "${SOLANA_TRACKER_API_KEY}"
+
+data_dir = "data/edge"

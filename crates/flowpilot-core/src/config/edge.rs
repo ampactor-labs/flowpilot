@@ -269,7 +269,7 @@ pub struct EdgeConfig {
 
     // ── Fee economics ──
     /// Estimated round-trip fee in USD (entry + exit swaps). Entries where
-    /// fees exceed 40% of position size are skipped. Default: $0.90.
+    /// fees exceed 40% of position size are skipped. Default: $1.50.
     #[serde(default = "default_edge_est_round_trip_fee")]
     pub est_round_trip_fee_usd: Decimal,
 
@@ -602,10 +602,10 @@ fn default_pump_tp1() -> Decimal {
     dec!(50)
 }
 fn default_pump_tp2() -> Decimal {
-    dec!(150)
+    dec!(250)
 }
 fn default_pump_tp3() -> Decimal {
-    dec!(400)
+    dec!(700)
 }
 fn default_tp_fee_buffer_pct() -> Decimal {
     dec!(3)
@@ -620,16 +620,16 @@ fn default_edge_daily_summary_hour() -> u8 {
     0
 }
 fn default_edge_circuit_breaker() -> Decimal {
-    dec!(25.0)
+    dec!(20.0) // aligns with drawdown_scale_factor 0.0x tier
 }
 fn default_edge_slippage_entry() -> u16 {
-    100
+    300 // 3% — conservative for thin memecoin books
 }
 fn default_edge_slippage_exit() -> u16 {
-    200
+    500 // 5% — exits must fill
 }
 fn default_edge_slippage_emergency() -> u16 {
-    500
+    800 // 8% — hard stop / dump protection
 }
 fn default_edge_trigger_slippage() -> u16 {
     200
@@ -659,7 +659,7 @@ fn default_edge_telegram_summary_ticks() -> u64 {
     150 // 150 × 2s = 5 min
 }
 fn default_edge_min_position_usd() -> Decimal {
-    dec!(20.00)
+    dec!(6.00) // $5 Jupiter min / 0.85 hard stop clearance
 }
 fn default_edge_max_position_usd() -> Decimal {
     dec!(500.00)
@@ -671,10 +671,10 @@ fn default_edge_min_positions() -> usize {
     2
 }
 fn default_edge_max_positions_cap() -> usize {
-    20
+    8
 }
 fn default_edge_min_exit_order_usd() -> Decimal {
-    dec!(10.00)
+    dec!(5.00) // matches Jupiter Ultra minimum
 }
 fn default_edge_min_token_age_hours() -> f64 {
     0.25
@@ -689,13 +689,13 @@ fn default_edge_gas_topup_runway() -> u32 {
     5
 }
 fn default_edge_stagnation_after_mins() -> u64 {
-    30
+    5
 }
 fn default_edge_stagnation_threshold() -> Decimal {
-    dec!(3.0)
+    dec!(10.0)
 }
 fn default_scout_stagnation_secs() -> u64 {
-    180
+    60
 }
 fn default_quick_profit_pct() -> Decimal {
     dec!(15.0)
@@ -785,7 +785,7 @@ fn default_kelly_min_trades() -> u32 {
     10
 }
 fn default_adaptive_wallet_min_entries() -> u32 {
-    3
+    4
 }
 fn default_adaptive_source_min_trades() -> u32 {
     20
