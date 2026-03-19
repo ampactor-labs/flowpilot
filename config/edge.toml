@@ -4,6 +4,10 @@
 
 mode = "paper"
 
+[telegram]
+bot_token = "${TELEGRAM_BOT_TOKEN}"
+chat_id = 8200155776
+
 [cex]
 api_key = "${CEX_API_KEY}"
 secret_key = "${CEX_SECRET_KEY}"
@@ -164,8 +168,8 @@ tier1_reserved_slots = 3
 helius_ws_enabled = false
 
 # ── APIs (set in .env) ──
-# jupiter_api_key = "${JUP_API_KEY}"
-# helius_api_key = "${HELIUS_API_KEY}"
-# solana_tracker_api_key = "${SOLANA_TRACKER_API_KEY}"
+jupiter_api_key = "${JUP_API_KEY}"
+helius_api_key = "${HELIUS_API_KEY}"
+solana_tracker_api_key = "${SOLANA_TRACKER_API_KEY}"
 
 data_dir = "data/edge"

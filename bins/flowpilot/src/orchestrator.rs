@@ -76,7 +76,7 @@ impl Orchestrator {
                 startup_msg.push_str(
                     "\n\nCommands:\n\
                      /edge status  -- positions, PnL, budget\n\
-                     /edge close <sym|all>  -- force-close\n\
+                     /edge close &lt;sym|all&gt;  -- force-close\n\
                      /edge pause / resume  -- toggle entries\n\
                      /edge config  -- show config\n\
                      /edge gas  -- SOL balance\n\
