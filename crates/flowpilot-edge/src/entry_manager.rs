@@ -72,342 +72,11 @@ impl EdgeStrategy {
             return;
         }
 
-        // Scan from all sources
-        let mut candidates = match self.scanner.scan().await {
-            Ok(c) => c,
-            Err(e) => {
-                error!(error = %e, "scanner failed, skipping entries this tick");
-                Vec::new()
-            }
-        };
+        let mut candidates = self.gather_candidates().await;
 
-        // Add graduated tokens from PumpPortal WebSocket (real-time pump.fun graduates)
-        // Enrich via DexScreener so we have real symbol/liquidity/volume data.
-        // If enrichment returns empty (common for fresh grads), create minimal candidates.
-        if let Some(ref mut rx) = self.pumpfun_rx {
-            let mut graduated_mints = Vec::new();
-            while let Ok(token) = rx.try_recv() {
-                graduated_mints.push(token.mint);
-            }
-            if !graduated_mints.is_empty() {
-                let count = graduated_mints.len();
-                let all_mints: HashSet<String> = graduated_mints.iter().cloned().collect();
-                let enriched = self
-                    .scanner
-                    .enrich_mints(graduated_mints, SignalSource::PumpFunGraduated)
-                    .await;
-                let enriched_mints: HashSet<String> =
-                    enriched.iter().map(|c| c.mint.clone()).collect();
-                // Create minimal fallback candidates for mints that enrichment missed
-                let now = chrono::Utc::now().timestamp();
-                let mut fallback_count = 0usize;
-                for mint in all_mints.difference(&enriched_mints) {
-                    let symbol = format!("{}...", &mint[..6.min(mint.len())]);
-                    let mut c = EdgeCandidate {
-                        mint: mint.clone(),
-                        symbol,
-                        name: String::new(),
-                        price_usd: 0.0,
-                        price_change_5m: 0.0,
-                        price_change_1h: 0.0,
-                        price_change_24h: 0.0,
-                        volume_24h: 0.0,
-                        liquidity_usd: 0.0,
-                        market_cap: None,
-                        organic_score: None,
-                        holder_count: None,
-                        audit_mint_disabled: None,
-                        audit_freeze_disabled: None,
-                        source: SignalSource::PumpFunGraduated,
-                        signal_score: 0.0,
-                        discovered_at: now,
-                        decimals: 6,
-                        buy_pressure_1h: None,
-                        creation_timestamp: None,
-                    };
-                    c.signal_score =
-                        scoring::score_candidate_with_overrides(&c, &self.source_weight_overrides);
-                    candidates.push(c);
-                    fallback_count += 1;
-                }
-                info!(
-                    raw = count,
-                    enriched = enriched.len(),
-                    fallback = fallback_count,
-                    "pump.fun graduates: enriched via DexScreener"
-                );
-                for mut c in enriched {
-                    c.signal_score =
-                        scoring::score_candidate_with_overrides(&c, &self.source_weight_overrides);
-                    candidates.push(c);
-                }
-            }
-        }
+        self.apply_smart_money_boost(&mut candidates);
 
-        // Add copy trade signals (if enabled) — enrich via DexScreener for symbol/price
-        // Only poll Helius/SolanaTracker if PumpPortal wallet stream is unavailable or stale (>5min silence)
-        let pumpportal_wallet_active = self.wallet_trade_rx.is_some()
-            && (chrono::Utc::now().timestamp() - self.last_wallet_trade_at) < 300;
-        if !pumpportal_wallet_active {
-            match self.copy_trader.check_wallet_activity().await {
-                Ok(copy_signals) => {
-                    if !copy_signals.is_empty() {
-                        let mints: Vec<String> =
-                            copy_signals.iter().map(|s| s.mint.clone()).collect();
-                        // Build mint→source map so enrichment drops don't misalign
-                        let source_map: std::collections::HashMap<String, SignalSource> =
-                            copy_signals
-                                .iter()
-                                .map(|s| (s.mint.clone(), s.source.clone()))
-                                .collect();
-                        // Enrich via DexScreener to populate symbol, price, liquidity
-                        let enriched = self
-                            .scanner
-                            .enrich_mints(mints, SignalSource::JupiterRecent)
-                            .await;
-                        // Re-attach the original CopyTrade source by mint (not index)
-                        for mut candidate in enriched.into_iter() {
-                            if let Some(source) = source_map.get(&candidate.mint) {
-                                candidate.source = source.clone();
-                            }
-                            candidate.signal_score = scoring::score_candidate_with_overrides(
-                                &candidate,
-                                &self.source_weight_overrides,
-                            );
-                            candidates.push(candidate);
-                        }
-                    }
-                }
-                Err(e) => {
-                    warn!(error = %e, "copy trader failed");
-                }
-            }
-        }
-
-        // Smart money confirmation: boost candidates also seen in wallet cache.
-        // Skip boost when the confirming wallet is toxic — prevents wash-trading
-        // bots from gaming the confirmation multiplier.
-        for candidate in &mut candidates {
-            if let Some(sig) = self.smart_money_cache.get(&candidate.mint) {
-                if self.should_skip_wallet(&sig.wallet) {
-                    debug!(
-                        symbol = %candidate.symbol,
-                        wallet = &sig.wallet[..8.min(sig.wallet.len())],
-                        "skipping confirmation boost — toxic wallet"
-                    );
-                    continue;
-                }
-                let old = candidate.signal_score;
-                candidate.signal_score =
-                    (old * self.config.smart_money_confirmation_multiplier).min(1.0);
-                info!(symbol = %candidate.symbol, wallet = &sig.wallet[..8.min(sig.wallet.len())],
-                      old_score = old, new_score = candidate.signal_score,
-                      "CONFIRMED: scanner + smart money agree");
-            }
-        }
-
-        // Sort by signal score (after confirmation boost)
-        candidates.sort_by(|a, b| {
-            b.signal_score
-                .partial_cmp(&a.signal_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        // Duplicate mint guard: skip mints with any open or NeedsExitPlacement position
-        let held_mints: HashSet<String> = self
-            .positions
-            .open_positions()
-            .iter()
-            .map(|p| p.mint.clone())
-            .collect();
-
-        // Raise entry bar during loss cooldown — only accept high-conviction signals
-        let in_cooldown = self.last_loss_exit_at.is_some_and(|loss_at| {
-            Utc::now().timestamp() - loss_at < self.config.loss_cooldown_secs as i64
-        });
-        let effective_min_score = if in_cooldown {
-            (self.config.min_signal_score + 0.15).min(0.75)
-        } else {
-            self.config.min_signal_score
-        };
-        // High-conviction sources bypass the cooldown score penalty —
-        // these are time-sensitive signals that shouldn't be filtered by recent losses
-        let cooldown_exempt_sources = ["CopyTrade", "PumpFunGraduated", "BondingCurveEntry"];
-        if in_cooldown {
-            debug!(
-                effective_min_score,
-                loss_cooldown_secs = self.config.loss_cooldown_secs,
-                "loss cooldown active: raising entry bar"
-            );
-        }
-
-        // Prune recently_closed entries older than 30 minutes
-        let now_ts = Utc::now().timestamp();
-        const REENTRY_COOLDOWN_SECS: i64 = 1800; // 30 minutes
-        self.recently_closed
-            .retain(|_, closed_at| now_ts - *closed_at < REENTRY_COOLDOWN_SECS);
-
-        // Scanner/noise sources that are lagging indicators require a higher signal bar.
-        let scanner_sources = [
-            "JupiterRecent",
-            "JupiterTopTraded",
-            "DexScreenerNewListing",
-            "DexScreenerBoosted",
-        ];
-        let effective_scanner_min = if in_cooldown {
-            (self.config.scanner_min_signal_score + 0.15).min(0.90)
-        } else {
-            self.config.scanner_min_signal_score
-        };
-
-        // Filter: min score, not already held, not recently closed
-        // Use manual loop instead of retain so rejected entries are pushed to the buffer.
-        let mut retained = Vec::with_capacity(candidates.len());
-        let mut pre_filter_rejections: Vec<EntryRejection> = Vec::new();
-        let now_reject_ts = Utc::now().timestamp();
-        for c in candidates.drain(..) {
-            // High-conviction sources bypass cooldown penalty
-            let base_min = if in_cooldown
-                && cooldown_exempt_sources
-                    .iter()
-                    .any(|s| c.source.source_key() == *s)
-            {
-                self.config.min_signal_score // use base score, not raised
-            } else {
-                effective_min_score
-            };
-            // Scanner/noise sources (lagging indicators) need stronger fundamentals.
-            let is_scanner = scanner_sources.iter().any(|s| c.source.source_key() == *s);
-            let min_score = if is_scanner {
-                effective_scanner_min.max(base_min)
-            } else {
-                base_min
-            };
-            if c.signal_score < min_score {
-                pre_filter_rejections.push(EntryRejection {
-                    mint: c.mint.clone(),
-                    symbol: c.symbol.clone(),
-                    source: format!("{:?}", c.source),
-                    score: c.signal_score,
-                    threshold: min_score,
-                    reason: "score below threshold".to_string(),
-                    timestamp: now_reject_ts,
-                });
-                continue;
-            }
-            // Score 0.0 passes the gate only for fresh candidates (<=5min old).
-            // Stale zero-score candidates have had time to develop a real signal;
-            // if they haven't scored by now, reject them.
-            if c.signal_score == 0.0 {
-                let age = now_reject_ts - c.discovered_at;
-                if age > 300 {
-                    pre_filter_rejections.push(EntryRejection {
-                        mint: c.mint.clone(),
-                        symbol: c.symbol.clone(),
-                        source: format!("{:?}", c.source),
-                        score: 0.0,
-                        threshold: min_score,
-                        reason: "stale zero-score".to_string(),
-                        timestamp: now_reject_ts,
-                    });
-                    continue;
-                }
-            }
-            if held_mints.contains(&c.mint) || self.pending_entries.contains(&c.mint) {
-                continue;
-            }
-            if self.recently_closed.contains_key(&c.mint) {
-                debug!(
-                    mint = %c.mint,
-                    symbol = %c.symbol,
-                    "skipping recently closed mint (re-entry cooldown)"
-                );
-                continue;
-            }
-            if self.session_loss_mints.contains(&c.mint) {
-                debug!(
-                    mint = %c.mint,
-                    symbol = %c.symbol,
-                    "skipping session loss mint (already lost money this session)"
-                );
-                continue;
-            }
-            // Enforce min momentum -- skip flat/declining tokens
-            if c.price_change_1h < self.config.min_price_change_1h
-                && !matches!(
-                    c.source,
-                    SignalSource::CopyTrade { .. }
-                        | SignalSource::PumpFunGraduated
-                        | SignalSource::BondingCurveEntry
-                )
-            {
-                pre_filter_rejections.push(EntryRejection {
-                    mint: c.mint.clone(),
-                    symbol: c.symbol.clone(),
-                    source: format!("{:?}", c.source),
-                    score: c.signal_score,
-                    threshold: 0.0,
-                    reason: "momentum below threshold".to_string(),
-                    timestamp: now_reject_ts,
-                });
-                continue;
-            }
-            // Skip pump.fun / new listing candidates with insufficient liquidity
-            if c.liquidity_usd < self.config.min_liquidity_usd
-                && !matches!(
-                    c.source,
-                    SignalSource::CopyTrade { .. }
-                        | SignalSource::PumpFunGraduated
-                        | SignalSource::BondingCurveEntry
-                )
-            {
-                pre_filter_rejections.push(EntryRejection {
-                    mint: c.mint.clone(),
-                    symbol: c.symbol.clone(),
-                    source: format!("{:?}", c.source),
-                    score: c.signal_score,
-                    threshold: 0.0,
-                    reason: "liquidity below threshold".to_string(),
-                    timestamp: now_reject_ts,
-                });
-                continue;
-            }
-            retained.push(c);
-        }
-        candidates = retained;
-        // Batch log rejections — suppress if identical to previous tick
-        if !pre_filter_rejections.is_empty() {
-            let mut symbols: Vec<&str> = pre_filter_rejections
-                .iter()
-                .map(|r| r.symbol.as_str())
-                .collect();
-            symbols.sort_unstable();
-            let summary_key = symbols.join(",");
-            let is_repeat = self
-                .last_rejection_summary
-                .as_ref()
-                .is_some_and(|prev| prev == &summary_key);
-            if is_repeat {
-                debug!(
-                    count = pre_filter_rejections.len(),
-                    "ENTRY REJECTED (repeated)"
-                );
-            } else {
-                let summary: Vec<String> = pre_filter_rejections
-                    .iter()
-                    .map(|r| format!("{} {:.2}/{:.2}", r.symbol, r.score, r.threshold))
-                    .collect();
-                info!(
-                    count = pre_filter_rejections.len(),
-                    "ENTRY REJECTED [{}]",
-                    summary.join(" | ")
-                );
-            }
-            self.last_rejection_summary = Some(summary_key);
-        }
-        for r in pre_filter_rejections {
-            self.push_rejection(r);
-        }
+        let candidates = self.filter_candidates(candidates);
 
         info!(
             candidates = candidates.len(),
@@ -1137,6 +806,370 @@ impl EdgeStrategy {
         if entries_made > 0 {
             info!(entries = entries_made, "new positions opened");
         }
+    }
+
+    /// Gather entry candidates from all signal sources: scanner, pump.fun graduates,
+    /// and copy-trade wallet drains.
+    ///
+    /// Each candidate has its `signal_score` set via `score_candidate_with_overrides`
+    /// before being returned. Candidates are not yet sorted or filtered.
+    async fn gather_candidates(&mut self) -> Vec<EdgeCandidate> {
+        // Scan from all sources
+        let mut candidates = match self.scanner.scan().await {
+            Ok(c) => c,
+            Err(e) => {
+                error!(error = %e, "scanner failed, skipping entries this tick");
+                Vec::new()
+            }
+        };
+
+        // Add graduated tokens from PumpPortal WebSocket (real-time pump.fun graduates)
+        // Enrich via DexScreener so we have real symbol/liquidity/volume data.
+        // If enrichment returns empty (common for fresh grads), create minimal candidates.
+        if let Some(ref mut rx) = self.pumpfun_rx {
+            let mut graduated_mints = Vec::new();
+            while let Ok(token) = rx.try_recv() {
+                graduated_mints.push(token.mint);
+            }
+            if !graduated_mints.is_empty() {
+                let count = graduated_mints.len();
+                let all_mints: HashSet<String> = graduated_mints.iter().cloned().collect();
+                let enriched = self
+                    .scanner
+                    .enrich_mints(graduated_mints, SignalSource::PumpFunGraduated)
+                    .await;
+                let enriched_mints: HashSet<String> =
+                    enriched.iter().map(|c| c.mint.clone()).collect();
+                // Create minimal fallback candidates for mints that enrichment missed
+                let now = chrono::Utc::now().timestamp();
+                let mut fallback_count = 0usize;
+                for mint in all_mints.difference(&enriched_mints) {
+                    let symbol = format!("{}...", &mint[..6.min(mint.len())]);
+                    let mut c = EdgeCandidate {
+                        mint: mint.clone(),
+                        symbol,
+                        name: String::new(),
+                        price_usd: 0.0,
+                        price_change_5m: 0.0,
+                        price_change_1h: 0.0,
+                        price_change_24h: 0.0,
+                        volume_24h: 0.0,
+                        liquidity_usd: 0.0,
+                        market_cap: None,
+                        organic_score: None,
+                        holder_count: None,
+                        audit_mint_disabled: None,
+                        audit_freeze_disabled: None,
+                        source: SignalSource::PumpFunGraduated,
+                        signal_score: 0.0,
+                        discovered_at: now,
+                        decimals: 6,
+                        buy_pressure_1h: None,
+                        creation_timestamp: None,
+                    };
+                    c.signal_score =
+                        scoring::score_candidate_with_overrides(&c, &self.source_weight_overrides);
+                    candidates.push(c);
+                    fallback_count += 1;
+                }
+                info!(
+                    raw = count,
+                    enriched = enriched.len(),
+                    fallback = fallback_count,
+                    "pump.fun graduates: enriched via DexScreener"
+                );
+                for mut c in enriched {
+                    c.signal_score =
+                        scoring::score_candidate_with_overrides(&c, &self.source_weight_overrides);
+                    candidates.push(c);
+                }
+            }
+        }
+
+        // Add copy trade signals (if enabled) — enrich via DexScreener for symbol/price
+        // Only poll Helius/SolanaTracker if PumpPortal wallet stream is unavailable or stale (>5min silence)
+        let pumpportal_wallet_active = self.wallet_trade_rx.is_some()
+            && (chrono::Utc::now().timestamp() - self.last_wallet_trade_at) < 300;
+        if !pumpportal_wallet_active {
+            match self.copy_trader.check_wallet_activity().await {
+                Ok(copy_signals) => {
+                    if !copy_signals.is_empty() {
+                        let mints: Vec<String> =
+                            copy_signals.iter().map(|s| s.mint.clone()).collect();
+                        // Build mint→source map so enrichment drops don't misalign
+                        let source_map: std::collections::HashMap<String, SignalSource> =
+                            copy_signals
+                                .iter()
+                                .map(|s| (s.mint.clone(), s.source.clone()))
+                                .collect();
+                        // Enrich via DexScreener to populate symbol, price, liquidity
+                        let enriched = self
+                            .scanner
+                            .enrich_mints(mints, SignalSource::JupiterRecent)
+                            .await;
+                        // Re-attach the original CopyTrade source by mint (not index)
+                        for mut candidate in enriched.into_iter() {
+                            if let Some(source) = source_map.get(&candidate.mint) {
+                                candidate.source = source.clone();
+                            }
+                            candidate.signal_score = scoring::score_candidate_with_overrides(
+                                &candidate,
+                                &self.source_weight_overrides,
+                            );
+                            candidates.push(candidate);
+                        }
+                    }
+                }
+                Err(e) => {
+                    warn!(error = %e, "copy trader failed");
+                }
+            }
+        }
+
+        candidates
+    }
+
+    /// Boost signal scores for candidates that also appear in the smart-money cache.
+    ///
+    /// Applies `smart_money_confirmation_multiplier` to the candidate's score, capped at
+    /// 1.0. Candidates whose confirming wallet is toxic are skipped — this prevents
+    /// wash-trading bots from gaming the confirmation multiplier.
+    fn apply_smart_money_boost(&self, candidates: &mut [EdgeCandidate]) {
+        for candidate in candidates.iter_mut() {
+            if let Some(sig) = self.smart_money_cache.get(&candidate.mint) {
+                if self.should_skip_wallet(&sig.wallet) {
+                    debug!(
+                        symbol = %candidate.symbol,
+                        wallet = &sig.wallet[..8.min(sig.wallet.len())],
+                        "skipping confirmation boost — toxic wallet"
+                    );
+                    continue;
+                }
+                let old = candidate.signal_score;
+                candidate.signal_score =
+                    (old * self.config.smart_money_confirmation_multiplier).min(1.0);
+                info!(symbol = %candidate.symbol, wallet = &sig.wallet[..8.min(sig.wallet.len())],
+                      old_score = old, new_score = candidate.signal_score,
+                      "CONFIRMED: scanner + smart money agree");
+            }
+        }
+    }
+
+    /// Sort, deduplicate, and filter candidates before the execution loop.
+    ///
+    /// Steps applied in order:
+    /// 1. Sort descending by `signal_score` (after smart-money boost).
+    /// 2. Drop mints already held or in-flight (`held_mints`, `pending_entries`).
+    /// 3. Apply loss-cooldown score threshold — raises bar during recovery window.
+    /// 4. Prune `recently_closed` re-entry window (30 min).
+    /// 5. Reject by score, stale zero-score, momentum, and liquidity gates.
+    /// 6. Log and buffer all rejections for `/edge stats`.
+    ///
+    /// Returns the retained candidates ready for the execution loop.
+    fn filter_candidates(&mut self, mut candidates: Vec<EdgeCandidate>) -> Vec<EdgeCandidate> {
+        // Sort by signal score (after confirmation boost)
+        candidates.sort_by(|a, b| {
+            b.signal_score
+                .partial_cmp(&a.signal_score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        // Duplicate mint guard: skip mints with any open or NeedsExitPlacement position
+        let held_mints: HashSet<String> = self
+            .positions
+            .open_positions()
+            .iter()
+            .map(|p| p.mint.clone())
+            .collect();
+
+        // Raise entry bar during loss cooldown — only accept high-conviction signals
+        let in_cooldown = self.last_loss_exit_at.is_some_and(|loss_at| {
+            Utc::now().timestamp() - loss_at < self.config.loss_cooldown_secs as i64
+        });
+        let effective_min_score = if in_cooldown {
+            (self.config.min_signal_score + 0.15).min(0.75)
+        } else {
+            self.config.min_signal_score
+        };
+        // High-conviction sources bypass the cooldown score penalty —
+        // these are time-sensitive signals that shouldn't be filtered by recent losses
+        let cooldown_exempt_sources = ["CopyTrade", "PumpFunGraduated", "BondingCurveEntry"];
+        if in_cooldown {
+            debug!(
+                effective_min_score,
+                loss_cooldown_secs = self.config.loss_cooldown_secs,
+                "loss cooldown active: raising entry bar"
+            );
+        }
+
+        // Prune recently_closed entries older than 30 minutes
+        let now_ts = Utc::now().timestamp();
+        const REENTRY_COOLDOWN_SECS: i64 = 1800; // 30 minutes
+        self.recently_closed
+            .retain(|_, closed_at| now_ts - *closed_at < REENTRY_COOLDOWN_SECS);
+
+        // Scanner/noise sources that are lagging indicators require a higher signal bar.
+        let scanner_sources = [
+            "JupiterRecent",
+            "JupiterTopTraded",
+            "DexScreenerNewListing",
+            "DexScreenerBoosted",
+        ];
+        let effective_scanner_min = if in_cooldown {
+            (self.config.scanner_min_signal_score + 0.15).min(0.90)
+        } else {
+            self.config.scanner_min_signal_score
+        };
+
+        // Filter: min score, not already held, not recently closed
+        // Use manual loop instead of retain so rejected entries are pushed to the buffer.
+        let mut retained = Vec::with_capacity(candidates.len());
+        let mut pre_filter_rejections: Vec<EntryRejection> = Vec::new();
+        let now_reject_ts = Utc::now().timestamp();
+        for c in candidates.drain(..) {
+            // High-conviction sources bypass cooldown penalty
+            let base_min = if in_cooldown
+                && cooldown_exempt_sources
+                    .iter()
+                    .any(|s| c.source.source_key() == *s)
+            {
+                self.config.min_signal_score // use base score, not raised
+            } else {
+                effective_min_score
+            };
+            // Scanner/noise sources (lagging indicators) need stronger fundamentals.
+            let is_scanner = scanner_sources.iter().any(|s| c.source.source_key() == *s);
+            let min_score = if is_scanner {
+                effective_scanner_min.max(base_min)
+            } else {
+                base_min
+            };
+            if c.signal_score < min_score {
+                pre_filter_rejections.push(EntryRejection {
+                    mint: c.mint.clone(),
+                    symbol: c.symbol.clone(),
+                    source: format!("{:?}", c.source),
+                    score: c.signal_score,
+                    threshold: min_score,
+                    reason: "score below threshold".to_string(),
+                    timestamp: now_reject_ts,
+                });
+                continue;
+            }
+            // Score 0.0 passes the gate only for fresh candidates (<=5min old).
+            // Stale zero-score candidates have had time to develop a real signal;
+            // if they haven't scored by now, reject them.
+            if c.signal_score == 0.0 {
+                let age = now_reject_ts - c.discovered_at;
+                if age > 300 {
+                    pre_filter_rejections.push(EntryRejection {
+                        mint: c.mint.clone(),
+                        symbol: c.symbol.clone(),
+                        source: format!("{:?}", c.source),
+                        score: 0.0,
+                        threshold: min_score,
+                        reason: "stale zero-score".to_string(),
+                        timestamp: now_reject_ts,
+                    });
+                    continue;
+                }
+            }
+            if held_mints.contains(&c.mint) || self.pending_entries.contains(&c.mint) {
+                continue;
+            }
+            if self.recently_closed.contains_key(&c.mint) {
+                debug!(
+                    mint = %c.mint,
+                    symbol = %c.symbol,
+                    "skipping recently closed mint (re-entry cooldown)"
+                );
+                continue;
+            }
+            if self.session_loss_mints.contains(&c.mint) {
+                debug!(
+                    mint = %c.mint,
+                    symbol = %c.symbol,
+                    "skipping session loss mint (already lost money this session)"
+                );
+                continue;
+            }
+            // Enforce min momentum -- skip flat/declining tokens
+            if c.price_change_1h < self.config.min_price_change_1h
+                && !matches!(
+                    c.source,
+                    SignalSource::CopyTrade { .. }
+                        | SignalSource::PumpFunGraduated
+                        | SignalSource::BondingCurveEntry
+                )
+            {
+                pre_filter_rejections.push(EntryRejection {
+                    mint: c.mint.clone(),
+                    symbol: c.symbol.clone(),
+                    source: format!("{:?}", c.source),
+                    score: c.signal_score,
+                    threshold: 0.0,
+                    reason: "momentum below threshold".to_string(),
+                    timestamp: now_reject_ts,
+                });
+                continue;
+            }
+            // Skip pump.fun / new listing candidates with insufficient liquidity
+            if c.liquidity_usd < self.config.min_liquidity_usd
+                && !matches!(
+                    c.source,
+                    SignalSource::CopyTrade { .. }
+                        | SignalSource::PumpFunGraduated
+                        | SignalSource::BondingCurveEntry
+                )
+            {
+                pre_filter_rejections.push(EntryRejection {
+                    mint: c.mint.clone(),
+                    symbol: c.symbol.clone(),
+                    source: format!("{:?}", c.source),
+                    score: c.signal_score,
+                    threshold: 0.0,
+                    reason: "liquidity below threshold".to_string(),
+                    timestamp: now_reject_ts,
+                });
+                continue;
+            }
+            retained.push(c);
+        }
+        // Batch log rejections — suppress if identical to previous tick
+        if !pre_filter_rejections.is_empty() {
+            let mut symbols: Vec<&str> = pre_filter_rejections
+                .iter()
+                .map(|r| r.symbol.as_str())
+                .collect();
+            symbols.sort_unstable();
+            let summary_key = symbols.join(",");
+            let is_repeat = self
+                .last_rejection_summary
+                .as_ref()
+                .is_some_and(|prev| prev == &summary_key);
+            if is_repeat {
+                debug!(
+                    count = pre_filter_rejections.len(),
+                    "ENTRY REJECTED (repeated)"
+                );
+            } else {
+                let summary: Vec<String> = pre_filter_rejections
+                    .iter()
+                    .map(|r| format!("{} {:.2}/{:.2}", r.symbol, r.score, r.threshold))
+                    .collect();
+                info!(
+                    count = pre_filter_rejections.len(),
+                    "ENTRY REJECTED [{}]",
+                    summary.join(" | ")
+                );
+            }
+            self.last_rejection_summary = Some(summary_key);
+        }
+        for r in pre_filter_rejections {
+            self.push_rejection(r);
+        }
+
+        retained
     }
 
     /// Process pump.fun graduated tokens with retry buffer.
