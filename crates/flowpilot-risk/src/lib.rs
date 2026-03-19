@@ -96,6 +96,11 @@ impl RiskManager {
     pub fn limits(&self) -> &LimitChecker {
         &self.limit_checker
     }
+
+    /// Update the daily loss limit for percentage-based scaling.
+    pub fn set_daily_loss_limit(&mut self, amount: Decimal) {
+        self.limit_checker.set_daily_loss_limit(amount);
+    }
 }
 
 #[async_trait]
@@ -186,6 +191,10 @@ impl RiskGate for RiskManager {
         for sl in &mut self.stop_losses {
             sl.reset();
         }
+    }
+
+    fn set_daily_loss_limit(&mut self, amount: rust_decimal::Decimal) {
+        self.limit_checker.set_daily_loss_limit(amount);
     }
 }
 

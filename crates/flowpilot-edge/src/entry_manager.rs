@@ -33,7 +33,10 @@ const RT_PRICE_STALE_SECS: i64 = 30;
 impl EdgeStrategy {
     pub(crate) async fn scan_and_enter(&mut self) {
         // Pre-flight: wallet balance guard
-        if !self.has_sufficient_balance(self.config.scout_buy_usd) {
+        if !self.has_sufficient_balance(
+            self.config
+                .effective_scout_buy_usd(self.positions.effective_budget()),
+        ) {
             debug!("insufficient wallet balance — skipping scan_and_enter");
             return;
         }
@@ -129,6 +132,33 @@ impl EdgeStrategy {
                     );
                     continue;
                 }
+            }
+
+            // Sniper detection: reject pump graduates with excessive 5m price increase
+            if matches!(candidate.source, SignalSource::PumpFunGraduated)
+                && candidate.price_change_5m > self.config.max_sniper_markup_pct
+            {
+                debug!(
+                    symbol = %candidate.symbol,
+                    price_change_5m = candidate.price_change_5m,
+                    threshold = self.config.max_sniper_markup_pct,
+                    "rejected: sniper markup {:.0}% > {:.0}% threshold",
+                    candidate.price_change_5m,
+                    self.config.max_sniper_markup_pct
+                );
+                self.push_rejection(EntryRejection {
+                    mint: candidate.mint.clone(),
+                    symbol: candidate.symbol.clone(),
+                    source: format!("{:?}", candidate.source),
+                    score: candidate.signal_score,
+                    threshold: 0.0,
+                    reason: format!(
+                        "sniper markup {:.0}% > {:.0}% threshold",
+                        candidate.price_change_5m, self.config.max_sniper_markup_pct
+                    ),
+                    timestamp: Utc::now().timestamp(),
+                });
+                continue;
             }
 
             // Reserve the last slot exclusively for top-tier signals (Copy Trade & Pump Fun).
@@ -1581,7 +1611,10 @@ impl EdgeStrategy {
         }
 
         // Wallet balance guard: check actual USDC availability before entry.
-        if !self.has_sufficient_balance(self.config.scout_buy_usd) {
+        let effective_scout = self
+            .config
+            .effective_scout_buy_usd(self.positions.effective_budget());
+        if !self.has_sufficient_balance(effective_scout) {
             debug!(mint = %mint, "insufficient wallet balance — skipping scout");
             return Ok(());
         }
@@ -1591,10 +1624,10 @@ impl EdgeStrategy {
         // fee-burning buy-then-dump cycles on constrained budgets.
         // 1.05x buffer = just enough for the scout buy + minimal fees.
         let remaining = self.positions.effective_budget() - self.positions.total_invested();
-        if remaining < self.config.scout_buy_usd * dec!(1.05) {
+        if remaining < effective_scout * dec!(1.05) {
             debug!(
                 remaining = %remaining,
-                scout_buy = %self.config.scout_buy_usd,
+                scout_buy = %effective_scout,
                 "budget too tight for buy-first scout, deferring to scanner"
             );
             return Ok(());
@@ -1644,11 +1677,12 @@ impl EdgeStrategy {
             let reserve_rem = effective * self.config.deploy_reserve_pct / dec!(100);
             let remaining_usdc = (raw_rem - reserve_rem).max(Decimal::ZERO);
             let per_slot = remaining_usdc / Decimal::from(remaining_slots as u64);
-            let base = if per_slot <= self.config.scout_buy_usd * dec!(1.5) {
+            let effective_scout_base = self.config.effective_scout_buy_usd(effective);
+            let base = if per_slot <= effective_scout_base * dec!(1.5) {
                 // Per-slot budget too small for meaningful scout/scale split — buy full slot
                 per_slot.max(self.config.min_position_usd)
             } else {
-                (per_slot * dec!(0.10)).max(self.config.scout_buy_usd)
+                (per_slot * dec!(0.10)).max(effective_scout_base)
             };
             // Copy trades: cap at copy_fixed_amount to limit rug exposure
             if is_copy_trade {

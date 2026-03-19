@@ -86,6 +86,12 @@ pub trait RiskGate: Send + Sync {
 
     /// Reset daily counters (called at UTC midnight).
     fn reset_daily(&mut self);
+
+    /// Update the daily loss limit for percentage-based bankroll scaling.
+    ///
+    /// Default implementation is a no-op — override in concrete implementations
+    /// that support dynamic loss limit adjustment (e.g., `RiskManager`).
+    fn set_daily_loss_limit(&mut self, _amount: rust_decimal::Decimal) {}
 }
 
 /// Notification dispatch for alerts and reports.

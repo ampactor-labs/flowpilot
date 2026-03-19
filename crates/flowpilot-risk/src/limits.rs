@@ -99,6 +99,11 @@ impl LimitChecker {
         self.daily_loss
     }
 
+    /// Update the daily loss limit (for percentage-based scaling from EdgeConfig).
+    pub fn set_daily_loss_limit(&mut self, amount: Decimal) {
+        self.daily_loss_limit_usd = amount;
+    }
+
     /// Reset daily loss counter (called at UTC midnight).
     pub fn reset_daily(&mut self) {
         self.daily_loss = Decimal::ZERO;

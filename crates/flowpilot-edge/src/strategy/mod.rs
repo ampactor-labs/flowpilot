@@ -1044,6 +1044,14 @@ impl EdgeStrategy {
             self.positions.reconcile_seed_budget(balance);
         }
 
+        // Update daily loss limit if percentage-based scaling is configured
+        if let Some(limit) = self
+            .config
+            .effective_daily_loss_limit(self.positions.effective_budget())
+        {
+            self.risk_gate.write().await.set_daily_loss_limit(limit);
+        }
+
         // Refresh SOL/USD price for RT price cache derivation
         if let Ok(sol_price) = self.executor.price(WSOL_MINT).await
             && let Ok(sol_dec) = Decimal::try_from(sol_price)

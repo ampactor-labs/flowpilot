@@ -531,12 +531,13 @@ impl EdgeStrategy {
             return;
         }
         let now = Utc::now().timestamp();
-        let default_age_secs = self.config.stagnation_exit_after_mins as i64 * 60;
+        let default_age_secs = self.config.effective_stagnation_secs() as i64;
         let default_threshold = self.config.stagnation_exit_threshold_pct;
         let profitable_age_secs: i64 = 90 * 60; // 90 minutes
         let profitable_threshold = dec!(2);
 
         let scout_secs = self.config.scout_stagnation_secs as i64;
+        let volume_decay_pct = self.config.stagnation_volume_decay_pct;
 
         let stagnant_ids: Vec<(String, String, String, u8, Decimal, Decimal, i64)> = self
             .positions
@@ -579,7 +580,18 @@ impl EdgeStrategy {
                 } else {
                     (default_age_secs, default_threshold)
                 };
-                if age_secs >= min_age && p.pnl_pct < threshold {
+                // Volume-decay stagnation: exit if recent volume has collapsed
+                // below the entry volume, regardless of price threshold.
+                // Respects the same min_position_age_secs floor.
+                let volume_decay_triggered = volume_decay_pct > 0.0
+                    && age_secs >= min_position_age_secs
+                    && matches!(
+                        (p.volume_at_entry, p.recent_volume_5m),
+                        (Some(entry_vol), Some(recent_vol))
+                            if recent_vol < entry_vol * (1.0 - volume_decay_pct / 100.0)
+                    );
+
+                if (age_secs >= min_age && p.pnl_pct < threshold) || volume_decay_triggered {
                     Some((
                         p.id.clone(),
                         p.mint.clone(),

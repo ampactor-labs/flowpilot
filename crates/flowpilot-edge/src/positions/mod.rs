@@ -789,8 +789,9 @@ impl EdgePositionManager {
             .unwrap_or(0.0) as usize;
             raw.clamp(self.config.min_positions, self.config.max_positions_cap)
         } else if self.effective_target_usd > Decimal::ZERO {
-            // No explicit target — auto-scale provides sizing, capped at legacy max
-            self.effective_max_positions.min(self.config.max_positions)
+            // No explicit target — auto-scale provides sizing, capped at max_positions_cap
+            self.effective_max_positions
+                .min(self.config.max_positions_cap)
         } else {
             self.config.max_positions
         }
@@ -985,10 +986,9 @@ impl EdgePositionManager {
             }
         }
 
-        // Cap at max_position_usd
-        if size > self.config.max_position_usd {
-            size = self.config.max_position_usd;
-        }
+        // Cap at percentage of budget (scales with bankroll) + absolute ceiling
+        let pct_cap = self.effective_budget() * dec!(30) / dec!(100);
+        size = size.min(pct_cap).min(self.config.max_position_usd);
 
         // Cap at max_position_liquidity_pct of pool
         if let Some(liquidity) = pool_liquidity_usd {
@@ -1095,6 +1095,43 @@ impl EdgePositionManager {
                 | PositionStatus::PartiallyExited
                 | PositionStatus::NeedsExitPlacement
         )
+    }
+
+    /// Record a software take-profit partial exit and mark the tier as fired.
+    pub fn record_software_tp(
+        &mut self,
+        position_id: &str,
+        tier: u8,
+        tokens_sold: Decimal,
+        usd_received: Decimal,
+        signature: String,
+    ) {
+        if let Some(pos) = self.positions.iter_mut().find(|p| p.id == *position_id) {
+            pos.remaining_tokens -= tokens_sold;
+            if pos.remaining_tokens < Decimal::ZERO {
+                pos.remaining_tokens = Decimal::ZERO;
+            }
+            pos.partial_exits.push(PartialExit {
+                tier: match tier {
+                    1 => ExitTier::TakeProfit1,
+                    2 => ExitTier::TakeProfit2,
+                    3 => ExitTier::TakeProfit3,
+                    _ => ExitTier::TakeProfit1,
+                },
+                amount_sold: tokens_sold,
+                usd_received,
+                signature,
+                timestamp: chrono::Utc::now().timestamp(),
+            });
+            if !pos.tp_tiers_fired.contains(&tier) {
+                pos.tp_tiers_fired.push(tier);
+            }
+            if pos.remaining_tokens == Decimal::ZERO {
+                pos.status = PositionStatus::Closed(CloseReason::TakeProfit);
+            } else {
+                pos.status = PositionStatus::PartiallyExited;
+            }
+        }
     }
 }
 

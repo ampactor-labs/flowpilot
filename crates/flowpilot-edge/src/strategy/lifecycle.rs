@@ -420,6 +420,158 @@ impl EdgeStrategy {
             }
         }
 
+        // Software take-profit tiers — partial sells when price crosses TP thresholds.
+        // Applies to all positions (Token2022 uses this exclusively; standard tokens
+        // use this as fallback when on-chain triggers haven't fired).
+        let tp_candidates: Vec<(String, String, String, u8, Decimal, Decimal, Decimal)> = self
+            .positions
+            .open_positions()
+            .iter()
+            .filter(|p| p.tp_tiers_fired.len() < 3)
+            .map(|p| {
+                (
+                    p.id.clone(),
+                    p.mint.clone(),
+                    p.symbol.clone(),
+                    p.token_decimals,
+                    p.pnl_pct,
+                    p.remaining_tokens,
+                    p.current_price,
+                )
+            })
+            .collect();
+
+        for (id, mint, symbol, decimals, pnl_pct, remaining, current_price) in tp_candidates {
+            // Determine which TP thresholds to use
+            let is_pump = crate::types::is_token2022(&mint);
+            let tiers: [(u8, Decimal, u32); 3] = if is_pump {
+                [
+                    (
+                        1,
+                        self.config.pump_take_profit_tier1_pct,
+                        self.config.tp_sell_pct_tier1,
+                    ),
+                    (
+                        2,
+                        self.config.pump_take_profit_tier2_pct,
+                        self.config.tp_sell_pct_tier2,
+                    ),
+                    (
+                        3,
+                        self.config.pump_take_profit_tier3_pct,
+                        self.config.tp_sell_pct_tier3,
+                    ),
+                ]
+            } else {
+                [
+                    (
+                        1,
+                        self.config.take_profit_tier1_pct,
+                        self.config.tp_sell_pct_tier1,
+                    ),
+                    (
+                        2,
+                        self.config.take_profit_tier2_pct,
+                        self.config.tp_sell_pct_tier2,
+                    ),
+                    (
+                        3,
+                        self.config.take_profit_tier3_pct,
+                        self.config.tp_sell_pct_tier3,
+                    ),
+                ]
+            };
+
+            // Check which tiers have already fired (on-chain or software)
+            let fired_tiers: Vec<u8> = self
+                .positions
+                .get_position(&id)
+                .map(|p| p.tp_tiers_fired.clone())
+                .unwrap_or_default();
+
+            for (tier_num, threshold_pct, sell_pct) in &tiers {
+                if fired_tiers.contains(tier_num) {
+                    continue;
+                }
+
+                let effective_threshold = *threshold_pct + self.config.tp_fee_buffer_pct;
+                if pnl_pct < effective_threshold {
+                    break;
+                } // tiers are ordered, no point checking higher
+
+                // Compute sell amount
+                let sell_tokens = remaining * Decimal::from(*sell_pct) / dec!(100);
+                let sell_usd = sell_tokens * current_price;
+                if sell_usd < self.config.min_exit_order_usd {
+                    debug!(%symbol, tier = tier_num, %sell_usd, "software TP: sell too small, skipping tier");
+                    continue;
+                }
+
+                let raw_amount = (sell_tokens * Decimal::from(10u64.pow(decimals as u32)))
+                    .to_u64()
+                    .unwrap_or(0);
+                if raw_amount == 0 {
+                    continue;
+                }
+
+                let order = SwapOrder {
+                    input_mint: mint.clone(),
+                    output_mint: crate::types::USDC_MINT.to_string(),
+                    amount_lamports: raw_amount,
+                    slippage_bps: Some(self.config.slippage_exit_bps),
+                    output_decimals: Some(6),
+                    input_decimals: Some(decimals),
+                    pool_liquidity_usd: None,
+                };
+
+                match self.executor.execute_swap(&order).await {
+                    Ok(result) => {
+                        let usd_received = result
+                            .out_amount
+                            .parse::<Decimal>()
+                            .unwrap_or(Decimal::ZERO)
+                            / dec!(1_000_000);
+                        info!(%symbol, tier = tier_num, %sell_usd, %usd_received, "SOFTWARE TP{} fired", tier_num);
+
+                        // Record partial exit and mark tier as fired
+                        self.positions.record_software_tp(
+                            &id,
+                            *tier_num,
+                            sell_tokens,
+                            usd_received,
+                            result.signature.clone(),
+                        );
+                        self.executor.credit_balance(usd_received);
+                        if self.config.paper_mode {
+                            self.wallet_depleted = false;
+                        }
+                        if !self.config.paper_mode
+                            && let Some(ref mut bal) = self.cached_usdc_balance
+                        {
+                            *bal = (*bal + usd_received).max(Decimal::ZERO);
+                        }
+
+                        // Telegram notification
+                        self.notify(Alert::info("EDGE TP", format!(
+                            "<b>TP{tier}</b> {sym} +{pnl:.1}%\nsold {pct}% → ${usd:.2}\nsig: {sig}",
+                            tier = tier_num, sym = crate::utils::html_escape(&symbol),
+                            pnl = pnl_pct, pct = sell_pct, usd = usd_received,
+                            sig = &result.signature[..8.min(result.signature.len())]
+                        ))).await;
+
+                        if let Err(e) = self.positions.save() {
+                            error!(error = %e, "failed to save after software TP");
+                        }
+                        break; // one tier per tick
+                    }
+                    Err(e) => {
+                        warn!(%symbol, tier = tier_num, error = %e, "software TP swap failed");
+                        break;
+                    }
+                }
+            }
+        }
+
         // Software trailing stop pass — fallback when no on-chain trailing stop exists.
         //
         // Wave analysis (when enabled) can tighten the effective trail or trigger an
