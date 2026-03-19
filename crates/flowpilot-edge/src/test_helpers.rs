@@ -137,6 +137,14 @@ pub(crate) fn make_test_config() -> EdgeConfig {
         scanner_max_mcap_usd: 500_000.0,
         scanner_max_age_hours: 2.0,
         tier1_reserved_slots: 1,
+        stagnation_exit_secs: None,
+        tp_sell_pct_tier1: 40,
+        tp_sell_pct_tier2: 30,
+        tp_sell_pct_tier3: 30,
+        stagnation_volume_decay_pct: 50.0,
+        daily_loss_limit_pct: None,
+        scout_buy_pct: None,
+        max_sniper_markup_pct: 40.0,
     }
 }
 

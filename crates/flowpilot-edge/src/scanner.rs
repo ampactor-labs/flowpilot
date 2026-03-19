@@ -853,6 +853,14 @@ mod tests {
             quick_profit_min_age_secs: 120,
             scout_stagnation_secs: 180,
             helius_ws_enabled: false,
+            stagnation_exit_secs: None,
+            tp_sell_pct_tier1: 40,
+            tp_sell_pct_tier2: 30,
+            tp_sell_pct_tier3: 30,
+            stagnation_volume_decay_pct: 50.0,
+            daily_loss_limit_pct: None,
+            scout_buy_pct: None,
+            max_sniper_markup_pct: 40.0,
         }
     }
 

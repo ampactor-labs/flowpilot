@@ -1253,6 +1253,14 @@ mod tests {
             quick_profit_min_age_secs: 120,
             scout_stagnation_secs: 180,
             helius_ws_enabled: false,
+            stagnation_exit_secs: None,
+            tp_sell_pct_tier1: 40,
+            tp_sell_pct_tier2: 30,
+            tp_sell_pct_tier3: 30,
+            stagnation_volume_decay_pct: 50.0,
+            daily_loss_limit_pct: None,
+            scout_buy_pct: None,
+            max_sniper_markup_pct: 40.0,
         }
     }
 
@@ -1517,15 +1525,22 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let mgr = EdgePositionManager::new(make_config(4, &tmp));
 
-        // No open positions: 4 slots, $100 available -> $25 base, score 0.65 -> conviction 1.0x
+        // Auto-scale mode (target_position_usd=0): $100 budget, <$100 tier → target=$10,
+        // deployable=$90, 9 slots. $100/9 ≈ $11.11 base, score 0.65 → conviction 1.0x
         let size = mgr.calculate_position_size(dec!(100.00), None, 0.65);
-        assert_eq!(size, dec!(25.00));
+        assert!(
+            size > dec!(11) && size < dec!(12),
+            "expected ~$11.11, got {}",
+            size
+        );
     }
 
     #[test]
     fn calculate_position_size_zero_when_full() {
         let tmp = TempDir::new().unwrap();
-        let mut mgr = EdgePositionManager::new(make_config(2, &tmp));
+        let mut config = make_config(2, &tmp);
+        config.max_positions_cap = 2; // cap auto-scale to 2 slots
+        let mut mgr = EdgePositionManager::new(config);
 
         // Fill both slots
         mgr.open_position(new_pos(
@@ -1639,15 +1654,16 @@ mod tests {
     // ── New: Dynamic sizing, compounding, bounds, pruning tests ──
 
     #[test]
-    fn position_size_capped_by_max() {
+    fn position_size_capped_by_pct() {
         let tmp = TempDir::new().unwrap();
         let mut config = make_config(4, &tmp);
         config.max_position_usd = dec!(50.00);
         let mgr = EdgePositionManager::new(config);
 
-        // 4 slots, $1000 available → $250 each, but capped at $50
+        // Auto-scale: 9 slots, $1000 available → $111/slot, but pct_cap = 30% of
+        // effective_budget($100) = $30. D2: percentage cap binds before absolute cap.
         let size = mgr.calculate_position_size(dec!(1000.00), None, 0.6);
-        assert_eq!(size, dec!(50.00));
+        assert_eq!(size, dec!(30.00));
     }
 
     #[test]
@@ -1796,15 +1812,17 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_positions_disabled_when_target_zero() {
+    fn dynamic_positions_auto_scale_uses_cap() {
         let tmp = TempDir::new().unwrap();
         let mut config = make_config(4, &tmp);
         config.target_position_usd = Decimal::ZERO;
         config.max_positions = 7;
+        config.max_positions_cap = 12;
         let mgr = EdgePositionManager::new(config);
 
-        // target=0 → use legacy max_positions
-        assert_eq!(mgr.dynamic_max_positions(), 7);
+        // target=0 → auto-scale: $100 budget, <$100 tier → target=$10,
+        // deployable=$90, 9 slots, capped at max_positions_cap (12) → 9
+        assert_eq!(mgr.dynamic_max_positions(), 9);
     }
 
     #[test]
