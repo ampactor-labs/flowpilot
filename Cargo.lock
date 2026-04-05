@@ -1548,6 +1548,7 @@ dependencies = [
  "flowpilot-dca",
  "flowpilot-edge",
  "flowpilot-exchange",
+ "flowpilot-funding-arb",
  "flowpilot-grid",
  "flowpilot-lp",
  "flowpilot-notify",
@@ -1769,6 +1770,23 @@ dependencies = [
  "sha2",
  "tokio",
  "tokio-tungstenite",
+ "tracing",
+]
+
+[[package]]
+name = "flowpilot-funding-arb"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "flowpilot-core",
+ "mockall",
+ "rust_decimal",
+ "rust_decimal_macros",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
  "tracing",
 ]
 

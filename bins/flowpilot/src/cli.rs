@@ -237,5 +237,6 @@ pub enum StrategyChoice {
     Dca,
     Alpha,
     Edge,
+    FundingArb,
     All,
 }

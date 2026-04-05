@@ -41,16 +41,21 @@ max_entries_per_scan = 2
 loss_cooldown_secs = 120
 
 # ── Position sizing ──
-min_position_usd = "6.00"          # $5 Jupiter min / 0.85 hard stop clearance
+# NOTE: post-mortem 2026-04-05 — at $6 position size, $1.50 round-trip fees
+# are 25% of stake and require +35% price move just to break even.
+# See docs/STRATEGY_REVIEW.md §1.
+min_position_usd = "12.00"         # was 6.00 — keeps fees under 15% of stake
 max_position_usd = "500.00"
 max_position_liquidity_pct = 2.0
 target_position_usd = "0"          # 0 = adaptive sizing (Kelly × conviction × drawdown)
 min_positions = 2
-max_positions_cap = 8              # growth path: $50→4 slots, $100→6-8 slots
+max_positions_cap = 6              # was 8 — fewer, bigger slots at small capital
 min_exit_order_usd = "5.00"        # matches Jupiter Ultra minimum
 
 # ── Signal quality ──
-min_signal_score = 0.3
+# NOTE: 0.3 admitted JupiterRecent-grade momentum-chasing entries.
+# See docs/STRATEGY_REVIEW.md §1.
+min_signal_score = 0.55            # was 0.3 — removes weak momentum sources
 scanner_min_signal_score = 0.70
 min_liquidity_usd = "10000"
 min_volume_24h = "5000"
@@ -71,16 +76,16 @@ tp_sell_pct_tier1 = 40              # $10×1.5x×40%=$6 clears $5 Jupiter min
 tp_sell_pct_tier2 = 30
 tp_sell_pct_tier3 = 30
 max_position_age_hours = 48
-hard_stop_loss_pct = "20.0"
-quick_profit_pct = "15.0"
+hard_stop_loss_pct = "18.0"        # was 20 — tighter given real round-trip cost is ~10%
+quick_profit_pct = "20.0"          # was 15 — must clear fee+slippage round-trip
 quick_profit_min_age_secs = 120
 
 # ── Risk ──
-circuit_breaker_pct = "20.0"       # aligns with drawdown_scale_factor 0.0x tier
-daily_loss_limit_pct = 20           # scales: $50→$10, $500→$100
+circuit_breaker_pct = "15.0"       # was 20 — halts earlier on bad day
+daily_loss_limit_pct = 10           # was 20 — caps worst day at 10% of seed
 
 # ── Slippage (bps) — calibrated for thin memecoin books ──
-slippage_entry_bps = 300            # 3% entry
+slippage_entry_bps = 250            # was 300 — combined entry+exit was 8%, now 7.5%
 slippage_exit_bps = 500             # 5% exit — must fill
 slippage_emergency_bps = 800        # 8% hard stop / dump protection
 trigger_slippage_bps = 200

@@ -89,6 +89,8 @@ pub struct AppConfig {
     pub alpha: Option<AlphaConfig>,
     /// Edge trading strategy configuration (on-chain exits, multi-source scoring).
     pub edge: Option<EdgeConfig>,
+    /// Funding-rate arbitrage strategy configuration (delta-neutral).
+    pub funding_arb: Option<FundingArbConfig>,
 }
 
 fn default_log_level() -> String {
@@ -563,6 +565,75 @@ fn default_dca_jito_tip() -> u64 {
     10_000
 }
 
+/// Configuration for the delta-neutral funding-rate arbitrage strategy.
+///
+/// Captures perpetual-futures funding-rate payments while staying delta-neutral
+/// by pairing a spot leg against an opposite-side perp leg of equal notional.
+/// This is the only non-directional strategy in FlowPilot and is the highest
+/// expected-value edge at $50–$200 seed capital — see `docs/STRATEGY_REVIEW.md`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct FundingArbConfig {
+    /// Whether the strategy is enabled.
+    pub enabled: bool,
+    /// Spot trading pair, e.g. `"SOL/USDC"`.
+    pub pair: String,
+    /// Perp symbol as understood by the perp exchange adapter, e.g. `"SOL-PERP"`.
+    pub perp_symbol: String,
+    /// Seed budget in USD (hard cap on total equity deployed).
+    pub seed_budget_usd: Decimal,
+    /// Target notional per leg in USD. Same size goes on spot and perp.
+    pub position_notional_usd: Decimal,
+    /// Absolute maximum per-leg notional, even on hot-reload.
+    pub max_position_notional_usd: Decimal,
+    /// Gross leverage cap. Default 2.0 (1× each leg).
+    #[serde(default = "default_funding_arb_max_gross_leverage")]
+    pub max_gross_leverage: Decimal,
+    /// Enter when annualised funding (bps) is ≥ this threshold.
+    pub min_annualised_funding_bps: i32,
+    /// Exit when annualised funding (bps) drops below this threshold.
+    pub exit_annualised_funding_bps: i32,
+    /// Funding payment interval on the perp venue (seconds). Default 28800 (8h).
+    #[serde(default = "default_funding_interval_secs")]
+    pub funding_interval_secs: u64,
+    /// Strategy poll interval (seconds). Default 300.
+    #[serde(default = "default_funding_arb_poll_interval_secs")]
+    pub poll_interval_secs: u64,
+    /// Hedge skew tolerance (percent of per-leg notional). Default 2.0.
+    #[serde(default = "default_hedge_skew_tolerance_pct")]
+    pub hedge_skew_tolerance_pct: Decimal,
+    /// 24h funding-paid circuit breaker in USD. Default 5.0.
+    #[serde(default = "default_max_daily_funding_paid_usd")]
+    pub max_daily_funding_paid_usd: Decimal,
+    /// Taker fee estimate in bps. Default 7.
+    #[serde(default = "default_funding_arb_taker_fee_bps")]
+    pub taker_fee_bps: Decimal,
+    /// Slippage estimate in bps. Default 3.
+    #[serde(default = "default_funding_arb_slippage_bps")]
+    pub slippage_bps: Decimal,
+}
+
+fn default_funding_arb_max_gross_leverage() -> Decimal {
+    rust_decimal_macros::dec!(2.0)
+}
+fn default_funding_interval_secs() -> u64 {
+    28_800
+}
+fn default_funding_arb_poll_interval_secs() -> u64 {
+    300
+}
+fn default_hedge_skew_tolerance_pct() -> Decimal {
+    rust_decimal_macros::dec!(2.0)
+}
+fn default_max_daily_funding_paid_usd() -> Decimal {
+    rust_decimal_macros::dec!(5.0)
+}
+fn default_funding_arb_taker_fee_bps() -> Decimal {
+    rust_decimal_macros::dec!(7)
+}
+fn default_funding_arb_slippage_bps() -> Decimal {
+    rust_decimal_macros::dec!(3)
+}
+
 /// Configuration for centralized exchange (CEX) connections.
 ///
 /// Used for grid trading strategies that execute on centralized exchanges.
@@ -948,6 +1019,58 @@ impl AppConfig {
             {
                 return Err(FlowpilotError::Config(
                     "dca min_price_usd must be less than max_price_usd".into(),
+                ));
+            }
+        }
+
+        if let Some(fa) = &self.funding_arb
+            && fa.enabled
+        {
+            if fa.pair.is_empty() || fa.perp_symbol.is_empty() {
+                return Err(FlowpilotError::Config(
+                    "funding_arb requires both pair and perp_symbol".into(),
+                ));
+            }
+            if fa.seed_budget_usd <= Decimal::ZERO {
+                return Err(FlowpilotError::Config(
+                    "funding_arb seed_budget_usd must be positive".into(),
+                ));
+            }
+            if fa.position_notional_usd <= Decimal::ZERO
+                || fa.position_notional_usd > fa.max_position_notional_usd
+            {
+                return Err(FlowpilotError::Config(
+                    "funding_arb position_notional_usd must be positive and ≤ max_position_notional_usd".into(),
+                ));
+            }
+            if fa.max_gross_leverage <= Decimal::ZERO || fa.max_gross_leverage > dec!(5.0) {
+                return Err(FlowpilotError::Config(
+                    "funding_arb max_gross_leverage must be in (0, 5]".into(),
+                ));
+            }
+            if fa.position_notional_usd * dec!(2) > fa.seed_budget_usd * fa.max_gross_leverage {
+                return Err(FlowpilotError::Config(
+                    "funding_arb two-leg notional exceeds seed_budget_usd × max_gross_leverage".into(),
+                ));
+            }
+            if fa.min_annualised_funding_bps <= 0 {
+                return Err(FlowpilotError::Config(
+                    "funding_arb min_annualised_funding_bps must be positive".into(),
+                ));
+            }
+            if fa.exit_annualised_funding_bps >= fa.min_annualised_funding_bps {
+                return Err(FlowpilotError::Config(
+                    "funding_arb exit_annualised_funding_bps must be < min_annualised_funding_bps".into(),
+                ));
+            }
+            if fa.funding_interval_secs < 60 {
+                return Err(FlowpilotError::Config(
+                    "funding_arb funding_interval_secs must be at least 60".into(),
+                ));
+            }
+            if fa.poll_interval_secs < 10 {
+                return Err(FlowpilotError::Config(
+                    "funding_arb poll_interval_secs must be at least 10".into(),
                 ));
             }
         }
@@ -1372,6 +1495,7 @@ mod tests {
                 scout_buy_pct: None,
                 max_sniper_markup_pct: 40.0,
             }),
+            funding_arb: None,
         }
     }
 

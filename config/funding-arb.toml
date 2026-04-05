@@ -1,0 +1,37 @@
+# Funding-rate arbitrage strategy — delta-neutral.
+# See docs/STRATEGY_REVIEW.md §4 for the design rationale.
+# PAPER MODE ONLY until a real perp adapter is wired up.
+
+mode = "paper"
+
+[risk]
+max_drawdown_pct = "10.0"
+max_position_pct = "100.0"   # leverage is controlled by funding_arb.max_gross_leverage
+daily_loss_limit_usd = "5.00"
+
+[funding_arb]
+enabled = true
+pair = "SOL/USDC"
+perp_symbol = "SOL-PERP"
+
+# Capital
+seed_budget_usd = "100.00"
+position_notional_usd = "75.00"
+max_position_notional_usd = "150.00"
+max_gross_leverage = "2.0"
+
+# Entry / exit thresholds (annualised funding, basis points)
+#   1500 bps = 15% APR entry
+#    500 bps =  5% APR exit
+min_annualised_funding_bps = 1500
+exit_annualised_funding_bps = 500
+
+# Timing
+funding_interval_secs = 28800    # 8h — most venues
+poll_interval_secs = 300         # 5min poll
+
+# Safety
+hedge_skew_tolerance_pct = "2.0"
+max_daily_funding_paid_usd = "5.00"
+taker_fee_bps = "7"
+slippage_bps = "3"

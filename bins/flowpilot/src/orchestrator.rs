@@ -227,6 +227,60 @@ impl Orchestrator {
             info!(pair = %dca_config.pair, "dca strategy enabled");
         }
 
+        // Funding-rate arbitrage (delta-neutral). See docs/STRATEGY_REVIEW.md §4.
+        // Runs with a static/mocked FundingRateSource until a real perp adapter
+        // lands. Paper mode only for now.
+        if matches!(
+            self.strategy_choice,
+            StrategyChoice::FundingArb | StrategyChoice::All
+        ) && let Some(ref fa_config) = self.config.funding_arb
+            && fa_config.enabled
+        {
+            let strategy_config = flowpilot_funding_arb::FundingArbConfig {
+                enabled: fa_config.enabled,
+                pair: fa_config.pair.clone(),
+                perp_symbol: fa_config.perp_symbol.clone(),
+                seed_budget_usd: fa_config.seed_budget_usd,
+                position_notional_usd: fa_config.position_notional_usd,
+                max_position_notional_usd: fa_config.max_position_notional_usd,
+                max_gross_leverage: fa_config.max_gross_leverage,
+                min_annualised_funding_bps: fa_config.min_annualised_funding_bps,
+                exit_annualised_funding_bps: fa_config.exit_annualised_funding_bps,
+                funding_interval_secs: fa_config.funding_interval_secs,
+                poll_interval_secs: fa_config.poll_interval_secs,
+                hedge_skew_tolerance_pct: fa_config.hedge_skew_tolerance_pct,
+                max_daily_funding_paid_usd: fa_config.max_daily_funding_paid_usd,
+                taker_fee_bps: fa_config.taker_fee_bps,
+                slippage_bps: fa_config.slippage_bps,
+            };
+            // Mock funding source — start with the configured entry bps so a
+            // paper run will open a position immediately. Replace with a real
+            // adapter (Drift, Hyperliquid, …) once one exists.
+            let initial_snapshot = flowpilot_funding_arb::FundingRateSnapshot {
+                symbol: fa_config.perp_symbol.clone(),
+                mark_price: Decimal::ONE_HUNDRED,
+                annualised_bps: fa_config.min_annualised_funding_bps,
+                next_funding_at: None,
+                observed_at: chrono::Utc::now(),
+            };
+            let funding_source: Arc<dyn flowpilot_funding_arb::FundingRateSource> = Arc::new(
+                flowpilot_funding_arb::StaticFundingRateSource::new(initial_snapshot),
+            );
+            let fa_strategy = flowpilot_funding_arb::FundingArbStrategy::new(
+                strategy_config,
+                exchange.clone(),
+                risk_gate.clone(),
+                funding_source,
+            );
+            strategies.push(Box::new(fa_strategy));
+            info!(
+                pair = %fa_config.pair,
+                perp = %fa_config.perp_symbol,
+                budget = %fa_config.seed_budget_usd,
+                "funding-arb strategy enabled (paper, mock funding source)"
+            );
+        }
+
         // Alpha strategy
         if matches!(
             self.strategy_choice,

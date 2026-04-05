@@ -43,6 +43,7 @@ async fn main() -> anyhow::Result<()> {
                     StrategyChoice::Lp => "config/lp.toml".to_string(),
                     StrategyChoice::Dca => "config/dca.toml".to_string(),
                     StrategyChoice::Alpha => "config/alpha.toml".to_string(),
+                    StrategyChoice::FundingArb => "config/funding-arb.toml".to_string(),
                     StrategyChoice::All => "config/default.toml".to_string(),
                 },
             };

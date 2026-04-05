@@ -16,6 +16,7 @@ flowpilot-arb = { workspace = true }
 flowpilot-core = { workspace = true }
 flowpilot-dca = { workspace = true }
 flowpilot-exchange = { workspace = true }
+flowpilot-funding-arb = { workspace = true }
 flowpilot-grid = { workspace = true }
 flowpilot-lp = { workspace = true }
 flowpilot-notify = { workspace = true }
