@@ -1,5 +1,12 @@
 # flowpilot
 
+> **Status: retired (2026).** The strategy stopped clearing fees, so I shut it
+> down — on data, which is the point. The engineering holds up: an 18-crate
+> workspace with paper/live modes, a dedicated risk-gate crate, Jito bundle
+> submission with landed-slot tracking (`crates/flowpilot-solana/src/jito.rs`),
+> and backtest simulation of bundle behavior. The execution core lives on,
+> rebuilt clean, in `landed`.
+
 Automated Solana token trading. Discovers trending tokens, filters for safety, and executes swaps via Jupiter.
 
 The primary strategy is **edge** — multi-source signal scoring, 4-layer safety gate (Jupiter Shield + Token API audit + RugCheck + bundler detection), graduated take-profit exits via Jupiter Trigger API, and dynamic trailing stop-loss. Designed for micro-capital portfolios ($20+).
