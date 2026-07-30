@@ -5,7 +5,8 @@
 > workspace with paper/live modes, a dedicated risk-gate crate, Jito bundle
 > submission with landed-slot tracking (`crates/flowpilot-solana/src/jito.rs`),
 > and backtest simulation of bundle behavior. The execution core lives on,
-> rebuilt clean, in `landed`.
+> rebuilt clean and tested against a real validator in CI, in
+> [landed](https://github.com/ampactor-labs/landed).
 
 Automated Solana token trading. Discovers trending tokens, filters for safety, and executes swaps via Jupiter.
 
